@@ -1,4 +1,4 @@
-import 'theme.dart' show showGlassDialog, LiquidGlass;
+import 'theme.dart' show showGlassDialog;
 import 'dart:async';
 import 'dart:convert' show jsonDecode, utf8;
 import 'dart:io' show HttpClient, Platform;
@@ -333,6 +333,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   int _nonce = 0;
   int _errTicks = 0;
   final Set<String> _failed = <String>{};
+  final Set<String> _embedTried = <String>{};
   // Old Play Now report (PlayTrace + ppRepTxt): per-website
   // time-stamped trace, newest website first, shown once when
   // every source has been tried and failed.
@@ -391,6 +392,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
   int _epTotal = 0;
   int _epRangeStart = 1;
   String _meta = '';
+  Widget? _belowCache;
+  String _belowKey = '';
   // Episode link cache + neighbour prefetch (Ruposh
   // 2026-12-29): next 2 ready before the click, prev 2 +
   // next 2 remembered long, fast switching plays at once.
@@ -573,7 +576,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
     if (targets.isEmpty) return;
     Future<void>(() async {
       // Let the current episode settle into steady play.
-      await Future<void>.delayed(const Duration(seconds: 4));
+      await Future<void>.delayed(const Duration(seconds: 20));
       for (final t in targets) {
         if (!mounted || gen != _prefetchGen) return;
         // Current stream buffering = it needs the whole
@@ -588,12 +591,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
           waited++;
         }
         if (!mounted || gen != _prefetchGen) return;
-        if (_buffering && !_handedOff) return;
+        if ((_buffering || _menu || !_playing) && !_handedOff) return;
         final hit = _epCached(t.$1, t.$2);
         if (hit != null && hit.playable) continue;
         await _fetchNeighbour(t.$1, t.$2);
-        await Future<void>.delayed(
-            const Duration(milliseconds: 1500));
+        await Future<void>.delayed(const Duration(seconds: 10));
       }
     });
   }
@@ -668,7 +670,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   /// First playable (non-spinner) row, -1 when none: the
   /// only index a queue replacement may fall back to.
   static int _playableIndex(List<MiniVariant> list) =>
-      list.indexWhere((MiniVariant v) => !v.loading);
+      list.indexWhere((MiniVariant v) => !v.loading && !v.embed);
 
   List<MiniVariant> _stripLoading(List<MiniVariant> list) =>
       <MiniVariant>[
@@ -705,8 +707,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
       _error = '';
       return false;
     }
-    final int alive =
-        _variants.indexWhere((MiniVariant v) => !_failed.contains(v.url));
+    final int alive = _variants.indexWhere(
+        (MiniVariant v) => !v.embed && !_failed.contains(v.url));
     if (alive >= 0) {
       _index = alive;
       _resumeMs = _posMs;
@@ -769,6 +771,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
           onError: (Object _) {});
     }
     if (widget.loadVariants != null) _load();
+    if (_current == null &&
+        !_variants.any((MiniVariant v) => v.loading)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _current == null) _maybeAutoEmbed();
+      });
+    }
     _beginTrace(_current);
     _armHide();
     for (final MiniVerifySite s in widget.verifySites) {
@@ -916,6 +924,14 @@ class _MiniWatchState extends State<MiniWatchScreen>
   static String _urlIdentity(String url) {
     final Uri? uri = Uri.tryParse(url.trim());
     if (uri == null || uri.host.isEmpty) return url.trim().toLowerCase();
+    // API embed fallback (/v1/embed/<opaque token>): every
+    // re-resolve mints a new token for the same VidLink/
+    // AnimeSalt embed, so token identity seated duplicate
+    // Embed rows (yellow/red/yellow, Hometown 2026-12-30).
+    // One embed per site+audio is the real identity.
+    if (uri.path.toLowerCase().startsWith('/v1/embed/')) {
+      return '${uri.host.toLowerCase()}/v1/embed';
+    }
     final String hostPath =
         '${uri.host.toLowerCase()}${uri.path.toLowerCase()}';
     if (uri.queryParameters.isEmpty) return hostPath;
@@ -1153,6 +1169,13 @@ class _MiniWatchState extends State<MiniWatchScreen>
         _error.isNotEmpty ||
         greenArrived ||
         qualityUpgrade;
+    // Show/Anime tail emits can repeat the same queue many
+    // times; rebuilding the whole watch page (episode grid
+    // included) for an identical emit caused visible lag.
+    String sig(List<MiniVariant> rows) => rows
+        .map((v) => '${v.url}|${v.status}|${v.loading}|${v.quality}')
+        .join(';');
+    if (!curFailed && sig(merged) == sig(_variants)) return;
     setState(() {
       if (!curFailed) {
         // Playing stream pinned at the head (no remount, exact
@@ -1210,6 +1233,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
         }
       }
     });
+    if (_error.isNotEmpty &&
+        !_variants.any((MiniVariant v) => v.loading) &&
+        !_variants.any((MiniVariant v) =>
+            !v.loading && !v.embed && !_failed.contains(v.url))) {
+      _maybeAutoEmbed();
+    }
   }
 
   Future<void> _load({bool refresh = false}) async {
@@ -1858,7 +1887,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       // (dragging still setStates per move; subtitles keep poll
       // rate for cue timing). Position still updates every poll
       // for the watchdog.
-      final bool visibleChange = _menu ||
+      final bool visibleChange =
           newPlaying != _playing ||
           newBuffering != _buffering ||
           newDur != _durMs ||
@@ -1965,8 +1994,21 @@ class _MiniWatchState extends State<MiniWatchScreen>
           (curUrlLower.contains('mlbd-hls') &&
               RegExp(r'/(m|hly)/[a-z0-9_-]{40,}')
                   .hasMatch(curUrlLower));
+      // MLBD FSL extensionless progressive file (fsl-cdn.
+      // movielinkbdcdn*/d/<token>, cdn.fnckcdn.com/d/<id>):
+      // first frame can take >5s on the phone (Fights Break
+      // Sphere 720p stuck at exactly 5s, 2026-12-30) while
+      // bufferedMs is still 0. Give it the 12s no-frame
+      // budget, not the 5s yellow budget; a truly dead file
+      // still auto-nexts, just not before it can start.
+      final bool mlbdFsl = RegExp(
+              r'^(fsl-cdn\.movielinkbdcdn\d*\.workers\.dev|cdn\.fnckcdn\.com)$')
+          .hasMatch(Uri.tryParse(_current?.url ?? '')?.host.toLowerCase() ??
+              '');
       final int stallBudget = hlsShaped && !_everPlayed
           ? 45
+          : mlbdFsl && !_everPlayed
+              ? 30
           : (!_everPlayed || (curStatus != null && curStatus != 2))
               ? 13
               : 25;
@@ -2061,6 +2103,54 @@ class _MiniWatchState extends State<MiniWatchScreen>
     }
   }
 
+  /// Last-resort API embed (VidLink/AnimeSalt): direct rows
+  /// all failed but an untried embed remains. Open it in-app
+  /// (hidden sniff hands the stream to Onair's player, same
+  /// as a manual Source tap) instead of declaring failure
+  /// with a valid source untried (Fights/Hometown
+  /// 2026-12-30). Once per embed identity; if the sniff
+  /// produces no playback in 25s, honest error + report.
+  bool _maybeAutoEmbed() {
+    final int i = _variants.indexWhere((MiniVariant v) =>
+        v.embed &&
+        !v.loading &&
+        !_failed.contains(v.url) &&
+        !_embedTried.contains(_variantKey(v)));
+    if (i < 0 || !mounted) return false;
+    final MiniVariant v = _variants[i];
+    _embedTried.add(_variantKey(v));
+    _beginTrace(v);
+    setState(() {
+      _buffering = true;
+      _error = '';
+      _wantPlay = true;
+    });
+    browse(v.url, hideBar: true, returnToCaller: true, autoPlay: true);
+    Future<void>.delayed(const Duration(seconds: 25), () {
+      if (!mounted || _everPlayed || _playing || _error.isNotEmpty) return;
+      if (_variants.any((MiniVariant x) =>
+          !x.loading && !x.embed && !_failed.contains(x.url))) {
+        return;
+      }
+      _failed.add(v.url);
+      _traceAdd('PLAYER STUCK embed sniff no stream');
+      _traceAdd('GIVE UP this website');
+      _finishTrace('PLAYER STUCK embed sniff no stream');
+      if (_maybeAutoEmbed()) return;
+      setState(() {
+        _buffering = false;
+        _error = tr('This video could not be played. Try another source.');
+      });
+      if (!_reportShown) {
+        _reportShown = true;
+        Future<void>.delayed(const Duration(milliseconds: 500), () {
+          if (mounted && _error.isNotEmpty) _showReport();
+        });
+      }
+    });
+    return true;
+  }
+
   /// A dead server silently moves to the next one in the queue
   /// (old auto-next); only when every server failed does the page
   /// say so, with Retry re-running the background resolve.
@@ -2114,6 +2204,17 @@ class _MiniWatchState extends State<MiniWatchScreen>
     }
     if (next >= 0) {
       _switchTo(next);
+    } else if (_variants.any((MiniVariant v) => v.loading)) {
+      // A website is still checking (Rtally 'checking…' in
+      // Sources tried): final failure must not show while a
+      // valid source is unresolved. The live feed seats it
+      // (merge auto-plays) or final-clears to honest error.
+      setState(() {
+        _buffering = true;
+        _error = '';
+      });
+    } else if (_maybeAutoEmbed()) {
+      // Untried VidLink/AnimeSalt embed opened in-app.
     } else if (_seatedFromCache &&
         !_cacheRetryDone &&
         widget.loadEpisode != null &&
@@ -2285,7 +2386,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
           '- ${e.name} | '
               '${e.title.length > 60 ? e.title.substring(0, 60) : e.title} | '
               '${e.url.split('?').first} | '
-              '${e.failed || _failed.contains(e.streamUrl) || _failed.contains(e.url) ? 'FAILED' : 'not tried'}'
+              '${e.failed || _failed.contains(e.streamUrl) || _failed.contains(e.url) || _variants.any((MiniVariant v) => v.siteName == e.name && _failed.contains(v.url)) ? 'FAILED' : 'not tried'}'
               '${e.best ? ' | best' : ''}',
       ];
     } else {
@@ -3099,9 +3200,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
     return InkWell(
       onTap: onTap,
       child: SizedBox(
-        height: 32,
+        height: 31,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 9),
           child: Row(children: [
             if (icon != null) ...[
               Icon(icon, size: 15, color: Colors.white),
@@ -3409,11 +3510,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
             }),
         ]);
     }
-    return LiquidGlass(
-      radius: 18,
-      sigma: 16,
-      child: Material(
-      color: const Color(0x8C16161A),
+    // Mini menu is the old opaque box: backdrop glass over a
+    // TextureView forced a full blur pass on every poll and
+    // lagged/crashed Show/Anime. Main player glass untouched.
+    return Material(
+      color: const Color(0xF216161A),
       shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
           side: const BorderSide(color: Colors.white12)),
@@ -3435,7 +3536,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                 child: SizedBox(
                   height: 32,
                   child: Row(children: [
-                    const Icon(Icons.chevron_left, size: 18, color: Colors.white),
+                    const SizedBox(width: 10),
                     Text(tr(_tab),
                         style: const TextStyle(
                             color: _green,
@@ -3451,7 +3552,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
             ),
           ),
         ),
-      ),
       ),
     );
   }
@@ -3698,7 +3798,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                 else if (_buffering && cur != null && _error.isEmpty)
                   const Center(
                       child: CircularProgressIndicator(color: Colors.white)),
-                if (_error.isNotEmpty)
+                if (_error.isNotEmpty && !_menu)
                   Center(
                     child: Padding(
                       padding: const EdgeInsets.all(20),
@@ -3735,7 +3835,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       ),
                     ),
                   ),
-                if (_controls || _error.isNotEmpty || cur == null)
+                if ((_controls || _error.isNotEmpty || cur == null) &&
+                    !_menu)
                   _overlay(cur),
               ]),
             ),
@@ -3756,11 +3857,16 @@ class _MiniWatchState extends State<MiniWatchScreen>
               // above the settings button at the video's bottom
               // right, never over the progress bar. Video box
               // is 16:9 across the page width.
-              top: (box.maxWidth * 9 / 16 - 208).clamp(4.0, 400.0),
+              // Small old box inside the video's top-right:
+              // 176 wide, height capped to the video box so
+              // Source (6th row) is fully visible and the box
+              // never reaches controls/time below or Next
+              // under the video (Ah! My Goddess 2026-12-30).
+              top: 4,
               right: 8,
               child: _menuBox(
-                width: 196,
-                maxHeight: 200,
+                width: 176,
+                maxHeight: (box.maxWidth * 9 / 16 - 8).clamp(150.0, 210.0),
               ),
             ),
         ])),
@@ -3862,6 +3968,21 @@ class _MiniWatchState extends State<MiniWatchScreen>
   }
 
   Widget _below(MiniVariant? cur, ColorScheme c) {
+    // Poll rebuilds only need the overlay clock. Reuse the
+    // below-player tree (title/about/episode grid/source
+    // list) until an input it actually shows changes.
+    final String key = '${cur?.url}|$_index|$_loading|$_error|'
+        '${_variants.length}|${_failed.length}|$_season|$_episode|'
+        '$_epTotal|$_epRangeStart|$_info|$_meta|${_durMs ~/ 60000}|'
+        '${_verifyGone.length}|$_removing|$_playing|${_durMs > 0}|'
+        '${Object.hashAll(_variants.map((v) => '${v.url}${v.status}${v.loading}'))}|'
+        '${_loading ? DateTime.now().second : 0}';
+    if (_belowCache != null && _belowKey == key) return _belowCache!;
+    _belowKey = key;
+    return _belowCache = _belowBody(cur, c);
+  }
+
+  Widget _belowBody(MiniVariant? cur, ColorScheme c) {
     // Old pp-body, exactly: Refresh / Download action row, title
     // with Info toggle, meta line, description/storyline, then
     // the verified-admin Remove row. Nothing else — no Servers /
@@ -4062,9 +4183,20 @@ class _MiniWatchState extends State<MiniWatchScreen>
     final Set<String> queued = <String>{
       for (final MiniVariant v in _variants) v.url,
     };
+    final Set<String> queuedSites = <String>{
+      for (final MiniVariant v in _variants)
+        if (!v.loading) v.siteName,
+    };
     final List<MiniReportSource> reportOnly = <MiniReportSource>[
       for (final MiniReportSource e in extra)
-        if (!queued.contains(e.streamUrl) && !queued.contains(e.url)) e,
+        // A queued row already represents this website: the
+        // report row beside it read as a duplicate untried
+        // VidLink/Kissasian (2026-12-30). Checking rows for
+        // a site with no queued row yet still show.
+        if (!queued.contains(e.streamUrl) &&
+            !queued.contains(e.url) &&
+            !queuedSites.contains(e.name))
+          e,
     ];
     // Unnamed servers numbered Server 1, Server 2... across
     // both lists below, in shown order.

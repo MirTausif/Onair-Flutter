@@ -272,8 +272,25 @@ class Shell extends StatefulWidget {
 /// with no way to scroll it out (problems 3/37/87).
 const _navClearance = 74.0;
 
-class _ShellState extends State<Shell> {
+class _ShellState extends State<Shell>
+    with SingleTickerProviderStateMixin {
   int tab = 0;
+  // Nav highlight target: moves at transition start so the liquid
+  // bubble springs in sync; the page itself swaps at the fade
+  // midpoint. Equals tab whenever no transition is running.
+  int _navIndex = 0;
+  int? _pendingTab;
+  int _tabDir = 1; // +1 = moving right in display order
+  late final AnimationController _tabAnim = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 260))
+    ..addListener(_tabAnimTick);
+  // Raw-pointer swipe tracking (Listener, not a GestureDetector,
+  // so it never enters the gesture arena against inner
+  // scrollables/carousels — they keep working untouched).
+  int? _swipePointer;
+  Offset _swipeStart = Offset.zero;
+  DateTime? _swipeAt;
+  bool _innerHScroll = false;
   final visited = <int>{0};
   bool _userMoved = false;
   // Tab back stack (problem 66): Back at the shell root returns to
@@ -341,6 +358,7 @@ class _ShellState extends State<Shell> {
       final int target = saved;
       setState(() {
         tab = target;
+        _navIndex = target;
         visited.add(target);
       });
     }).catchError((Object e) { if (kDebugMode) debugPrint('Tab pref: $e'); return null; });
@@ -361,21 +379,112 @@ class _ShellState extends State<Shell> {
         .catchError((Object e) { if (kDebugMode) debugPrint('FPS pref: $e'); });
   }
 
+  List<int> _visibleOrder() =>
+      (AdultGate.enabled.value && !AdultGate.familyMode.value)
+          ? _navOrder
+          : [for (final i in _navOrder) if (i != 10) i];
+
+  void _tabAnimTick() {
+    final int? pending = _pendingTab;
+    if (pending != null && _tabAnim.value >= 0.5) {
+      _pendingTab = null;
+      // 18+ turned off / Family Mode on mid-transition: never
+      // land on the now-hidden Adult tab.
+      final int land = (pending == 10 &&
+              (!AdultGate.enabled.value || AdultGate.familyMode.value))
+          ? 0
+          : pending;
+      if (mounted) {
+        setState(() {
+          tab = land;
+          _navIndex = land;
+          visited.add(land);
+        });
+      }
+    }
+  }
+
   void _go(int i, {bool record = true}) {
     if (i < 0 || i > 12) return; // stale index from a removed tab
+    // Adult unreachable while 18+ OFF / Family Mode ON (nav hides
+    // it; back-history / stale taps must not reopen it either).
+    if (i == 10 && (!AdultGate.enabled.value || AdultGate.familyMode.value)) {
+      return;
+    }
     _userMoved = true;
-    // Tapping the current tab rebuilt the whole shell (IndexedStack
-    // + nav) and rewrote the pref for no change.
-    if (i == tab) return;
+    // Tapping the current (or already-targeted) tab rebuilt the
+    // whole shell and rewrote the pref for no change.
+    if (i == _navIndex) return;
+    // A tap mid-transition lands the in-flight page first, then
+    // transitions on from there — never a stuck half-faded page.
+    if (_pendingTab != null) {
+      tab = _pendingTab!;
+      visited.add(tab);
+      _pendingTab = null;
+      _tabAnim.stop();
+      _tabAnim.value = 0;
+    }
     if (record && (_tabHistory.isEmpty || _tabHistory.last != tab)) {
       _tabHistory.add(tab);
       if (_tabHistory.length > 20) _tabHistory.removeAt(0);
     }
     setPref('shellTab', '3:$i');
+    final order = _visibleOrder();
+    final int from = order.indexOf(tab);
+    final int to = order.indexOf(i);
+    _tabDir = (to >= 0 && from >= 0 && to < from) ? -1 : 1;
+    _pendingTab = i;
     setState(() {
-      tab = i;
-      visited.add(i);
+      _navIndex = i;
+      visited.add(i); // build target during fade-out, no pop-in
     });
+    _tabAnim.forward(from: 0);
+  }
+
+  /// Left/right swipe between main tabs (Ruposh 2026-12-30).
+  /// Raw Listener observation only: inner horizontal carousels
+  /// report through ScrollNotification and suppress the tab
+  /// swipe, vertical scrolls fail the direction test, pushed
+  /// routes (manga/gallery/detail) never reach this Listener,
+  /// and the bottom mini-player/nav zone is excluded.
+  void _swipeDown(PointerDownEvent e) {
+    if (_swipePointer != null) {
+      _innerHScroll = true; // second finger: pinch, not a swipe
+      return;
+    }
+    _swipePointer = e.pointer;
+    _swipeStart = e.localPosition;
+    _swipeAt = DateTime.now();
+    _innerHScroll = false;
+  }
+
+  void _swipeUp(PointerUpEvent e) {
+    if (e.pointer != _swipePointer) return;
+    _swipePointer = null;
+    final at = _swipeAt;
+    _swipeAt = null;
+    if (at == null || _innerHScroll || layerBackArmed.value) return;
+    final Offset d = e.localPosition - _swipeStart;
+    final int ms = DateTime.now().difference(at).inMilliseconds;
+    final double h = MediaQuery.sizeOf(context).height;
+    if (_swipeStart.dy > h - 120) return; // mini-player / nav zone
+    if (ms > 700 || d.dx.abs() < 64 || d.dx.abs() < d.dy.abs() * 1.6) {
+      return;
+    }
+    final order = _visibleOrder();
+    final int pos = order.indexOf(_navIndex);
+    if (pos < 0) return;
+    // Swipe left = next tab, swipe right = previous; no wrap.
+    final int next = pos + (d.dx < 0 ? 1 : -1);
+    if (next < 0 || next >= order.length) return;
+    _go(order[next]);
+  }
+
+  void _swipeCancel(PointerCancelEvent e) {
+    if (e.pointer == _swipePointer) {
+      _swipePointer = null;
+      _swipeAt = null;
+    }
   }
 
   /// One Back step at the shell root: an open in-tab layer (Show
@@ -402,6 +511,7 @@ class _ShellState extends State<Shell> {
 
   @override
   void dispose() {
+    _tabAnim.dispose();
     if (shellBackRequest == _backStep) shellBackRequest = null;
     super.dispose();
   }
@@ -420,7 +530,19 @@ class _ShellState extends State<Shell> {
     6: const GamingScreen(),
     8: const CommunityScreen(),
     9: const CastScreen(),
-    12: const AiSlopScreen(),
+    12: ValueListenableBuilder<bool>(
+      valueListenable: AdultGate.familyMode,
+      builder: (_, family, __) => family
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Text(
+                    tr('Family Mode is ON. Turn it off in Settings to use Ai Slop.'),
+                    textAlign: TextAlign.center),
+              ),
+            )
+          : const AiSlopScreen(),
+    ),
   };
 
   // Settings was the only page rebuilt as a NEW widget on every
@@ -515,28 +637,92 @@ class _ShellState extends State<Shell> {
                 padding: MediaQuery.paddingOf(context).copyWith(
                     bottom:
                         MediaQuery.paddingOf(context).bottom + _navClearance)),
-            child: Stack(children: [
-              // Content is cut at the status bar, the background is not.
-              ClipRect(
-                clipper: _BelowStatus(MediaQuery.paddingOf(context).top),
-                child: IndexedStack(index: tab, children: [
-                // A tab is built (and loads data) only after first opened,
-                // and each page repaints independently of its neighbours.
-                for (var i = 0; i < pages.length; i++)
-                  visited.contains(i)
-                      // TickerMode off for hidden tabs: a spinner or
-                      // animation in a visited-but-hidden tab kept
-                      // scheduling frames (and repainting) forever
-                      // under IndexedStack. It resumes on return.
-                      ? RepaintBoundary(
-                          child: TickerMode(
-                              enabled: i == tab, child: pages[i]))
-                      : const SizedBox(),
+            child: NotificationListener<ScrollNotification>(
+              onNotification: (n) {
+                // An inner horizontal carousel moved during this
+                // pointer: that gesture belongs to the carousel,
+                // never to the tab swipe.
+                if (_swipePointer != null &&
+                    n is ScrollUpdateNotification &&
+                    n.metrics.axis == Axis.horizontal) {
+                  _innerHScroll = true;
+                }
+                return false;
+              },
+              child: Listener(
+                behavior: HitTestBehavior.translucent,
+                onPointerDown: _swipeDown,
+                onPointerUp: _swipeUp,
+                onPointerCancel: _swipeCancel,
+                child: Stack(children: [
+                  // Content is cut at the status bar, the background is not.
+                  ClipRect(
+                    clipper: _BelowStatus(MediaQuery.paddingOf(context).top),
+                    // Slide + slight fade (Ruposh 2026-12-30): the
+                    // old page drifts out fading, the new page
+                    // drifts in at the midpoint, then rests fully
+                    // normal. Transform/Opacity only — the page
+                    // child is not rebuilt per frame, and
+                    // IndexedStack keeps only visited tabs alive
+                    // (hidden tickers off), so no lag/memory cost
+                    // of keeping all 13 heavy tabs in a PageView.
+                    child: AnimatedBuilder(
+                      animation: _tabAnim,
+                      builder: (context, child) {
+                        final double t = _tabAnim.value;
+                        if (t == 0 || t == 1) return child!;
+                        final double w = MediaQuery.sizeOf(context).width;
+                        final double p =
+                            Curves.easeOutCubic.transform(
+                                t < 0.5 ? t * 2 : (t - 0.5) * 2);
+                        final double dx = t < 0.5
+                            ? -_tabDir * w * 0.16 * p
+                            : _tabDir * w * 0.16 * (1 - p);
+                        final double op =
+                            t < 0.5 ? 1 - 0.35 * p : 0.65 + 0.35 * p;
+                        return Transform.translate(
+                          offset: Offset(dx, 0),
+                          child: Opacity(opacity: op, child: child),
+                        );
+                      },
+                      child: IndexedStack(index: tab, children: [
+                        // A tab is built (and loads data) only after
+                        // first opened, and each page repaints
+                        // independently of its neighbours.
+                        for (var i = 0; i < pages.length; i++)
+                          visited.contains(i)
+                              // TickerMode off for hidden tabs.
+                              ? RepaintBoundary(
+                                  child: TickerMode(
+                                      enabled: i == tab, child: pages[i]))
+                              : const SizedBox(),
+                      ]),
+                    ),
+                  ),
                 ]),
               ),
-            ]),
+            ),
           ),
-          bottomNavigationBar: _NavBar(index: tab, onTap: _go),
+          bottomNavigationBar: ListenableBuilder(
+            listenable:
+                Listenable.merge([AdultGate.enabled, AdultGate.familyMode]),
+            builder: (_, __) {
+              final bool adultVisible =
+                  AdultGate.enabled.value && !AdultGate.familyMode.value;
+              if (!adultVisible && tab == 10) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted && tab == 10) _go(0, record: false);
+                });
+              }
+              return _NavBar(
+                index: _navIndex,
+                onTap: _go,
+                order: adultVisible
+                    ? _navOrder
+                    : [for (final i in _navOrder) if (i != 10) i],
+              );
+            },
+          ),
         ),
       ),
     );
@@ -567,6 +753,13 @@ const _labels = [
   'Manga',
   'Ai Slop',
 ];
+/// Display order (Ruposh 2026-12-30): Home > Live TV > Show >
+/// Anime > Sports > DramaRush > Manga > Gaming Arena > Cast >
+/// Ai Slop > Community > Adult > Settings. Values are the
+/// internal tab indices above (pages/history unchanged).
+/// Adult (10) is dropped from this list while 18+ is OFF or
+/// Family Mode is ON, so it never shows in the nav then.
+const _navOrder = [0, 1, 2, 3, 5, 4, 11, 6, 9, 12, 8, 10, 7];
 // Path icons per tab; null where the tab uses a logo image
 // instead (_logoBytes, same index). Anime = white torii logo,
 // DramaRush = old-app logo; both are white glyphs on a
@@ -782,9 +975,10 @@ class _GatedPageState extends State<_GatedPage> {
 /// Floating liquid glass bar: scrolls sideways, exactly 5 tabs visible
 /// capsule slides to the active tab and the bar auto-scrolls to reveal it.
 class _NavBar extends StatefulWidget {
-  const _NavBar({required this.index, required this.onTap});
+  const _NavBar({required this.index, required this.onTap, required this.order});
   final int index;
   final ValueChanged<int> onTap;
+  final List<int> order; // display order of internal tab indices
   @override
   State<_NavBar> createState() => _NavBarState();
 }
@@ -809,7 +1003,8 @@ class _NavBarState extends State<_NavBar>
   // Only the capsule transform animates; the existing bar
   // LiquidGlass blur/shader is untouched (no per-frame blur).
   late final AnimationController _bubble =
-      AnimationController.unbounded(vsync: this, value: widget.index * 1.0)
+      AnimationController.unbounded(
+          vsync: this, value: _displayIndex(widget.index) * 1.0)
         ..addListener(_trackBubble)
         ..addStatusListener(_bubbleStatus);
   double _bubbleVel = 0; // tabs/sec, smoothed
@@ -852,13 +1047,18 @@ class _NavBarState extends State<_NavBar>
     }
   }
 
+  int _displayIndex(int tabIndex) {
+    final int d = widget.order.indexOf(tabIndex);
+    return d < 0 ? 0 : d;
+  }
+
   void _slideBubble() {
     // Damping ratio ~0.84: quick liquid settle with the
     // faintest overshoot, ~0.4-0.5s for a neighbour tab.
     _bubble.animateWith(SpringSimulation(
       const SpringDescription(mass: 1, stiffness: 170, damping: 22),
       _bubble.value,
-      widget.index * 1.0,
+      _displayIndex(widget.index) * 1.0,
       _bubbleVel,
       tolerance: const Tolerance(distance: 0.001, velocity: 0.01),
     ));
@@ -907,7 +1107,7 @@ class _NavBarState extends State<_NavBar>
   @override
   void didUpdateWidget(_NavBar old) {
     super.didUpdateWidget(old);
-    if (old.index != widget.index) {
+    if (old.index != widget.index || old.order.length != widget.order.length) {
       _slideBubble();
       _reveal();
     }
@@ -919,11 +1119,11 @@ class _NavBarState extends State<_NavBar>
     // on every tap made tapping the visible edge tab (5th of 5)
     // scroll Home/Live TV away for no reason.
     final offset = _scroll.offset;
-    final start = widget.index * _itemW;
+    final start = _displayIndex(widget.index) * _itemW;
     if (start >= offset - 0.5 && start + _itemW <= offset + _itemW * 5 + 0.5) {
       return;
     }
-    final target = (widget.index - 2) * _itemW;
+    final target = (_displayIndex(widget.index) - 2) * _itemW;
     final clamped = target.clamp(0.0, _scroll.position.maxScrollExtent);
     if (gfxOf(context) == 'lite') {
       _scroll.jumpTo(clamped); // zero-duration animateTo is not a jump
@@ -989,17 +1189,17 @@ class _NavBarState extends State<_NavBar>
         // tab opened a visible gap between the selected capsule
         // and the bar edge (Manga screenshot, Ruposh 2026-12-23).
         physics: _NavSnapPhysics(w, parent: const ClampingScrollPhysics()),
-        itemCount: _labels.length,
+        itemCount: widget.order.length,
         itemExtent: w,
         // All 13 buttons built once: the default 250px cacheExtent
         // rebuilt nav buttons mid-scroll as they entered it.
-        cacheExtent: w * _labels.length,
+        cacheExtent: w * widget.order.length,
         addAutomaticKeepAlives: false,
         // Old frames: the active highlight is a CIRCLE around the
         // icon only, label below it outside the circle (Gaming
         // frame). The old 60x50 capsule around icon+label read as
         // a rounded rectangle and crowded the neighbour label.
-            itemBuilder: (_, i) => _button(i, dark),
+            itemBuilder: (_, i) => _button(widget.order[i], dark),
           ),
         ),
       ]);

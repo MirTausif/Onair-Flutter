@@ -612,6 +612,7 @@ class MainActivity : FlutterActivity() {
                             .putExtra("hideBar", call.argument<Boolean>("hideBar") ?: false)
                             .putExtra("undercover", call.argument<Boolean>("undercover") ?: false)
                             .putExtra("returnToCaller", call.argument<Boolean>("returnToCaller") ?: false)
+                            .putExtra("verifyAutoClose", call.argument<Boolean>("verifyAutoClose") ?: false)
                             .putExtra("autoPlay", call.argument<Boolean>("autoPlay") ?: false)
                             .putExtra("title", call.argument<String>("title") ?: ""))
                         } catch (e: Exception) {
@@ -2478,15 +2479,15 @@ class InlineVideoView(
                         // Start on ~0.8 s, buffer 15-60 s ahead,
                         // time thresholds over byte thresholds.
                         .setBufferDurationsMs(
-                            if (reelCache) 10000 else 15000,
-                            30000,
+                            if (reelCache) 10000 else 12000,
+                            20000,
                             if (reelCache) 500 else 800,
                             if (reelCache) 1500 else 2500)
-                        // Mini player: hard 48 MB cap. With time
+                        // Mini player: hard 32 MB cap. With time
                         // over size, 1080p buffers grew until the
                         // app was killed (crash).
                         .setTargetBufferBytes(
-                            if (reelCache) C.LENGTH_UNSET else 48 shl 20)
+                            if (reelCache) C.LENGTH_UNSET else 32 shl 20)
                         .setPrioritizeTimeOverSizeThresholds(reelCache)
                         .setBackBuffer(0, false)
                         .build())

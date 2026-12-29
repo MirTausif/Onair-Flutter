@@ -8017,7 +8017,6 @@ class _MangaReaderState extends State<MangaReaderScreen>
     _chromeTimer?.cancel();
     _immersiveTimer?.cancel();
     _tapTimer?.cancel();
-    _edgeTimer?.cancel();
     _loadSub?.cancel();
     _pageTick.dispose();
     _loadTick.dispose();
@@ -8404,8 +8403,6 @@ class _MangaReaderState extends State<MangaReaderScreen>
   Timer? _chromeTimer;
   Timer? _immersiveTimer;
   Timer? _tapTimer;
-  Timer? _edgeTimer;
-  int _edgeTarget = -1;
   StreamSubscription<pf.MangaPageLoadProgress>? _loadSub;
   final Map<String, pf.MangaPageLoadProgress> _loadProg =
       <String, pf.MangaPageLoadProgress>{};
@@ -8504,17 +8501,10 @@ class _MangaReaderState extends State<MangaReaderScreen>
   }
 
   void _armChromeTimer() {
+    // No auto-hide (Ruposh 2026-12-30): chrome hides/shows
+    // ONLY on a true single tap, never by itself.
     _chromeTimer?.cancel();
-    // Auto-hide after 5s like the gallery; never while loading,
-    // on error, or while the settings sheet is open.
-    _chromeTimer = Timer(const Duration(seconds: 5), () {
-      if (!mounted || !_chromeVisible || _settingsOpen) return;
-      if (_busy || _pageImages.isEmpty || _error.isNotEmpty) {
-        _armChromeTimer();
-        return;
-      }
-      _setChrome(false);
-    });
+    _chromeTimer = null;
   }
 
   int get _readyCount {
@@ -8660,39 +8650,9 @@ class _MangaReaderState extends State<MangaReaderScreen>
     });
   }
 
-  void _edgeTap(int dir) {
-    if (_pageImages.isEmpty || _blocked) return;
-    if (!_vertical && _zoomed) return; // zoomed: edges pan, not page
-    final int base = _edgeTarget >= 0 ? _edgeTarget : _page;
-    final int target =
-        (base + dir).clamp(0, _pageImages.length - 1).toInt();
-    if (target == base && _edgeTarget >= 0) return;
-    _edgeTarget = target;
-    _edgeTimer?.cancel();
-    _edgeTimer = Timer(const Duration(milliseconds: 450), () {
-      if (_edgeTarget == target) _edgeTarget = -1;
-    });
-    if (_vertical) {
-      if (_scrollController.hasClients) {
-        final double stripW =
-            MediaQuery.sizeOf(context).width * _rollScale;
-        _scrollController.animateTo(
-            _offsetForPage(target, stripW).clamp(
-                0, _scrollController.position.maxScrollExtent),
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOut);
-      }
-      _onPageSettled(target, fromScroll: true);
-    } else {
-      _controller?.animateToPage(target,
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOut);
-    }
-  }
 
-  // Hand-timed tap/pinch (laneC): edge tap fires on pointer-up
-  // with no double-tap wait; middle tap waits 280ms only to tell
-  // single (chrome toggle) from double (zoom). Pinch in roll
+  // Hand-timed tap/pinch (laneC): tap waits 260ms only to tell
+  // single (chrome toggle) from double (zoom). No edge zones. Pinch in roll
   // mode zooms the WHOLE strip; page mode pinch is the
   // InteractiveViewer's, here it only suppresses the tap.
   void _onPointerDown(PointerDownEvent e) {
@@ -8793,48 +8753,33 @@ class _MangaReaderState extends State<MangaReaderScreen>
       return;
     }
     if ((e.localPosition - _downPos).distance > 18) return;
-    final double x = e.localPosition.dx;
-    // Zoomed: the whole width is zoom territory — double-tap
-    // anywhere zooms back out (edge zones used to swallow it).
-    final bool zoomedNow = _vertical
-        ? _rollScale > 1.05
-        : _zoomController.value.getMaxScaleOnAxis() > 1.05;
-    if (!zoomedNow && x < size.width * 0.18) {
-      _tapTimer?.cancel();
-      _chromeBeforeTap = null;
-      _edgeTap(-1);
-      return;
-    }
-    if (!zoomedNow && x > size.width * 0.82) {
-      _tapTimer?.cancel();
-      _chromeBeforeTap = null;
-      _edgeTap(1);
-      return;
-    }
+    // No edge-tap page turn (Ruposh 2026-12-30): left/right
+    // edge taps behave like any normal tap below — single tap
+    // toggles chrome, double tap zooms, page never changes.
     final DateTime now = DateTime.now();
     final bool isDouble = _lastMiddleTapAt != null &&
-        now.difference(_lastMiddleTapAt!).inMilliseconds < 320 &&
+        now.difference(_lastMiddleTapAt!).inMilliseconds < 260 &&
         (e.localPosition - _lastMiddleTapPos).distance < 72;
     if (isDouble) {
+      // Double tap = zoom ONLY. The pending single-tap chrome
+      // toggle is cancelled, so the bars never move (the old
+      // toggle-then-restore was the visible lag/glitch).
       _tapTimer?.cancel();
       _lastMiddleTapAt = null;
-      final bool? restore = _chromeBeforeTap;
       _chromeBeforeTap = null;
-      if (restore != null && restore != _chromeVisible) {
-        _setChrome(restore);
-      }
       _doubleTapZoomAt(e.localPosition, size);
       return;
     }
     _lastMiddleTapAt = now;
     _lastMiddleTapPos = e.localPosition;
-    // Single tap acts NOW, not after a 300ms wait.
-    _chromeBeforeTap = _chromeVisible;
-    _setChrome(!_chromeVisible);
+    // True single tap only: wait out the short double-tap
+    // window (260ms), then toggle chrome once. A second tap
+    // inside the window cancels this and zooms instead.
     _tapTimer?.cancel();
-    _tapTimer = Timer(const Duration(milliseconds: 320), () {
+    _tapTimer = Timer(const Duration(milliseconds: 260), () {
       _lastMiddleTapAt = null;
       _chromeBeforeTap = null;
+      if (mounted) _setChrome(!_chromeVisible);
     });
   }
 

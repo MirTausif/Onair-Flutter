@@ -169,6 +169,12 @@ String canonicalSiteId(String raw) {
       'bestjavpornme': 'bestjavporn', 'bestjavporntv': 'bestjavporn',
       'fullpornto': 'fullporn',
       'xmoviesite': 'xmovies', 'supjavcom': 'supjav',
+      'allpornstreamcom': 'allpornstream',
+      'xmoviesforyoucom': 'xmoviesforyou',
+      'paradisehillcc': 'paradisehill',
+      'enparadisehillcc': 'paradisehill',
+      'porndishcom': 'porndish',
+      'wwwporndishcom': 'porndish',
       'javmostws': 'javmost',
     };
     _canonicalSiteCache = cache;
@@ -209,6 +215,7 @@ class JavItem {
     required this.sources,
     this.durationSec = 0,
     this.views = 0,
+    this.uploadedAtMs = 0,
   });
   final String code;
   final String site;
@@ -221,6 +228,13 @@ class JavItem {
   // Real listing view count when the card itself carried one
   // ("1.2K views"); 0 = unknown, never invented for the UI.
   final int views;
+  // Real website upload time (epoch ms) when the listing card
+  // itself carried one (datetime attr / "3 hours ago"); 0 =
+  // unknown, never guessed. Drives the JAV fresh flame badge
+  // (Ruposh 2026-12-30: <=6h JUST IN, <=12h LATEST, <=24h NEW).
+  // Mutable: a live listing folding into a catalogue card
+  // carries its upload time onto that card.
+  int uploadedAtMs;
   // Second real poster for the same video (duplicate catalogue row
   // or a live listing from another site). The primary poster host
   // can hotlink-block (21,941 catalogue posters sit on
@@ -572,6 +586,58 @@ const List<AdultSite> westernSites = <AdultSite>[
       browsePagePath: '/latest-updates/{n}/'),
   AdultSite('xmovies', 'xMovies', 'https://xmovies.site', '/search/{d}/',
       'adult', pagePath: '/search/{d}/{n}/'),
+  // AllPornStream (Ruposh 2026-12-30): 1.1k+ producers/studios,
+  // full studio scenes. Public routes: search /?search=Q[&page=N],
+  // producer /producers/<slug>[?page=N], home latest /[?page=N].
+  // Cards are data-thumb-id/data-href/data-title/data-images
+  // blocks (Next.js), parsed by _allPornStreamListing; detail
+  // embeds (VOE/Dood/Streamtape/FileMoon) ride the generic
+  // western extractor + probeStream verify-before-show.
+  AdultSite('allpornstream', 'AllPornStream',
+      'https://allpornstream.com', '/?search={q}', 'adult',
+      pagePath: '/?search={q}&page={n}',
+      browsePath: '/',
+      browsePagePath: '/?page={n}'),
+  // XMoviesForYou (Ruposh 2026-12-30): WordPress studio-scene
+  // blog, /studios index + exact studio pages, post titles carry
+  // [Studio] Performer (Scene / date). Detail: Stream Online
+  // Server 1/2 embeds + Streamtape/Mixdrop/Doodstream download
+  // hosts (screenshots), seated as separate Source rows by
+  // _xMoviesForYouServers; landing pages resolve to the file.
+  AdultSite('xmoviesforyou', 'XMoviesForYou',
+      'https://xmoviesforyou.com', '/?s={p}', 'adult',
+      pagePath: '/page/{n}/?s={p}',
+      browsePath: '/',
+      browsePagePath: '/page/{n}/'),
+  // ParadiseHill (Ruposh 2026-12-30): full-length studio films.
+  // Public routes (provider evidence): search
+  // /search/?pattern=Q&page=N, browse /all/?sort=created_at&page=N,
+  // detail /<hex-id>/, studio /studio/<id>/<name> linked from
+  // /studios/?sort=by_likes. Age cookie is18=1 rides listing/
+  // detail fetches (app 18+ gate already open, like Pornhub).
+  // Cards parsed by _paradiseHillListing (hex detail anchors
+  // only); detail parts/servers ride the generic western
+  // extractor + probeStream verify-before-show.
+  AdultSite('paradisehill', 'ParadiseHill',
+      'https://en.paradisehill.cc', '/search/?pattern={p}&page={n}',
+      'adult',
+      pagePath: '/search/?pattern={p}&page={n}',
+      browsePath: '/all/?sort=created_at&page={n}',
+      browsePagePath: '/all/?sort=created_at&page={n}'),
+  // PornDish (Ruposh 2026-12-30): few big networks (BangBros,
+  // Brazzers, Naughty America, RealityKings, Sis Loves Me,
+  // TeamSkeet) plus a Networks shelf whose names (Dad Crush,
+  // Daughter Swap, Family Strokes, Perv Doctor, ShopLyfter...)
+  // are studios in this app. WordPress/bimber shape (public
+  // provider evidence): search /?s=Q, /page/N/?s=Q, browse /,
+  // /page/N/, scene /<slug>/, entry tags /video2/<slug>/, card
+  // titles carry [STUDIO] in front. Detail embeds (Streamtape
+  // etc.) ride the generic western extractor + probeStream.
+  AdultSite('porndish', 'PornDish', 'https://www.porndish.com',
+      '/?s={p}', 'adult',
+      pagePath: '/page/{n}/?s={p}',
+      browsePath: '/',
+      browsePagePath: '/page/{n}/'),
   AdultSite('pissvids', 'PissVids', 'https://pissvids.com', '/search/{q}',
       'adult', pagePath: '/search/{q}/{n}?size=99'),
   AdultSite('analvids', 'AnalVids', 'https://www.analvids.com',
@@ -1380,6 +1446,97 @@ _Built _buildFromRows(List<dynamic> rows, List<dynamic> parsed) {
   );
 }
 
+
+/// Studio-index tile parser for live studio discovery: only
+/// anchors into a producer/studio page seat a studio, name from
+/// the tile text (counts stripped) or the slug. Logo proof is
+/// strict: the tile img alt/title must equal the studio name, or
+/// its file must be logo-named AND carry the studio name — any
+/// other image (poster/photo/ambiguous) is rejected and the
+/// studio keeps its letter placeholder.
+void _parseStudioIndex(
+    String html, String pageUrl, Map<String, String> found,
+    {Set<String> roots = const <String>{
+      'producers',
+      'studios',
+      'studio'
+    }}) {
+  String flat(String v) => v
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
+      .trim();
+  const Set<String> junk = <String>{
+    'studios', 'studio', 'producers', 'producer', 'next', 'prev',
+    'previous', 'all', 'home', 'categories', 'actors', 'models',
+    'networks', 'network', 'pornstars', 'latest', 'popular', 'hot',
+    'trending',
+  };
+  for (final RegExpMatch m in RegExp(
+          r"""<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>""",
+          caseSensitive: false, dotAll: true)
+      .allMatches(html)) {
+    final String href = _abs(pageUrl, m.group(1) ?? '');
+    final Uri? u = Uri.tryParse(href);
+    if (u == null) continue;
+    final List<String> segs = u.pathSegments
+        .where((String e) => e.isNotEmpty)
+        .toList();
+    if (segs.length < 2 || !roots.contains(segs[0].toLowerCase())) {
+      continue;
+    }
+    final String inner = m.group(2) ?? '';
+    String name = _stripTags(inner)
+        .replaceAll(RegExp(r'\(?\b\d[\d,\.]*\s*(videos?|scenes?|movies?)?\)?',
+            caseSensitive: false), '')
+        .trim();
+    if (name.length < 2 || junk.contains(flat(name))) {
+      // Slug fallback: /studio/<id>/<name> or /producers/<slug>.
+      String slug = segs.last;
+      if (RegExp(r'^\d+$').hasMatch(slug)) continue;
+      name = Uri.decodeComponent(slug)
+          .replaceAll(RegExp(r'[-_]+'), ' ')
+          .trim();
+      if (name.length < 2 || junk.contains(flat(name))) continue;
+      name = name
+          .split(' ')
+          .map((String w) => w.isEmpty
+              ? w
+              : w[0].toUpperCase() + w.substring(1))
+          .join(' ');
+    }
+    if (found.containsKey(name) && (found[name] ?? '').isNotEmpty) {
+      continue;
+    }
+    String logo = '';
+    final RegExpMatch? img = RegExp(r'<img\b[^>]*>',
+            caseSensitive: false)
+        .firstMatch(inner);
+    if (img != null) {
+      final String tag = img.group(0) ?? '';
+      String attr(String n) =>
+          RegExp('$n=["\']([^"\']*)["\']', caseSensitive: false)
+                  .firstMatch(tag)
+                  ?.group(1) ??
+              '';
+      final String src = _abs(pageUrl,
+          attr('data-src').isNotEmpty ? attr('data-src') : attr('src'));
+      final String alt = flat(attr('alt'));
+      final String title = flat(attr('title'));
+      final String fileFlat =
+          flat(src.split('/').last.split('?').first);
+      final bool exactAlt =
+          alt == flat(name) || title == flat(name);
+      final bool logoFile = fileFlat.contains('logo') &&
+          fileFlat.replaceAll(' ', '').contains(
+              flat(name).replaceAll(' ', ''));
+      if (src.isNotEmpty && (exactAlt || logoFile)) logo = src;
+    }
+    if (!found.containsKey(name) || logo.isNotEmpty) {
+      found[name] = logo;
+    }
+  }
+}
+
 class JavCatalogue {
   JavCatalogue._();
   static final JavCatalogue instance = JavCatalogue._();
@@ -1395,6 +1552,17 @@ class JavCatalogue {
   // JAV studios (old JVH_STU 996 / JVH_LOGO 647 exact / JVH_LOGO_BG),
   // order = old hub order (MOODYZ, Madonna, S1 NO.1 STYLE, ...).
   List<String> javStudios = <String>[];
+  // Studios discovered live from AllPornStream / XMoviesForYou /
+  // ParadiseHill indexes (Ruposh 2026-12-30): name -> exact logo
+  // URL only when the index tile itself proves it (alt/title ==
+  // studio name, or a logo-named file carrying the name). Every
+  // other discovered studio keeps the letter placeholder; a
+  // poster/photo is never seated as a logo.
+  Map<String, String> discoveredStudioLogos = <String, String>{};
+  int discoveredStudioCount = 0;
+  int discoveredStudioAdded = 0;
+  int discoveredStudioLogoCount = 0;
+  bool _studioDiscoveryDone = false;
   Map<String, String> javStudioLogos = <String, String>{};
   Map<String, String> javStudioLogoBg = <String, String>{};
   bool loaded = false;
@@ -1438,7 +1606,109 @@ class JavCatalogue {
     if (studioLogos.isEmpty) return null; // not loaded yet: caching an
     // empty norm here pinned the letter placeholder forever (V/T).
     _studioLogosNorm ??= _normMap(studioLogos);
-    return _studioLogosNorm![_logoKey(name)];
+    final Map<String, String>? seated =
+        _studioLogosNorm![_logoKey(name)];
+    if (seated != null) return seated;
+    final String discovered = discoveredStudioLogos[name] ?? '';
+    if (discovered.isNotEmpty) {
+      return <String, String>{'u': discovered, 'bg': 'transparent'};
+    }
+    return null;
+  }
+
+  /// Merge live-discovered western studios into [studioList]:
+  /// normalised dedupe against the seated western list AND the
+  /// JAV studio list (a JAV studio never duplicates into the
+  /// western section), existing order kept, new names appended
+  /// alphabetically. Returns how many were actually added.
+  int mergeDiscoveredStudios(Map<String, String> found) {
+    final Set<String> have = <String>{
+      for (final List<String> e in studioList) _logoKey(e[0]),
+      for (final String e in javStudios) _logoKey(e),
+    };
+    final List<String> fresh = <String>[];
+    int logos = 0;
+    for (final MapEntry<String, String> e in found.entries) {
+      final String name = e.key.trim();
+      final String key = _logoKey(name);
+      if (name.length < 2 || key.isEmpty || !have.add(key)) continue;
+      fresh.add(name);
+      if (e.value.isNotEmpty && studioLogoFor(name) == null) {
+        discoveredStudioLogos[name] = e.value;
+        logos++;
+      }
+    }
+    fresh.sort((String a, String b) =>
+        a.toLowerCase().compareTo(b.toLowerCase()));
+    studioList = <List<String>>[
+      ...studioList,
+      for (final String n in fresh) <String>[n, ''],
+    ];
+    discoveredStudioAdded += fresh.length;
+    discoveredStudioLogoCount += logos;
+    if (fresh.isNotEmpty) logoTick.value++;
+    return fresh.length;
+  }
+
+  /// One live pass over the new sites' own studio indexes
+  /// (AllPornStream producers, XMoviesForYou studios, ParadiseHill
+  /// studios by likes, PornDish Networks + home menu). Paged until
+  /// an index page adds no new
+  /// studio name (cap 20 pages/site); a walled site contributes
+  /// nothing and never blocks the others. No bypass.
+  Future<void> discoverNewStudios() async {
+    if (_studioDiscoveryDone) return;
+    _studioDiscoveryDone = true;
+    final Map<String, String> found = <String, String>{};
+    Future<void> scan(String base, String Function(int) path,
+        {Map<String, String> headers =
+            const <String, String>{},
+        Set<String> roots = const <String>{
+          'producers',
+          'studios',
+          'studio'
+        }}) async {
+      for (int page = 1; page <= 20; page++) {
+        final AdultFetchResult r = await adultGet(base + path(page),
+            timeoutSec: 10, headers: headers);
+        if (!r.ok || r.blocked) return;
+        final int before = found.length;
+        _parseStudioIndex(r.body, r.url, found, roots: roots);
+        if (found.length == before) return;
+      }
+    }
+
+    await Future.wait(<Future<void>>[
+      scan('https://allpornstream.com',
+          (int n) => n <= 1 ? '/producers' : '/producers?page=$n'),
+      scan('https://xmoviesforyou.com',
+          (int n) => n <= 1 ? '/studios/' : '/studios/page/$n/'),
+      scan('https://en.paradisehill.cc',
+          (int n) => '/studios/?sort=by_likes&page=$n',
+          headers: const <String, String>{'Cookie': 'is18=1'}),
+      // PornDish: Networks shelf names are studios here, and the
+      // home menu carries the big networks. Roots stay PornDish-
+      // only so category/tag chrome on other indexes never seats.
+      scan('https://www.porndish.com',
+          (int n) => n <= 1 ? '/networks/' : '/networks/page/$n/',
+          roots: const <String>{
+            'networks',
+            'network',
+            'category',
+            'studios',
+            'studio',
+          }),
+      scan('https://www.porndish.com', (int n) => '/',
+          roots: const <String>{
+            'networks',
+            'network',
+            'category',
+            'studios',
+            'studio',
+          }),
+    ]);
+    discoveredStudioCount = found.length;
+    mergeDiscoveredStudios(found);
   }
 
   String indianLogoFor(String name) {
@@ -2538,6 +2808,9 @@ bool _trailerChallengeBody(String? body) {
       body.contains('cf-chl') ||
       body.contains('Attention Required') ||
       body.contains('Verify you are human') ||
+      body.contains('challenges.cloudflare.com') ||
+      body.contains('cf-mitigated') ||
+      body.contains('Enable JavaScript and cookies') ||
       body.contains('challenge-platform');
 }
 
@@ -2660,6 +2933,21 @@ bool _trailerPageProvesCode(String html, String pageUrl, String code) {
   if (_trailerHasDifferentCode(primary, code)) return false;
   final String path = Uri.tryParse(pageUrl)?.path ?? '';
   if (codeRe.hasMatch(path)) return true;
+  // JavFilms detail ids are DMM-style (RCTD-668 ->
+  // /video/1rctd00668, SVDVD-550 -> /video/1svdvd00550):
+  // the exact generated id segment proves the code even
+  // when the primary title is Japanese-only.
+  final RegExpMatch? cm =
+      RegExp(r'^([A-Za-z]+)-0*(\d+)$').firstMatch(code.trim());
+  if (cm != null) {
+    final String prefix = (cm.group(1) ?? '').toLowerCase();
+    final String num = (cm.group(2) ?? '').padLeft(5, '0');
+    final String lowPath = path.toLowerCase();
+    if (lowPath.contains('/video/1$prefix$num') ||
+        lowPath.contains('/video/$prefix$num')) {
+      return true;
+    }
+  }
   if (codeRe.hasMatch(primary)) return true;
   // Structured identity fields only: a code/dvd_id JSON field or
   // og:description naming the exact code. Exact code loose in
@@ -2906,8 +3194,10 @@ Future<(List<String>, int, bool)> _trailerDetailUrls(
     final String body = _trailerUnescape(bodyHtml);
     for (final RegExpMatch m in anchorRe.allMatches(body)) {
       final String href = (m.group(1) ?? '').trim();
-      final String text =
-          (m.group(2) ?? '').replaceAll(RegExp(r'<[^>]+>'), ' ');
+      // Card code often lives only in img alt / title /
+      // aria-label, which tag-stripping used to erase.
+      final String text = '${m.group(0) ?? ''}'
+          .replaceAll(RegExp(r'<[^>]+>'), ' ');
       final Uri? uri =
           Uri.tryParse(Uri.parse(base).resolve(href).toString());
       if (uri == null) continue;
@@ -2971,7 +3261,8 @@ Future<(List<String>, int, bool)> _trailerDetailUrls(
     final String stampJs = '(function(){try{'
         'var as=document.querySelectorAll("a");var n=0;var ok=false;'
         'for(var i=0;i<as.length;i++){var h=as[i].href||"";'
-        'var t=(h+" "+(as[i].textContent||"")).toUpperCase();'
+        'var t=(h+" "+(as[i].textContent||"")+" "+(as[i].title||"")+" "+(as[i].getAttribute("aria-label")||"")).toUpperCase();'
+        'var im=as[i].querySelector("img");if(im)t+=" "+((im.alt||"")+" "+(im.title||"")).toUpperCase();'
         'if(t.indexOf("$code")>=0||t.indexOf("$bare")>=0){ok=true;break;}'
         'if($readyWhen){n++;if(n>=1&&(document.body.innerText||"").toUpperCase().indexOf("$code")>=0){ok=true;break;}}}'
         'if(ok){var box=document.getElementById("onaStamp");'
@@ -2987,11 +3278,39 @@ Future<(List<String>, int, bool)> _trailerDetailUrls(
     if (_trailerChallengeBody(rendered)) blocked = true;
     if (rendered != null) scan(rendered, searchUrls.first, true);
   }
+  final bool cardFound = exact.isNotEmpty || videoCards.isNotEmpty;
+  // JavFilms direct detail candidates (DMM-style id + code
+  // slug): search itself is Cloudflare-walled, so a cardless
+  // search must not end the leg before the exact detail page
+  // is even asked. Every candidate still has to prove the
+  // exact code on its own page before anything seats.
+  if (host == 'javfilms.com') {
+    final RegExpMatch? cm =
+        RegExp(r'^([A-Za-z]+)-0*(\d+)$').firstMatch(code.trim());
+    if (cm != null) {
+      final String prefix = (cm.group(1) ?? '').toLowerCase();
+      final String rawNum = cm.group(2) ?? '';
+      final String num = rawNum.padLeft(5, '0');
+      final List<String> direct = <String>[
+        for (final String id in <String>[
+          '1$prefix$num',
+          '$prefix$num',
+          '$prefix-$rawNum',
+          '$prefix$rawNum',
+        ])
+          'https://javfilms.com/video/$id',
+      ];
+      exact.removeWhere(direct.contains);
+      exact.insertAll(0, direct);
+    }
+  }
   // A card found means the wall (if any) was on a guess path,
   // not the site: only a cardless blocked answer is Verify.
-  if (exact.isNotEmpty || videoCards.isNotEmpty) blocked = false;
+  if (cardFound) blocked = false;
   return (
-    <String>[...exact, ...videoCards].take(6).toList(),
+    <String>[...exact, ...videoCards]
+        .take(host == 'javfilms.com' ? 8 : 6)
+        .toList(),
     hiddenUsed,
     blocked,
   );
@@ -3209,10 +3528,11 @@ Future<JavTrailer?> _trailerFromSite(
             'if(b.type==="submit"||b.closest("form"))continue;'
             'var t=((b.textContent||b.value||"")+"").toLowerCase().trim();'
             'if(t.length<=40&&(t.indexOf("trailer")>=0||'
-            't.indexOf("preview")>=0)){b.click();break;}}}'
+            't.indexOf("preview")>=0)){d.dataset.onaStampTrailer="1";b.click();break;}}}'
             'var vs=document.querySelectorAll("video");var srcs="";'
             'for(var j=0;j<vs.length;j++){var v=vs[j];'
             'if(isFinite(v.duration)&&v.duration>900)continue;'
+            'if(!isFinite(v.duration)&&!d.dataset.onaStampTrailer)continue;'
             'var src=v.currentSrc||v.src||"";'
             'var so=v.querySelector("source");'
             'if(!src&&so)src=so.src||"";'
@@ -3356,7 +3676,12 @@ Future<List<JavTrailer>> fetchJavTrailers(String code) async {
     for (final JavTrailer? t in both)
       if (t != null) t,
   ];
-  if (out.isNotEmpty) {
+  // Never cache a JavTrailers-only pair while JavFilms is
+  // Cloudflare-walled: after Verify that stale pair hid the
+  // JavFilms row for 30 minutes (phone 2026-12-30).
+  if (out.isNotEmpty &&
+      (out.any((JavTrailer t) => t.siteName == 'JAVFilms') ||
+          !javFilmsTrailerVerify.value)) {
     _javTrailerListCache[c] =
         (out, DateTime.now().millisecondsSinceEpoch);
   }
@@ -4518,6 +4843,7 @@ List<JavItem> _parseArticleListing(
       siteName: site.name,
       sources: <JavSource>[JavSource(site.id, href, 0)],
       durationSec: _durationOf(inner),
+      uploadedAtMs: _uploadedAtMsOf(inner),
     ));
   }
   return out;
@@ -4532,6 +4858,54 @@ List<JavItem> _parseArticleListing(
 /// to the code, never to the URL) so sources are not lost.
 /// Thumb-anchor and title-anchor for the same video are merged:
 /// taking the first anchor alone gave poster + URL-as-title cards.
+/// Real upload time printed on the listing card itself, epoch
+/// ms; 0 when the card carries none (never guessed from list
+/// position or catalogue order). Accepts a machine datetime
+/// (datetime=/datePublished/uploadDate with a time part) and a
+/// relative "N minutes/hours ago" label. A bare calendar date
+/// has no time, so it cannot prove <=24h and is not used.
+int _uploadedAtMsOf(String inner) {
+  final int now = DateTime.now().millisecondsSinceEpoch;
+  for (final RegExp re in <RegExp>[
+    RegExp(r'datetime=["\']([^"\']+)["\']', caseSensitive: false),
+    RegExp(r'"(?:datePublished|uploadDate|dateCreated)"\s*:\s*"([^"]+)"',
+        caseSensitive: false),
+    RegExp(r'(?:datePublished|uploadDate|itemprop=["\']datePublished["\'][^>]*content)=["\']([^"\']+)["\']',
+        caseSensitive: false),
+  ]) {
+    final RegExpMatch? m = re.firstMatch(inner);
+    final String v = (m?.group(1) ?? '').trim();
+    // Time part required: date-only cannot prove the hour band.
+    if (!RegExp(r'[T ]\d{1,2}:\d{2}').hasMatch(v)) continue;
+    final DateTime? d = DateTime.tryParse(v.replaceAll(' ', 'T'));
+    if (d == null) continue;
+    final int ms = d.millisecondsSinceEpoch;
+    // Future-dated (site clock ahead) is not proof of fresh.
+    if (ms > 0 && ms <= now + 5 * 60 * 1000) return ms;
+  }
+  final String text = inner.replaceAll(RegExp(r'<[^>]+>'), ' ');
+  final RegExpMatch? rel = RegExp(
+          r'\b(\d+|a|an)\s+(minutes?|mins?|hours?|hrs?)\s+ago\b',
+          caseSensitive: false)
+      .firstMatch(text);
+  if (rel != null) {
+    final String nRaw = (rel.group(1) ?? '').toLowerCase();
+    final int n = (nRaw == 'a' || nRaw == 'an')
+        ? 1
+        : int.tryParse(nRaw) ?? 0;
+    if (n > 0) {
+      final bool hours = (rel.group(2) ?? '').toLowerCase().startsWith('h');
+      return now - n * (hours ? 3600000 : 60000);
+    }
+  }
+  if (RegExp(r'\bjust\s+(?:now|added|uploaded|posted)\b',
+          caseSensitive: false)
+      .hasMatch(text)) {
+    return now;
+  }
+  return 0;
+}
+
 /// View count printed on the listing card itself ("1.2K views",
 /// "3,456 views"); 0 when the card carries none.
 int _viewsOf(String inner) {
@@ -4947,6 +5321,19 @@ List<JavItem> _parseListing(String html, AdultSite site, String pageUrl,
   if (site.tag == 'webseries') {
     return _parseArticleListing(html, site, pageUrl, limit);
   }
+  if (site.id == 'allpornstream') {
+    final List<JavItem> aps =
+        _allPornStreamListing(html, site, pageUrl, limit, exactCode);
+    if (aps.isNotEmpty) return aps;
+    // Shape changed / shell page: generic parser + hidden render
+    // rescue below, never invented cards.
+  }
+  if (site.id == 'paradisehill') {
+    // Hex-detail shape is proven; generic anchors would seat
+    // studio/category chrome as cards. Empty stays empty and
+    // the caller's render/Verify honesty decides.
+    return _paradiseHillListing(html, site, pageUrl, limit, exactCode);
+  }
   if (site.id == 'xhamster') {
     final List<JavItem> xh = _xhamsterListing(html, site, limit, exactCode);
     if (xh.isNotEmpty) return xh;
@@ -5006,6 +5393,7 @@ List<JavItem> _parseListing(String html, AdultSite site, String pageUrl,
       }
     }
     final int views = _viewsOf(inner);
+    final int uploaded = _uploadedAtMsOf(inner);
     final JavItem? old = byHref[href];
     if (old == null) {
       order.add(href);
@@ -5024,6 +5412,7 @@ List<JavItem> _parseListing(String html, AdultSite site, String pageUrl,
         ],
         durationSec: duration,
         views: views,
+        uploadedAtMs: uploaded,
       )..javProven = !javSite && code.isNotEmpty;
     } else {
       final String mergedTitle =
@@ -5045,6 +5434,8 @@ List<JavItem> _parseListing(String html, AdultSite site, String pageUrl,
         ],
         durationSec: duration > old.durationSec ? duration : old.durationSec,
         views: views > old.views ? views : old.views,
+        uploadedAtMs:
+            uploaded > old.uploadedAtMs ? uploaded : old.uploadedAtMs,
       )..javProven = old.javProven || (!javSite && code.isNotEmpty);
     }
   }
@@ -5155,6 +5546,182 @@ List<JavItem> _parseListing(String html, AdultSite site, String pageUrl,
   return cleaned;
 }
 
+/// AllPornStream cards: Next.js blocks carrying data-thumb-id,
+/// data-href (video page), data-title (real title) and
+/// data-images (JSON thumbnail list); producer/actor anchors and
+/// the duration badge sit inside the same card block. The generic
+/// anchor parser only saw the producer/actor links, so no video
+/// card ever seated. Western rules: real title + source thumbnail
+/// only, code/U only when the title itself proves a JAV code.
+List<JavItem> _allPornStreamListing(String html, AdultSite site,
+    String pageUrl, int limit, String exactCode) {
+  final RegExp cardRe = RegExp(
+      r'''<[^>]*\bdata-thumb-id=["'][^"']*["'][^>]*>''',
+      caseSensitive: false);
+  final List<RegExpMatch> cards = cardRe.allMatches(html).toList();
+  if (cards.isEmpty) return <JavItem>[];
+  String attr(String tag, String name) {
+    final RegExpMatch? m = RegExp(
+            '\\b$name=(?:"([^"]*)"|' + "'" + '([^' + "'" + ']*)' + "')",
+            caseSensitive: false)
+        .firstMatch(tag);
+    if (m == null) return '';
+    return _unescape(m.group(1) ?? m.group(2) ?? '').trim();
+  }
+
+  final List<JavItem> out = <JavItem>[];
+  final Set<String> seen = <String>{};
+  for (int i = 0; i < cards.length && out.length < limit; i++) {
+    final String tag = cards[i].group(0) ?? '';
+    final String href = _abs(pageUrl, attr(tag, 'data-href'));
+    if (href.isEmpty || !seen.add(href)) continue;
+    final Uri? u = Uri.tryParse(href);
+    if (u == null ||
+        !u.host.toLowerCase().contains('allpornstream') ||
+        u.pathSegments.any((String e) => const <String>{
+              'producers',
+              'actors',
+              'categories',
+              'tags',
+            }.contains(e.toLowerCase()))) {
+      continue;
+    }
+    final String title =
+        cleanListingTitle(attr(tag, 'data-title'), siteName: site.name);
+    if (title.isEmpty) continue;
+    String poster = '';
+    final RegExpMatch? img =
+        RegExp(r'https?://[^\s"\\]+').firstMatch(attr(tag, 'data-images'));
+    if (img != null) poster = _abs(pageUrl, img.group(0) ?? '');
+    if (!isRealPosterUrl(poster)) continue;
+    final int end = i + 1 < cards.length ? cards[i + 1].start : html.length;
+    final String block = html.substring(cards[i].start,
+        end > cards[i].start + 6000 ? cards[i].start + 6000 : end);
+    final String code = provenWesternJavCode(title);
+    if (exactCode.isNotEmpty &&
+        code.replaceAll('-MR', '') != exactCode.replaceAll('-MR', '')) {
+      continue;
+    }
+    out.add(JavItem(
+      code: code,
+      site: site.id,
+      title: title,
+      poster: poster,
+      url: href,
+      siteName: site.name,
+      sources: <JavSource>[
+        JavSource(site.id, href, 0,
+            proven:
+                code.isNotEmpty && hasUncensoredMarker('$title $href'))
+      ],
+      durationSec: _durationOf(_stripTags(block)),
+      views: _viewsOf(block),
+      uploadedAtMs: _uploadedAtMsOf(block),
+    )..javProven = code.isNotEmpty);
+  }
+  return out;
+}
+
+
+/// ParadiseHill cards: detail pages are /<hex-id>/ with Schema.org
+/// Movie microdata; studio/category/actor anchors share the page
+/// and must never seat as videos. Only hex-detail anchors with
+/// their own real poster + real title seat. Western rules: code/U
+/// only when the title itself proves a JAV code.
+List<JavItem> _paradiseHillListing(String html, AdultSite site,
+    String pageUrl, int limit, String exactCode) {
+  final RegExp anchor = RegExp(
+      r"""<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>""",
+      caseSensitive: false,
+      dotAll: true);
+  final List<RegExpMatch> matches = anchor.allMatches(html).toList();
+  final Map<String, JavItem> byHref = <String, JavItem>{};
+  final List<String> order = <String>[];
+  for (int ai = 0; ai < matches.length; ai++) {
+    final RegExpMatch m = matches[ai];
+    final String href = _abs(pageUrl, m.group(1) ?? '');
+    final Uri? u = Uri.tryParse(href);
+    if (u == null ||
+        !u.host.toLowerCase().contains('paradisehill') ||
+        !RegExp(r'^/[0-9a-f]{8,}/?$', caseSensitive: false)
+            .hasMatch(u.path)) {
+      continue;
+    }
+    final String inner = m.group(2) ?? '';
+    String poster = _posterFromHtml(inner, pageUrl);
+    String title = _titleFromHtml(inner, m.group(0) ?? '', site.name);
+    int duration = _durationOf(inner);
+    if (poster.isEmpty || title.isEmpty || duration == 0) {
+      int to = m.end + 2500;
+      if (to > html.length) to = html.length;
+      for (int aj = ai + 1; aj < matches.length; aj++) {
+        if (_abs(pageUrl, matches[aj].group(1) ?? '') != href) {
+          if (matches[aj].start < to) to = matches[aj].start;
+          break;
+        }
+      }
+      if (to > m.end) {
+        final String region = html.substring(m.end, to);
+        if (poster.isEmpty) poster = _posterFromHtml(region, pageUrl);
+        if (title.isEmpty) {
+          final RegExpMatch? name = RegExp(
+                  r"""itemprop=["']name["'][^>]*>([^<]{2,})<""",
+                  caseSensitive: false)
+              .firstMatch(region);
+          if (name != null) {
+            title = cleanListingTitle(_unescape(name.group(1) ?? ''),
+                siteName: site.name);
+          }
+        }
+        if (duration == 0) duration = _durationOf(region);
+      }
+    }
+    if (title.isEmpty || !isRealPosterUrl(poster)) continue;
+    final String code = provenWesternJavCode(title);
+    if (exactCode.isNotEmpty &&
+        code.replaceAll('-MR', '') != exactCode.replaceAll('-MR', '')) {
+      continue;
+    }
+    final JavItem? old = byHref[href];
+    if (old == null) {
+      if (order.length >= limit) break;
+      order.add(href);
+      byHref[href] = JavItem(
+        code: code,
+        site: site.id,
+        title: title,
+        poster: poster,
+        url: href,
+        siteName: site.name,
+        sources: <JavSource>[
+          JavSource(site.id, href, 0,
+              proven:
+                  code.isNotEmpty && hasUncensoredMarker('$title $href'))
+        ],
+        durationSec: duration,
+        views: _viewsOf(inner),
+        uploadedAtMs: _uploadedAtMsOf(inner),
+      )..javProven = code.isNotEmpty;
+    } else if (title.length > old.title.length) {
+      byHref[href] = JavItem(
+        code: old.code.isNotEmpty ? old.code : code,
+        site: site.id,
+        title: title,
+        poster: old.poster,
+        url: href,
+        siteName: site.name,
+        sources: old.sources,
+        durationSec:
+            duration > old.durationSec ? duration : old.durationSec,
+        views: old.views,
+        uploadedAtMs: _uploadedAtMsOf(inner) > old.uploadedAtMs
+            ? _uploadedAtMsOf(inner)
+            : old.uploadedAtMs,
+      )..javProven = old.javProven || code.isNotEmpty;
+    }
+  }
+  return <JavItem>[for (final String h in order) byHref[h]!];
+}
 
 // ------------------------------------------------------------ live search
 
@@ -5836,6 +6403,7 @@ List<JavItem> _supjavCards(String html, AdultSite site,
               proven: hasUncensoredMarker(_stripTags(seg)))
         ],
         durationSec: _durationOf(seg),
+        uploadedAtMs: _uploadedAtMsOf(seg),
       );
     } else {
       if (title.length <= old.title.length) title = old.title;
@@ -5855,6 +6423,9 @@ List<JavItem> _supjavCards(String html, AdultSite site,
         durationSec: old.durationSec > 0
             ? old.durationSec
             : _durationOf(seg),
+        uploadedAtMs: _uploadedAtMsOf(seg) > old.uploadedAtMs
+            ? _uploadedAtMsOf(seg)
+            : old.uploadedAtMs,
       );
     }
   }
@@ -6095,6 +6666,7 @@ List<JavItem> _missavCards(String html, AdultSite site,
         siteName: site.name,
         sources: <JavSource>[JavSource(site.id, href, 0, proven: unc)],
         durationSec: _durationOf(seg),
+        uploadedAtMs: _uploadedAtMsOf(seg),
       );
     } else {
       if (title.length <= old.title.length) title = old.title;
@@ -6113,6 +6685,9 @@ List<JavItem> _missavCards(String html, AdultSite site,
         ],
         durationSec:
             old.durationSec > 0 ? old.durationSec : _durationOf(seg),
+        uploadedAtMs: _uploadedAtMsOf(seg) > old.uploadedAtMs
+            ? _uploadedAtMsOf(seg)
+            : old.uploadedAtMs,
       );
     }
   }
@@ -6366,7 +6941,9 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
           timeoutSec: 6,
           headers: site.id == 'xhamster'
               ? const <String, String>{'User-Agent': _desktopUa}
-              : const <String, String>{});
+              : site.id == 'paradisehill'
+                  ? const <String, String>{'Cookie': 'is18=1'}
+                  : const <String, String>{});
   // A search that redirected to the site/language home did not
   // search: its homepage cards are not results for this query.
   bool landedHome(String url) {
@@ -10339,16 +10916,249 @@ Future<List<JavItem>> westernSearch(String query,
 const List<String> studioSearchOrder = <String>[
   'fullporn',
   'xmovies',
+  'allpornstream',
+  'xmoviesforyou',
+  'paradisehill',
+  'porndish',
   'pissvids',
   'analvids',
   'hqporner',
   'trexporn',
 ];
 
+/// AllPornStream studio leg: the site's own producer page
+/// (/producers/<slug>) is the exact-studio list — every card on
+/// it is that studio by construction, all 1.1k+ producers
+/// reachable the same way, paged with ?page=N. Slug spelling
+/// variants (dash vs joined) are tried only on an empty answer;
+/// a producer page that proves nothing falls back to the site
+/// search for the studio name, and a proven wall surfaces
+/// Verify instead of a silent drop. No bypass.
+Future<LiveSiteResult> _allPornStreamStudio(
+    AdultSite site, String studio, int page) async {
+  final String flat = studio
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
+      .trim();
+  if (flat.isEmpty) {
+    return LiveSiteResult(site, <JavItem>[], false, false,
+        reachable: true);
+  }
+  final List<String> slugs = <String>{
+    flat.replaceAll(' ', '-'),
+    flat.replaceAll(' ', ''),
+  }.toList();
+  for (final String slug in slugs) {
+    final String url = '${site.base}/producers/$slug'
+        '${page > 1 ? '?page=$page' : ''}';
+    final AdultFetchResult r = await adultGet(url, timeoutSec: 10);
+    if (r.blocked) {
+      return LiveSiteResult(site, <JavItem>[], true, false);
+    }
+    if (!r.ok) continue;
+    final List<JavItem> items =
+        await parseListingBg(r.body, site, r.url, limit: 80);
+    if (items.isNotEmpty) {
+      return LiveSiteResult(site, items, false, false, reachable: true);
+    }
+  }
+  // No producer page proved the studio (slug differs / not
+  // carried): site search for the studio name is the fallback,
+  // with its own Verify/reachable honesty.
+  return liveSearchSite(site, studio, page: page);
+}
+
+/// XMoviesForYou studio leg: /studios is the site's own studio
+/// index (Ruposh link), so the exact studio page under it is the
+/// studio list by construction. Slug variants (dash vs joined)
+/// and the singular /studio/ spelling are tried only on an empty
+/// answer; a page proves the studio only when its cards carry the
+/// studio name in title/url (post titles are [Studio] ...), so a
+/// 404/search shell never seats wrong-studio rows. Nothing proven
+/// falls back to site search; a proven wall surfaces Verify.
+Future<LiveSiteResult> _xMoviesForYouStudio(
+    AdultSite site, String studio, int page) async {
+  final String flat = studio
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
+      .trim();
+  if (flat.isEmpty) {
+    return LiveSiteResult(site, <JavItem>[], false, false,
+        reachable: true);
+  }
+  final List<String> slugs = <String>{
+    flat.replaceAll(' ', '-'),
+    flat.replaceAll(' ', ''),
+  }.toList();
+  final String joined = flat.replaceAll(' ', '');
+  for (final String root in <String>['studios', 'studio']) {
+    for (final String slug in slugs) {
+      final String url = '${site.base}/$root/$slug/'
+          '${page > 1 ? 'page/$page/' : ''}';
+      final AdultFetchResult r = await adultGet(url, timeoutSec: 10);
+      if (r.blocked) {
+        return LiveSiteResult(site, <JavItem>[], true, false);
+      }
+      if (!r.ok) continue;
+      final List<JavItem> items =
+          await parseListingBg(r.body, site, r.url, limit: 80);
+      final List<JavItem> exact = items
+          .where((JavItem it) =>
+              '${it.title} ${it.url}'
+                  .toLowerCase()
+                  .replaceAll(RegExp(r'[^a-z0-9]+'), '')
+                  .contains(joined))
+          .toList();
+      if (exact.isNotEmpty) {
+        return LiveSiteResult(site, exact, false, false,
+            reachable: true);
+      }
+    }
+  }
+  return liveSearchSite(site, studio, page: page);
+}
+
+
+/// ParadiseHill studio leg: /studios/?sort=by_likes (Ruposh link)
+/// is the site's own studio index; its /studio/<id>/<name> links
+/// carry the numeric id a slug guess cannot invent. Index pages
+/// 1-3 are scanned in parallel for an exact studio-name match,
+/// then that studio page is fetched sorted by likes where the
+/// site supports it (?sort=by_likes&page=N). No exact link ->
+/// site search fallback; a proven wall surfaces Verify.
+Future<LiveSiteResult> _paradiseHillStudio(
+    AdultSite site, String studio, int page) async {
+  String flat(String v) => v
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
+      .trim();
+  final String want = flat(studio);
+  if (want.isEmpty) {
+    return LiveSiteResult(site, <JavItem>[], false, false,
+        reachable: true);
+  }
+  const Map<String, String> cookie = <String, String>{
+    'Cookie': 'is18=1'
+  };
+  final List<AdultFetchResult> index =
+      await Future.wait(<Future<AdultFetchResult>>[
+    for (int i = 1; i <= 3; i++)
+      adultGet('${site.base}/studios/?sort=by_likes&page=$i',
+          timeoutSec: 10, headers: cookie),
+  ]);
+  if (index.every((AdultFetchResult r) => r.blocked)) {
+    return LiveSiteResult(site, <JavItem>[], true, false);
+  }
+  String studioUrl = '';
+  final RegExp anchor = RegExp(
+      r"""<a\b[^>]*href=["']([^"']*/studio/[^"']+)["'][^>]*>(.*?)</a>""",
+      caseSensitive: false,
+      dotAll: true);
+  for (final AdultFetchResult r in index) {
+    if (!r.ok || r.blocked) continue;
+    for (final RegExpMatch m in anchor.allMatches(r.body)) {
+      final String href = _abs(r.url, m.group(1) ?? '');
+      final String text = flat(_stripTags(m.group(2) ?? ''));
+      final List<String> segs = (Uri.tryParse(href)?.pathSegments ??
+              const <String>[])
+          .where((String e) => e.isNotEmpty)
+          .toList();
+      final String slugName =
+          segs.length >= 3 ? flat(Uri.decodeComponent(segs[2])) : '';
+      if (text == want || slugName == want) {
+        studioUrl = href;
+        break;
+      }
+    }
+    if (studioUrl.isNotEmpty) break;
+  }
+  if (studioUrl.isNotEmpty) {
+    final String sep = studioUrl.contains('?') ? '&' : '?';
+    final AdultFetchResult r = await adultGet(
+        '$studioUrl${sep}sort=by_likes&page=$page',
+        timeoutSec: 10,
+        headers: cookie);
+    if (r.blocked) {
+      return LiveSiteResult(site, <JavItem>[], true, false);
+    }
+    if (r.ok) {
+      final List<JavItem> items =
+          await parseListingBg(r.body, site, r.url, limit: 80);
+      if (items.isNotEmpty) {
+        return LiveSiteResult(site, items, false, false,
+            reachable: true);
+      }
+    }
+  }
+  return liveSearchSite(site, studio, page: page);
+}
+
+
+/// PornDish studio leg: few big networks in the menu plus a
+/// Networks shelf (Dad Crush, Daughter Swap, Family Strokes,
+/// Freeuse Fantasy, Hijab Hookup, I Made Porn, Not My Grandpa,
+/// Perv Doctor, Perv Therapy, ShopLyfter, Stay Home POV, Tiny
+/// Sis...) whose names are studios in this app (Ruposh
+/// screenshots 2026-12-30). Exact network/studio page candidates
+/// are tried; a page proves the studio only when its cards carry
+/// the studio name in title/url (card titles are [STUDIO] ...),
+/// so a 404/home shell never seats wrong-studio rows. Nothing
+/// proven falls back to site search; a proven wall surfaces
+/// Verify. No bypass.
+Future<LiveSiteResult> _pornDishStudio(
+    AdultSite site, String studio, int page) async {
+  final String flat = studio
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
+      .trim();
+  if (flat.isEmpty) {
+    return LiveSiteResult(site, <JavItem>[], false, false,
+        reachable: true);
+  }
+  final List<String> slugs = <String>{
+    flat.replaceAll(' ', '-'),
+    flat.replaceAll(' ', ''),
+  }.toList();
+  final String joined = flat.replaceAll(' ', '');
+  for (final String root in <String>[
+    'networks',
+    'network',
+    'video2',
+    'category',
+    'studios',
+    'studio',
+    'tag',
+  ]) {
+    for (final String slug in slugs) {
+      final String url = '${site.base}/$root/$slug/'
+          '${page > 1 ? 'page/$page/' : ''}';
+      final AdultFetchResult r = await adultGet(url, timeoutSec: 10);
+      if (r.blocked) {
+        return LiveSiteResult(site, <JavItem>[], true, false);
+      }
+      if (!r.ok) continue;
+      final List<JavItem> items =
+          await parseListingBg(r.body, site, r.url, limit: 80);
+      final List<JavItem> exact = items
+          .where((JavItem it) =>
+              '${it.title} ${it.url}'
+                  .toLowerCase()
+                  .replaceAll(RegExp(r'[^a-z0-9]+'), '')
+                  .contains(joined))
+          .toList();
+      if (exact.isNotEmpty) {
+        return LiveSiteResult(site, exact, false, false,
+            reachable: true);
+      }
+    }
+  }
+  return liveSearchSite(site, studio, page: page);
+}
+
 /// Studio search rule: adult-tag sites only (FullPorn > xMovies > other
 /// adult), JAV-tag sites excluded. Source thumbnail only (parseListing).
 /// Progressive (Part2/61): [onItems] fires per site as it lands —
-/// Blacked sat on a blank spinner until the slowest of 6 sites
+/// Blacked sat on a blank spinner until the slowest site
 /// answered, then 8 FullPorn placeholder cards appeared at once
 /// and their thumbnails only started then. The returned list is
 /// unchanged: rule order, matched studio rows first.
@@ -10400,7 +11210,7 @@ Future<List<JavItem>> studioSearch(String studio,
   }
 
   // Parallel, results kept in rule order (FullPorn > xMovies > others):
-  // sequential was up to 6 sites x backup domains of waiting.
+  // sequential was every site x backup domains of waiting.
   final List<AdultSite> sites = <AdultSite>[
     for (final String id in studioSearchOrder)
       if (enabled == null || enabled.contains(id))
@@ -10422,8 +11232,15 @@ Future<List<JavItem>> studioSearch(String studio,
   }
   final List<LiveSiteResult> results =
       await Future.wait(sites.map((AdultSite s) async {
-    final LiveSiteResult r =
-        await liveSearchSite(s, studio, page: page);
+    final LiveSiteResult r = s.id == 'allpornstream'
+        ? await _allPornStreamStudio(s, studio, page)
+        : s.id == 'xmoviesforyou'
+            ? await _xMoviesForYouStudio(s, studio, page)
+            : s.id == 'paradisehill'
+                ? await _paradiseHillStudio(s, studio, page)
+                : s.id == 'porndish'
+                    ? await _pornDishStudio(s, studio, page)
+                : await liveSearchSite(s, studio, page: page);
     if (r.verify && onVerify != null && page <= 1 && s.id != 'hqporner') {
       onVerify(s);
     }
@@ -10992,6 +11809,7 @@ List<JavItem> parseHentaiListing(String html, AdultSite site, String pageUrl,
       sources: <JavSource>[JavSource(site.id, a.href, 0)],
       durationSec: _durationOf(region),
       views: _viewsOf(region),
+      uploadedAtMs: _uploadedAtMsOf(region),
     ));
   }
   return out;
@@ -11472,7 +12290,9 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
               // xplayerSettings:null (live 2026-12-25).
               headers: site.id == 'xhamster'
                   ? const <String, String>{'User-Agent': _desktopUa}
-                  : const <String, String>{});
+                  : site.id == 'paradisehill'
+                      ? const <String, String>{'Cookie': 'is18=1'}
+                      : const <String, String>{});
   List<JavItem> items =
       r.ok ? await parseListingBg(r.body, site, r.url, limit: 80) : <JavItem>[];
   // SupJav only: old ".posts a" numeric cards or nothing.
@@ -15205,7 +16025,9 @@ Future<List<AdultServer>> _resolveServersPage(
           referer: source.pageUrl.isNotEmpty ? source.pageUrl : pageUrl,
           headers: html5Cookie
               ? const <String, String>{'Cookie': 'html5=1'}
-              : const <String, String>{});
+              : source.site == 'paradisehill'
+                  ? const <String, String>{'Cookie': 'is18=1'}
+                  : const <String, String>{});
   // Sxyprn plain post fetches answer 403 intermittently (~half,
   // live 2026-12-25, any Referer): one plain retry usually lands
   // the raw vnfo page and skips the 10 s hidden render entirely.
@@ -15480,6 +16302,118 @@ Future<List<AdultServer>> _resolveServersPage(
           uncensored: source.uncensored,
           rank: _xmServerRank(label),
           referer: source.url));
+    }
+  }
+
+  // XMoviesForYou detail (Ruposh screenshots 2026-12-30): Stream
+  // Online Server 1/2 embeds plus STREAMTAPE/MIXDROP/DOODSTREAM
+  // download buttons (my3cloud/mixdroop/streamtape landings).
+  // Every proven host seats as its own Source row; a download
+  // landing (/v/ /d/ /f/) is rewritten to its embed twin so the
+  // resolver fetches the file page, never seats the landing as
+  // the stream. Same host+id via Server button and download
+  // button is ONE row (Server label wins). Green still comes
+  // only from probeStream downstream.
+  if (source.site == 'xmoviesforyou') {
+    final Set<String> xmfySeen = <String>{};
+    void addXmfy(String raw, String context) {
+      String u = raw.replaceAll('&amp;', '&').trim();
+      if (u.startsWith('//')) u = 'https:$u';
+      if (u.startsWith('/')) u = _abs(source.url, u);
+      final Uri? uri = Uri.tryParse(u);
+      if (uri == null ||
+          (uri.scheme != 'http' && uri.scheme != 'https') ||
+          !_serverHostRe.hasMatch(_hostOf(u)) ||
+          isAdStreamUrl(u, label: context)) {
+        return;
+      }
+      final String host = _hostOf(u);
+      String path = uri.path;
+      // Landing -> embed twin (actual file route, not landing).
+      if (RegExp(r'^/[vdf]/', caseSensitive: false).hasMatch(path) &&
+          (host.contains('streamtape') ||
+              host.contains('mixdrop') ||
+              host.contains('m1xdrop') ||
+              host.contains('mxdrop') ||
+              host.contains('mixdroop') ||
+              host.contains('dood') ||
+              host.contains('myvidplay') ||
+              host.contains('ds2play'))) {
+        path = '/e/${path.split('/')[2]}';
+      }
+      u = '${uri.scheme}://${uri.host}$path'
+          '${uri.hasQuery ? '?${uri.query}' : ''}';
+      final String idKey = '$host$path'.toLowerCase();
+      if (!xmfySeen.add(idKey)) {
+        // Same host+id again with a Server label: upgrade the
+        // seated row's name/rank, never a duplicate row.
+        final RegExpMatch? dupSrv = RegExp(r'server\s*(\d{1,2})',
+                caseSensitive: false)
+            .firstMatch(context);
+        if (dupSrv != null) {
+          final int idx = out.indexWhere((AdultServer x) =>
+              x.embedUrl == u || x.streamUrl == u);
+          if (idx >= 0 && !out[idx].name.startsWith('Server ')) {
+            final AdultServer old = out[idx];
+            out[idx] = AdultServer(
+                site: old.site,
+                pageUrl: old.pageUrl,
+                name: 'Server ${dupSrv.group(1)} ${old.name}',
+                streamUrl: old.streamUrl,
+                embedUrl: old.embedUrl,
+                quality: old.quality,
+                uncensored: old.uncensored,
+                rank: int.tryParse(dupSrv.group(1) ?? '9') ?? 9,
+                referer: old.referer);
+          }
+        }
+        return;
+      }
+      if (!seen.add(u)) return;
+      final RegExpMatch? srv = RegExp(r'server\s*(\d{1,2})',
+              caseSensitive: false)
+          .firstMatch(context);
+      final String hostLabel = _jvmLabel(u, '');
+      final String label = srv != null
+          ? 'Server ${srv.group(1)} $hostLabel'
+          : hostLabel;
+      final int rank = srv != null
+          ? (int.tryParse(srv.group(1) ?? '9') ?? 9)
+          : hostLabel == 'STREAMTAPE'
+              ? 12
+              : hostLabel == 'MIXDROP'
+                  ? 13
+                  : hostLabel == 'DOOD'
+                      ? 14
+                      : 15;
+      final bool stream = u.contains('.m3u8') || u.contains('.mp4');
+      out.add(AdultServer(
+          site: source.site,
+          pageUrl: source.url,
+          name: label,
+          streamUrl: stream ? u : '',
+          embedUrl: stream ? '' : u,
+          quality: _qualityOf(u),
+          uncensored: source.uncensored,
+          rank: rank,
+          referer: source.url));
+    }
+
+    // Anchors/buttons/iframes/data-* in page order, with the
+    // element's own text (STREAMTAPE, Server 1, ...) as context.
+    for (final RegExpMatch m in RegExp(
+            r'''<(?:a|button|iframe)\b[^>]*(?:href|src|data-(?:src|embed|link|server))=["']([^"']+)["'][^>]*>([^<]{0,60})''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      addXmfy(m.group(1) ?? '', m.group(2) ?? '');
+    }
+    // Bare known-host URLs anywhere else in the page (JSON/script
+    // embeds the element scan missed), no invented label.
+    for (final RegExpMatch m in RegExp(r'https?://[^\s"<>\\]+',
+            caseSensitive: false)
+        .allMatches(html)) {
+      addXmfy((m.group(0) ?? '').replaceAll(RegExp(r'[),.;]+$'), ''),
+          '');
     }
   }
 
@@ -16055,7 +16989,8 @@ Future<List<AdultServer>> _resolveServersPage(
             ? 12
             : (source.site == 'xhamster' ||
                     source.site == 'sxyprn' ||
-                    source.site == 'xmovies')
+                    source.site == 'xmovies' ||
+                    source.site == 'xmoviesforyou')
                 ? 9
                 : 6;
     return out.take(cap).toList();
@@ -16075,7 +17010,7 @@ final RegExp _serverHostRe = RegExp(
     r'f4jav\.xyz|vidara\.to|playmate\.to|mxdrop\.[a-z]+|streamhgjav\.xyz|'
     r'turbocloud\.[a-z]+|surrit\.[a-z]+|mostplayer\.com|dooplayer\.com|'
     r'javplayers\.com|filemoon\.[a-z]+|mixdrop\.[a-z]+|m1xdrop\.bz|'
-    r'mixdroop\.[a-z]+|listeamed\.net|strmup\.cc|turbovidhls\.com|'
+    r'mixdroop\.[a-z]+|my3cloud\.[a-z]+|listeamed\.net|strmup\.cc|turbovidhls\.com|'
     r'emturbovid\.[a-z]+|emturbovip\.com|fc2stream\.tv|savedvids\.com|'
     r'vide0\.net|streamhihi\.com|javclan\.com|javship\.tv|maxstream\.org|'
     r'vidcloudz\.[a-z]+|vsembed\.[a-z]+|findjav\.com|missav\.guide|'
@@ -16128,6 +17063,7 @@ String _jvmLabel(String url, String text) {
       h.contains('ds2play')) {
     return 'DOOD';
   }
+  if (h.contains('my3cloud')) return 'MY3CLOUD';
   if (h.contains('filemoon')) return 'FILEMOON';
   if (h.contains('mixdrop') || h.contains('m1xdrop') ||
       h.contains('mxdrop')) {

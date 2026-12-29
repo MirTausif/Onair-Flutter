@@ -164,7 +164,7 @@ class _SettingsState extends State<SettingsScreen> {
     // Every pref key the app writes (grep getPref/setPref), incl. adult
     // history/collect/JAVair queues and recent searches — clear-all
     // used to leave those behind.
-    const clearKeys = ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped', 'layout', 'dataSaver', 'boost', 'subFont', 'recheck', 'lastScan', 'scanCount', 'gfx', 'adult18', 'adultPin', 'adultPinOwner', 'adultPinDirty', 'adultSitesOff', 'ytSubs', 'follows', 'catNames', 'recent', 'lang', 'style', 'theme', 'accent', 'fpsMeter', 'subAlpha', 'subWin', 'subWinA', 'recentSearches', 'epgLink', 'epgSources', 'playlistNames', 'removed', 'adultCollect', 'adultCollectOn', 'javAiHistory', 'sportSaved', 'pip', 'javQueue_jav-mism', 'javQueue_jav-mism-plus', 'javQueue_jav-gtj', 'javQueue_jav-neob', 'javAirResume_jav-mism', 'javAirResume_jav-mism-plus', 'javAirResume_jav-gtj', 'javAirResume_jav-neob', 'learnedDurations', 'exclusiveCreatorMeta', 'exclusiveLiked', 'exclusiveSaved', 'reelLiked', 'reelSaved', 'reelSavedMeta', 'shortLiked', 'shortSaved', 'shortMeta', 'shortFollowingMeta', 'javShortsAutoplay', 'wetreelAutoplay', 'actressSaved', 'continueWatching', 'downloads', 'links', 'communityDraft', 'showAiHistory', 'shellTab', 'authMode', 'profileName', 'profileEmail', 'profilePhoto', 'pinRecoveryQ', 'pinRecoveryA', 'playlistMeta', 'updateLink', 'problemReports', 'scannerOn', 'recheckHours', 'deadAction', 'subBgColor', 'gamingRecent', 'gamingSearches', 'ytHistory', 'ytLiked', 'communityCache', 'myShowsLocal', 'myShowsDeleted', 'myShowsOrder', 'wrappedSince', 'streamNames', 'browserAds', 'browserDark', 'browserDesktop', 'fav', 'tmdb'];
+    const clearKeys = ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped', 'layout', 'dataSaver', 'boost', 'subFont', 'recheck', 'lastScan', 'scanCount', 'gfx', 'adult18', 'familyMode', 'adultPin', 'adultPinOwner', 'adultPinDirty', 'adultSitesOff', 'ytSubs', 'follows', 'catNames', 'recent', 'lang', 'style', 'theme', 'accent', 'fpsMeter', 'subAlpha', 'subWin', 'subWinA', 'recentSearches', 'epgLink', 'epgSources', 'playlistNames', 'removed', 'adultCollect', 'adultCollectOn', 'javAiHistory', 'sportSaved', 'pip', 'javQueue_jav-mism', 'javQueue_jav-mism-plus', 'javQueue_jav-gtj', 'javQueue_jav-neob', 'javAirResume_jav-mism', 'javAirResume_jav-mism-plus', 'javAirResume_jav-gtj', 'javAirResume_jav-neob', 'learnedDurations', 'exclusiveCreatorMeta', 'exclusiveLiked', 'exclusiveSaved', 'reelLiked', 'reelSaved', 'reelSavedMeta', 'shortLiked', 'shortSaved', 'shortMeta', 'shortFollowingMeta', 'javShortsAutoplay', 'wetreelAutoplay', 'actressSaved', 'continueWatching', 'downloads', 'links', 'communityDraft', 'showAiHistory', 'shellTab', 'authMode', 'profileName', 'profileEmail', 'profilePhoto', 'pinRecoveryQ', 'pinRecoveryA', 'playlistMeta', 'updateLink', 'problemReports', 'scannerOn', 'recheckHours', 'deadAction', 'subBgColor', 'gamingRecent', 'gamingSearches', 'ytHistory', 'ytLiked', 'communityCache', 'myShowsLocal', 'myShowsDeleted', 'myShowsOrder', 'wrappedSince', 'streamNames', 'browserAds', 'browserDark', 'browserDesktop', 'fav', 'tmdb'];
     // One failed key must not abandon the rest of the wipe, and
     // ~70 sequential channel round-trips kept the clear spinner
     // (and the window to toggle things back on) open for seconds.
@@ -373,6 +373,10 @@ class _SettingsState extends State<SettingsScreen> {
     try {
       if (!v) {
         await AdultGate.setEnabled(false);
+        return;
+      }
+      if (AdultGate.familyMode.value) {
+        _say(tr('Family Mode is ON. Turn Family Mode off first, then turn on 18+.'));
         return;
       }
       final String pinState = await _restorePinFromServer();
@@ -726,6 +730,45 @@ class _SettingsState extends State<SettingsScreen> {
         ),
       );
 
+  /// Family Mode tile (Ruposh 2026-12-30), top of Settings:
+  /// ON hides all 18+ everywhere and blocks turning 18+ ON.
+  Widget _familyModeTile() => ValueListenableBuilder<bool>(
+        valueListenable: AdultGate.familyMode,
+        builder: (_, on, __) => Glass(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+          child: InkWell(
+            onTap: () => AdultGate.setFamilyMode(!on),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: Row(children: [
+                const Icon(Icons.family_restroom, size: 22),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(tr('Family Mode'),
+                            style: const TextStyle(fontSize: 15.5)),
+                        Text(
+                            on
+                                ? tr('All 18+ content is hidden')
+                                : tr('Hide all 18+ content everywhere'),
+                            style: TextStyle(
+                                fontSize: 12,
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant)),
+                      ]),
+                ),
+                const SizedBox(width: 10),
+                _smallSwitch(on, (v) => AdultGate.setFamilyMode(v)),
+              ]),
+            ),
+          ),
+        ),
+      );
+
   /// Compact 18+ tile (was adult.dart IAmAbove18Tile: full-height
   /// SwitchListTile with the giant default switch). Same gate
   /// behaviour: turning ON asks the PIN first when one is set.
@@ -788,6 +831,9 @@ class _SettingsState extends State<SettingsScreen> {
     final p = MediaQuery.paddingOf(context);
     // Order matches the settings screenshots.
     final sections = <Widget Function()>[
+      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            _familyModeTile(),
+          ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _head(tr('Profile')),
             // Live account state: google shows name + email (tap =

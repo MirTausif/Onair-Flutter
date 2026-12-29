@@ -14,14 +14,10 @@ import android.util.Rational
 import kotlin.math.roundToInt
 import android.animation.Animator
 import android.animation.ObjectAnimator
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.LinearGradient
 import android.graphics.Path
 import android.graphics.Rect
-import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.Typeface
@@ -84,18 +80,6 @@ class PlayerActivity : Activity() {
     private var playerListener: Player.Listener? = null
     private var playerView: PlayerView? = null
     private var bar: View? = null
-    // Real liquid-glass backdrop for the main player bars /
-    // centre buttons (Ruposh 2026-12-29: flat grey read).
-    private var glassLayer: GlassBackdropView? = null
-    private var glassFrame: Bitmap? = null
-    private var glassLoopOn = false
-    private val glassTick = object : Runnable {
-        override fun run() {
-            if (!glassLoopOn) return
-            captureGlassFrame()
-            sleeper.postDelayed(this, 120L)
-        }
-    }
     private var locked = false
     private var current = 0
     private var last = -1
@@ -670,9 +654,10 @@ class PlayerActivity : Activity() {
         }
         ratio = floatArrayOf(0f, 0f, 0f, 1f, 4f / 3, 16f / 9, 21f / 9).getOrElse(start) { 0f }
         // ===== Onair 2.0 player layout (same as the old app) =====
-        // Top glass bar (title | info; no back arrow — phone
-        // navigation, Ruposh 2026-12-29), centre prev/play/next,
-        // bottom glass panel: seek row + expandable icon row.
+        // Plain old-style bars/buttons (liquid glass removed from
+        // the main player only, Ruposh 2026-12-30: it lagged).
+        // Back icon top-left in this player only; centre
+        // prev/play/next; bottom panel: seek row + icon row.
         val night = View(this).apply {
             setBackgroundColor(Color.argb(140, 0, 0, 0))
             visibility = View.GONE
@@ -965,11 +950,11 @@ class PlayerActivity : Activity() {
         }
         actions["info"] = { info() }
 
-        /** Glass icon button; every press re-shows the UI first. */
+        /** Plain old-style icon button; every press re-shows UI. */
         fun ib(iconKey: String, label: String, key: String = iconKey): ImageView =
             glassIcon(iconKey, 32, 17, label) { showUi(); actions[key]?.invoke() }
 
-        // ---- Top glass bar ----
+        // ---- Top bar (back icon top-left, main player only) ----
         val srcTop = TextView(this).apply {
             text = "Source"
             textSize = 12f
@@ -1021,8 +1006,10 @@ class PlayerActivity : Activity() {
                 addView(name)
                 addView(subLine)
             }
+            addView(glassIcon("back", 40, 22, "Back") { handleBack() },
+                LinearLayout.LayoutParams(dp(40), dp(40)))
             addView(titles, LinearLayout.LayoutParams(0, -2, 1f).apply {
-                setMargins(dp(10), 0, dp(10), 0)
+                setMargins(dp(6), 0, dp(10), 0)
             })
             addView(srcTop, LinearLayout.LayoutParams(-2, dp(32)).apply {
                 setMargins(0, 0, dp(6), 0)
@@ -1092,7 +1079,7 @@ class PlayerActivity : Activity() {
         }
         centreCluster = centre
 
-        // ---- Bottom glass panel ----
+        // ---- Bottom panel ----
         val times = TextView(this).apply {
             setTextColor(Color.argb(190, 255, 255, 255))
             textSize = 12.5f
@@ -1248,31 +1235,12 @@ class PlayerActivity : Activity() {
                 v.setPadding(dp(10) + l, dp(10), dp(10) + r, dp(10))
                 ins
             }
-            // Backdrop glass layer UNDER every control: draws
-            // the captured video frame, blurred + magnified,
-            // inside each bar/button shape (see GlassBackdropView).
-            val glass = GlassBackdropView(this@PlayerActivity)
-            glassLayer = glass
-            addView(glass, FrameLayout.LayoutParams(-1, -1))
-            head.background = null
-            bottom.background = null
-            glass.panels = listOf(
-                GlassPanel(head, 21f, false),
-                GlassPanel(bottom, 19f, false),
-                GlassPanel(prevButton, 0f, true),
-                GlassPanel(playButton, 0f, true),
-                GlassPanel(nextButton, 0f, true),
-            )
-            listOf(prevButton, playButton, nextButton).forEach {
-                it?.background = null
-            }
             addView(head, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
             // Dead centre like the old frames.
             addView(centre, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
             addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         }
         bar = top
-        startGlassLoop() // UI starts visible
         // While locked this layer takes every touch; only Unlock works.
         val shield = FrameLayout(this).apply {
             isClickable = true
@@ -1793,209 +1761,18 @@ class PlayerActivity : Activity() {
         return IconDrawable(parts, dp(sizeDp), tint)
     }
 
-    private class GlassPanel(val view: View?, val radiusDp: Float,
-                             val oval: Boolean)
-
-    private fun startGlassLoop() {
-        if (glassLoopOn || glassLayer == null) return
-        glassLoopOn = true
-        sleeper.post(glassTick)
-    }
-
-    private fun stopGlassLoop() {
-        glassLoopOn = false
-        sleeper.removeCallbacks(glassTick)
-    }
-
-    /**
-     * Capture a small copy of the video frame for the glass
-     * backdrop. TextureView.getBitmap at 384px wide, ~8x/s,
-     * only while the UI is up: the upscale in onDraw is the
-     * blur, so no per-frame shader or full-size copy. Any
-     * failure (non-texture surface, secure content) leaves
-     * the last frame / gradient fallback — never a crash,
-     * never a blank bar.
-     */
-    private fun captureGlassFrame() {
-        val layer = glassLayer ?: return
-        if (!uiVisible || locked || layer.width == 0) return
-        val tex = playerView?.videoSurfaceView as? TextureView ?: return
-        if (tex.width == 0 || tex.height == 0) return
-        try {
-            val w = 384
-            val h = (w * tex.height / tex.width).coerceIn(64, 384)
-            val old = glassFrame
-            val bmp = if (old != null && old.width == w && old.height == h)
-                tex.getBitmap(old) else tex.getBitmap(w, h)
-            if (bmp != null) {
-                glassFrame = bmp
-                val tl = IntArray(2); tex.getLocationInWindow(tl)
-                val ll = IntArray(2); layer.getLocationInWindow(ll)
-                layer.frame = bmp
-                layer.frameRect.set(
-                    (tl[0] - ll[0]).toFloat(), (tl[1] - ll[1]).toFloat(),
-                    (tl[0] - ll[0] + tex.width).toFloat(),
-                    (tl[1] - ll[1] + tex.height).toFloat())
-                layer.invalidate()
-            }
-        } catch (_: Throwable) { /* keep last frame */ }
-    }
-
-    /**
-     * Real liquid glass for the main player: one layer under
-     * the controls drawing, inside each bar/button shape, the
-     * video frame behind that exact position — blurred by
-     * the small capture + upscale, magnified ~4% so the rim
-     * bends the picture like a lens, bright specular rim on
-     * top, warm bounce at the bottom, slight dark foot so
-     * white text stays readable. Honest limit: this is a
-     * captured-frame backdrop at ~8fps while the UI is up,
-     * not a live per-pixel refraction of the surface (that
-     * needs frame capture every frame = lag); motion inside
-     * the glass therefore trails the video slightly.
-     */
-    private inner class GlassBackdropView(ctx: Context) : View(ctx) {
-        var panels: List<GlassPanel> = emptyList()
-        var frame: Bitmap? = null
-        val frameRect = RectF()
-        private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
+    /** Plain old-player surface: translucent black, thin rim.
+     *  Static drawable, zero per-frame cost. Active = white. */
+    private fun glassBg(active: Boolean, oval: Boolean, radiusDp: Int = 22): Drawable =
+        GradientDrawable().apply {
+            if (oval) shape = GradientDrawable.OVAL
+            else cornerRadius = dp(radiusDp).toFloat()
+            setColor(if (active) Color.argb(245, 255, 255, 255)
+                     else Color.argb(150, 0, 0, 0))
+            setStroke(dp(1), Color.argb(if (active) 235 else 70, 255, 255, 255))
         }
-        private val path = Path()
-        private val rect = RectF()
-        private val src = Rect()
-        private val loc = IntArray(2)
-        private val myLoc = IntArray(2)
 
-        init { isClickable = false; isFocusable = false }
-
-        override fun onDraw(canvas: Canvas) {
-            getLocationInWindow(myLoc)
-            for (panel in panels) {
-                val v = panel.view ?: continue
-                if (v.visibility != View.VISIBLE || v.width == 0) continue
-                v.getLocationInWindow(loc)
-                rect.set((loc[0] - myLoc[0]).toFloat(),
-                    (loc[1] - myLoc[1]).toFloat(),
-                    (loc[0] - myLoc[0] + v.width).toFloat(),
-                    (loc[1] - myLoc[1] + v.height).toFloat())
-                val alpha = (255 * v.alpha).toInt().coerceIn(0, 255)
-                path.reset()
-                if (panel.oval) path.addOval(rect, Path.Direction.CW)
-                else path.addRoundRect(rect, dp(panel.radiusDp.toInt()).toFloat(),
-                    dp(panel.radiusDp.toInt()).toFloat(), Path.Direction.CW)
-                canvas.save()
-                canvas.clipPath(path)
-                val bmp = frame
-                if (bmp != null && frameRect.width() > 0f) {
-                    // Panel region of the frame, straight (no flip):
-                    // the glass shows its own position's picture.
-                    val sx = bmp.width / frameRect.width()
-                    val sy = bmp.height / frameRect.height()
-                    src.set(((rect.left - frameRect.left) * sx).toInt()
-                            .coerceIn(0, bmp.width - 1),
-                        ((rect.top - frameRect.top) * sy).toInt()
-                            .coerceIn(0, bmp.height - 1),
-                        ((rect.right - frameRect.left) * sx).toInt()
-                            .coerceIn(1, bmp.width),
-                        ((rect.bottom - frameRect.top) * sy).toInt()
-                            .coerceIn(1, bmp.height))
-                    // Lens: draw slightly magnified about the centre
-                    // so edges bend outward like real glass.
-                    val growX = rect.width() * 0.04f
-                    val growY = rect.height() * 0.10f
-                    val dst = RectF(rect.left - growX, rect.top - growY,
-                        rect.right + growX, rect.bottom + growY)
-                    bmpPaint.alpha = alpha
-                    bmpPaint.colorFilter = ColorMatrixColorFilter(
-                        ColorMatrix().apply { setSaturation(1.18f) })
-                    canvas.drawBitmap(bmp, src, dst, bmpPaint)
-                    bmpPaint.colorFilter = null
-                } else {
-                    fillPaint.color = Color.argb(alpha * 90 / 255, 30, 30, 38)
-                    canvas.drawPath(path, fillPaint)
-                }
-                // Tint: light pooled at the top, dark foot for text.
-                fillPaint.shader = LinearGradient(0f, rect.top, 0f, rect.bottom,
-                    intArrayOf(Color.argb(alpha * 16 / 255, 255, 255, 255),
-                        Color.argb(alpha * 4 / 255, 255, 255, 255),
-                        Color.argb(alpha * 66 / 255, 0, 0, 0)),
-                    floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
-                canvas.drawRect(rect, fillPaint)
-                fillPaint.shader = null
-                canvas.restore()
-                // Rim: bright specular top edge, faint warm bounce
-                // bottom, thin outer stroke all round.
-                rimPaint.strokeWidth = dp(1).toFloat()
-                rimPaint.color = Color.argb(alpha * 110 / 255, 255, 255, 255)
-                canvas.drawPath(path, rimPaint)
-                canvas.save()
-                canvas.clipRect(rect.left, rect.top, rect.right,
-                    rect.top + rect.height() * 0.55f)
-                rimPaint.strokeWidth = dp(2).toFloat() * 0.75f
-                rimPaint.color = Color.argb(alpha * 105 / 255, 255, 255, 255)
-                canvas.drawPath(path, rimPaint)
-                canvas.restore()
-                canvas.save()
-                canvas.clipRect(rect.left, rect.bottom - rect.height() * 0.35f,
-                    rect.right, rect.bottom)
-                rimPaint.color = Color.argb(alpha * 70 / 255, 255, 220, 195)
-                canvas.drawPath(path, rimPaint)
-                canvas.restore()
-            }
-        }
-    }
-
-    /**
-     * Liquid-glass look for every player surface (top bar, seek
-     * bar, button circles, popups): translucent body, bright
-     * specular rim light from the top-left, faint warm bounce
-     * at the bottom-right — the same read as the Flutter
-     * LiquidGlass shader on the nav. Honest limit: a native
-     * view over the video surface cannot refract/blur the
-     * backdrop without capturing frames (per-frame cost, lag),
-     * so bars/buttons are a layered-gradient approximation;
-     * popup dialogs DO get real backdrop blur via the window
-     * blur radius in side(). Static drawables: zero per-frame
-     * cost while video plays. Active = bright white (toggle on).
-     */
-    private fun glassBg(active: Boolean, oval: Boolean, radiusDp: Int = 22): Drawable {
-        fun layer(orientation: GradientDrawable.Orientation, colors: IntArray,
-                  stroke: Int = 0): GradientDrawable =
-            GradientDrawable(orientation, colors).apply {
-                if (oval) shape = GradientDrawable.OVAL
-                else cornerRadius = dp(radiusDp).toFloat()
-                if (stroke != 0) setStroke(dp(1), stroke)
-            }
-        val body = layer(GradientDrawable.Orientation.TL_BR,
-            if (active) intArrayOf(Color.argb(245, 255, 255, 255), Color.argb(228, 212, 212, 220))
-            else intArrayOf(Color.argb(16, 255, 255, 255), Color.argb(3, 255, 255, 255),
-                Color.argb(38, 190, 215, 255)),
-            // fix2: rim stroke quieter — the directional spec
-            // sheet below carries the light, not an even border.
-            Color.argb(if (active) 235 else 80, 255, 255, 255))
-        if (active) return body
-        // Specular sheet: light pooled at the top rim, fading
-        // to nothing by the middle (convex lens read).
-        // Directional: light pooled top-LEFT, fading diagonally
-        // to nothing bottom-right — same read as the Flutter
-        // shader's specular rim (fix2, all glass one way).
-        val spec = layer(GradientDrawable.Orientation.TL_BR,
-            intArrayOf(Color.argb(34, 255, 255, 255), Color.argb(8, 255, 255, 255),
-                Color.argb(0, 255, 255, 255)))
-        // Faint counter-glint along the bottom edge only.
-        val bounce = layer(GradientDrawable.Orientation.BOTTOM_TOP,
-            intArrayOf(Color.argb(22, 255, 255, 255), Color.argb(0, 255, 255, 255)))
-        return LayerDrawable(arrayOf(body, bounce, spec)).apply {
-            setLayerInset(1, dp(1), dp(1), dp(1), dp(1))
-            setLayerInset(2, dp(1), dp(1), dp(1), dp(1))
-        }
-    }
-
-    /** Round glass icon button with a small press-scale (tactile feedback). */
-    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    /** Round plain icon button, old-player style. */
     private fun glassIcon(key: String, sizeDp: Int, iconDp: Int, label: String,
                           action: () -> Unit): ImageView = ImageView(this).apply {
         setImageDrawable(iconDrawable(key, iconDp))
@@ -2006,16 +1783,6 @@ class PlayerActivity : Activity() {
         background = glassBg(false, true)
         setOnClickListener { action() }
         setOnLongClickListener { toast(label); true }
-        setOnTouchListener { v, e ->
-            when (e.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN ->
-                    v.animate().scaleX(0.9f).scaleY(0.9f).setDuration(80).start()
-                android.view.MotionEvent.ACTION_UP,
-                android.view.MotionEvent.ACTION_CANCEL ->
-                    v.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
-            }
-            false
-        }
     }
 
     /** Toggle look: bright white circle + dark icon when on (old frames). */
@@ -2135,13 +1902,11 @@ class PlayerActivity : Activity() {
             b.animate().alpha(1f).setDuration(150).start()
         }
         uiVisible = true
-        startGlassLoop()
         refreshOverlay()
         scheduleHide()
     }
 
     private fun hideUi() {
-        stopGlassLoop()
         sleeper.removeCallbacks(hideUiRunnable)
         moreSetter?.invoke(false)
         uiVisible = false
@@ -2878,26 +2643,11 @@ class PlayerActivity : Activity() {
         sleeper.postDelayed(hideSwipe, 700L)
     }
 
-    /** Popup sheet: liquid-glass layers over the real window
-     *  backdrop blur set in side() (Android 12+). */
-    private fun sheet(): Drawable {
-        fun layer(orientation: GradientDrawable.Orientation, colors: IntArray,
-                  stroke: Int = 0) = GradientDrawable(orientation, colors).apply {
-            cornerRadius = dp(26).toFloat()
-            if (stroke != 0) setStroke(dp(1), stroke)
-        }
-        val body = layer(GradientDrawable.Orientation.TL_BR,
-            intArrayOf(Color.argb(140, 120, 120, 135), Color.argb(140, 22, 20, 28),
-                Color.argb(140, 18, 18, 24), Color.argb(145, 60, 66, 86)),
-            Color.argb(150, 255, 255, 255))
-        val spec = layer(GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.argb(56, 255, 255, 255), Color.argb(0, 255, 255, 255)))
-        val bounce = layer(GradientDrawable.Orientation.BOTTOM_TOP,
-            intArrayOf(Color.argb(30, 255, 214, 190), Color.argb(0, 255, 214, 190)))
-        return LayerDrawable(arrayOf(body, bounce, spec)).apply {
-            setLayerInset(1, dp(1), dp(1), dp(1), dp(1))
-            setLayerInset(2, dp(1), dp(1), dp(1), dp(1))
-        }
+    /** Popup sheet: plain dark old-player panel, no blur. */
+    private fun sheet(): Drawable = GradientDrawable().apply {
+        cornerRadius = dp(18).toFloat()
+        setColor(Color.argb(238, 18, 18, 22))
+        setStroke(dp(1), Color.argb(80, 255, 255, 255))
     }
 
     private fun label(value: String, size: Float) = TextView(this).apply {
@@ -2907,7 +2657,7 @@ class PlayerActivity : Activity() {
         setPadding(dp(4), dp(3), dp(4), dp(6))
     }
 
-    /** Glass panel on the right side, like the old player. */
+    /** Plain panel on the right side, like the old player. */
     private fun side(title: String, top: Boolean = false,
                      fill: (android.widget.LinearLayout, android.app.Dialog) -> Unit): android.app.Dialog {
         try { panel?.dismiss() } catch (e: Exception) { }
@@ -2951,9 +2701,6 @@ class PlayerActivity : Activity() {
         try { dialog.show() } catch (e: Exception) { return dialog }
         dialog.window?.setLayout(
             minOf(dp(320), resources.displayMetrics.widthPixels - dp(24)), -2)
-        if (Build.VERSION.SDK_INT >= 31) {
-            try { dialog.window?.setBackgroundBlurRadius(50) } catch (e: Exception) { }
-        }
         dialog.window?.decorView?.systemUiVisibility = window.decorView.systemUiVisibility
         dialog.window?.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
         panel = dialog
@@ -3400,9 +3147,6 @@ class PlayerActivity : Activity() {
                 android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
             setLayout(minOf(dp(680), (dm.widthPixels * 0.96f).toInt()),
                 (dm.heightPixels * 0.92f).toInt())
-            if (android.os.Build.VERSION.SDK_INT >= 31) {
-                try { setBackgroundBlurRadius(50) } catch (e: Exception) { }
-            }
         }
         refreshDownload()
         // Old app: opening with a name searches straight away.
@@ -3707,7 +3451,6 @@ class PlayerActivity : Activity() {
     }
 
     override fun onPause() {
-        stopGlassLoop()
         saveRestoreState()
         super.onPause()
     }
@@ -4838,6 +4581,7 @@ internal class IconDrawable(
 
 /** Exact icon shapes from the old app (Onair 2.0 index.html). Modes: 0 stroke, 1 fill, 2 dashed, 3 fill+stroke. */
 private val OLD_ICONS: Map<String, List<Pair<String, Int>>> = mapOf(
+        "back" to listOf("M15 5l-7 7 7 7" to 0),
         "vol" to listOf("M4 9.5v5h3.5L12 19V5L7.5 9.5z" to 0, "M15.5 9a4 4 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11" to 0),
         "mute" to listOf("M4 9.5v5h3.5L12 19V5L7.5 9.5z" to 0, "M16 9.5l5 5M21 9.5l-5 5" to 0),
         "last" to listOf("M3 12a9 9 0 1 0 3-6.7" to 0, "M3 4v5h5" to 0, "M12 8v4l3 2" to 0),

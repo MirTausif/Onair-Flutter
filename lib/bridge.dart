@@ -1406,6 +1406,7 @@ Future<void> browse(String url,
     bool undercover = false,
     bool returnToCaller = false,
     bool autoPlay = false,
+    bool verifyAutoClose = false,
     String title = ''}) async {
   // Never hand javascript:/file:/intent: URLs to the WebView.
   if (url.length > 8192 || !_isWebUrl(url)) return;
@@ -1419,6 +1420,14 @@ Future<void> browse(String url,
       'hideBar': hideBar,
       'undercover': undercover,
       'returnToCaller': returnToCaller,
+      // verifyAutoClose (Ruposh 2026-12-30): a Verify detour
+      // only — native polls the page, and once the human
+      // check is proven gone (clean page on the same host,
+      // twice in a row) it flushes cookies and finishes the
+      // browser itself, landing back on the caller page
+      // where the return auto-recheck/reload already runs.
+      // No bypass: the user still solves the check by hand.
+      'verifyAutoClose': verifyAutoClose,
       // autoPlay: the page runs hidden and the browser's stream
       // detection hands the video it finds to Onair's player
       // (Sports embeds, 2026-12-29). title names that playback.
