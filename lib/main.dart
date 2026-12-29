@@ -17,6 +17,7 @@ import 'adult.dart';
 import 'manga.dart';
 import 'playlists.dart' show authMode, chooseGuest, loadAuthMode;
 import 'theme.dart';
+import 'update_gate.dart';
 
 /// One HTTP policy for every Dart HttpClient in the app (the shared
 /// NetworkImage client behind all Image.network thumbnails, plus the
@@ -385,6 +386,7 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
                 builder: (_, on, __) => Stack(
                     children: [if (on) const FpsMeter()]),
               ),
+              const UpdateGate(),
               ]),
             ),
           ),

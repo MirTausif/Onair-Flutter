@@ -10,6 +10,20 @@ import 'net_image.dart';
 /// Dart side of the Kotlin bridge (MainActivity.kt).
 const _ch = MethodChannel('onair');
 
+/// App Check header, only for our AI/upload Worker. Empty when no token.
+Future<Map<String, String>> appCheckHeaders(String url) async {
+  if (Uri.tryParse(url)?.host != 'onair-ai.tausif01729.workers.dev') {
+    return const <String, String>{};
+  }
+  try {
+    final t = await _ch
+        .invokeMethod<String>('appCheckToken')
+        .timeout(const Duration(seconds: 8));
+    if (t != null && t.isNotEmpty) return {'X-Firebase-AppCheck': t};
+  } catch (_) {}
+  return const <String, String>{};
+}
+
 /// Screen stays on while a player page (mini watch page) is
 /// open — automatic, no Settings toggle (Ruposh 2026-12-25).
 /// Refcounted: stacked mini pages must not clear the flag for

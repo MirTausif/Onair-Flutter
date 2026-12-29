@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'bridge.dart';
 import 'channel.dart' show follows;
 import 'data.dart';
+import 'legal.dart';
 import 'live.dart';
 import 'player_settings.dart';
 import 'playlists.dart';
@@ -1044,6 +1045,13 @@ class _SettingsState extends State<SettingsScreen> {
                 child: Text(tr('Onair · version 1.0\nThe first app of Mir Tausif') +
                     '\nBuild stamp: 2026-12-24 screenshot-fix-3 (beta-84+)')),
             const SizedBox(height: 10),
+            Glass(
+                onTap: () => openLegal(context, terms: false),
+                child: const Text('Privacy Policy')),
+            const SizedBox(height: 10),
+            Glass(
+                onTap: () => openLegal(context, terms: true),
+                child: const Text('Terms of Use')),
             const SizedBox(height: 10),
             Glass(
                 onTap: _update,

@@ -41,6 +41,25 @@ class _CommunityState extends State<CommunityScreen> {
       _messenger.currentState?.showSnackBar(bar);
   Map? user;
   List messages = [];
+  Map<String, String> blocked = {}; // uid -> name, kept on this phone
+  String _l(String bn, String en) => language.value == 'bn' ? bn : en;
+
+  Future<void> _loadBlocked() async {
+    try {
+      final m = jsonDecode(await getPref('blockedUsers') ?? '{}') as Map;
+      if (mounted) {
+        setState(() => blocked = {for (final e in m.entries) '${e.key}': '${e.value}'});
+      }
+    } catch (_) {}
+  }
+
+  void _setBlocked(Map<String, String> next) {
+    setState(() {
+      blocked = next;
+      _shownCache = null;
+    });
+    setPref('blockedUsers', jsonEncode(next));
+  }
   String? notice; // last native chatError, shown as a card not only a toast
 
   /// Native chatError text can be Bangla; English/Japanese mode
@@ -70,7 +89,13 @@ class _CommunityState extends State<CommunityScreen> {
 
   List get _shown {
     final q = query?.trim().toLowerCase() ?? '';
-    if (q.isEmpty) return messages;
+    if (q.isEmpty) {
+      if (blocked.isEmpty) return messages;
+      return [
+        for (final m in messages.cast<Map>())
+          if (!blocked.containsKey('${m['uid']}')) m
+      ];
+    }
     // Cached: filtering lowercased every message on every build
     // (each incoming snapshot, each keystroke in search).
     // identical(), not identityHashCode: a hash collision with the
@@ -86,6 +111,7 @@ class _CommunityState extends State<CommunityScreen> {
     return _shownCache = [
       for (final m in messages.cast<Map>())
         if (m['del'] != true &&
+            !blocked.containsKey('${m['uid']}') &&
             '${m['name']} ${m['text']}'.toLowerCase().contains(q))
           m
     ];
@@ -346,6 +372,7 @@ class _CommunityState extends State<CommunityScreen> {
     // Local composer draft (59): leaving the tab / app restart used
     // to eat a half-typed post. Restored only into an empty box, so
     // a second live copy never overwrites typing in the first.
+    _loadBlocked();
     getPref('communityDraft').then((String? v) {
       if (mounted && v != null && v.isNotEmpty && input.text.isEmpty) {
         input.text = v;
@@ -597,6 +624,7 @@ class _CommunityState extends State<CommunityScreen> {
           req.headers
               .set('content-type', 'multipart/form-data; boundary=$boundary');
           req.headers.set('authorization', 'Bearer $token');
+          (await appCheckHeaders(_uploadUrl)).forEach(req.headers.set);
           // Known length, not chunked: Workers/multipart parsers that
           // reject chunked bodies no longer fail the upload.
           req.contentLength = head.length + size + tail.length;
@@ -780,6 +808,12 @@ class _CommunityState extends State<CommunityScreen> {
         content: TextField(controller: name, maxLength: 40),
         actions: [
           TextButton(
+              onPressed: () => Navigator.pop(d, 'blocked'),
+              child: Text(_l('ব্লক তালিকা', 'Blocked users'))),
+          TextButton(
+              onPressed: () => Navigator.pop(d, 'wipe'),
+              child: Text(_l('অ্যাকাউন্ট মুছুন', 'Delete account'))),
+          TextButton(
               onPressed: () => Navigator.pop(d, 'out'),
               child: Text(tr('Sign out'))),
           FilledButton(
@@ -789,6 +823,8 @@ class _CommunityState extends State<CommunityScreen> {
       ),
     );
     if (action == 'out') _signOut();
+    if (action == 'blocked') _blockedList();
+    if (action == 'wipe') _deleteAccount();
     if (action == 'save' && name.text.trim().isNotEmpty) {
       _fire('chatRename', {'value': name.text.trim()});
     }
@@ -819,10 +855,98 @@ class _CommunityState extends State<CommunityScreen> {
     }
   }
 
+  /// Report or block someone else's message.
+  Future<void> _safetyMenu(Map m) async {
+    final a = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (s) => Column(mainAxisSize: MainAxisSize.min, children: [
+        if (user != null)
+          ListTile(
+              leading: const Icon(Icons.flag_outlined),
+              title: Text(_l('রিপোর্ট করুন', 'Report message')),
+              onTap: () => Navigator.pop(s, 'report')),
+        ListTile(
+            leading: const Icon(Icons.block),
+            title: Text(_l('এই ইউজারকে ব্লক করুন', 'Block this user')),
+            onTap: () => Navigator.pop(s, 'block')),
+      ]),
+    );
+    if (a == null || !mounted) return;
+    if (a == 'block') {
+      _setBlocked({...blocked, '${m['uid']}': '${m['name'] ?? ''}'});
+      return;
+    }
+    bool ok = false;
+    try {
+      ok = await _ch.invokeMethod<bool>('chatReport', {'value': m['id']}) == true;
+    } catch (_) {}
+    if (mounted) {
+      _showSnack(SnackBar(
+          content: Text(ok
+              ? _l('রিপোর্ট পাঠানো হয়েছে', 'Report sent')
+              : _l('রিপোর্ট যায়নি (আগে করে থাকতে পারেন)', 'Could not report (maybe already reported)'))));
+    }
+  }
+
+  Future<void> _blockedList() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (s) => ListView(shrinkWrap: true, children: [
+        if (blocked.isEmpty)
+          ListTile(title: Text(_l('কাউকে ব্লক করা নেই', 'No blocked users'))),
+        for (final e in blocked.entries)
+          ListTile(
+              title: Text(e.value),
+              trailing: Text(_l('আনব্লক', 'Unblock')),
+              onTap: () {
+                Navigator.pop(s);
+                _setBlocked({...blocked}..remove(e.key));
+              }),
+      ]),
+    );
+  }
+
+  Future<void> _deleteAccount() async {
+    final yes = await showGlassDialog<bool>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: Text(_l('অ্যাকাউন্ট মুছবেন?', 'Delete account?')),
+        content: Text(_l('আপনার অ্যাকাউন্ট ও চ্যাট মেসেজ স্থায়ীভাবে মুছে যাবে। ফেরত আনা যাবে না।',
+            'Your account and chat messages will be permanently deleted.')),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(d, false),
+              child: Text(tr('No'))),
+          FilledButton(
+              onPressed: () => Navigator.pop(d, true),
+              child: Text(tr('Delete'))),
+        ],
+      ),
+    );
+    if (yes != true) return;
+    bool ok = false;
+    try {
+      ok = await _ch.invokeMethod<bool>('chatDeleteAccount') == true;
+    } catch (_) {}
+    if (ok) await _signOut();
+    if (mounted) {
+      _showSnack(SnackBar(
+          content: Text(ok
+              ? _l('অ্যাকাউন্ট মুছে ফেলা হয়েছে', 'Account deleted')
+              : _l('মোছা যায়নি। আবার চেষ্টা করুন', 'Could not delete. Try again'))));
+    }
+  }
+
   /// Long-press: admins get pin/timeout/block (old chat menu),
   /// everyone else keeps the delete-own flow.
   Future<void> _messageMenu(Map m) async {
-    if (user?['admin'] != true || m['del'] == true) return _delete(m);
+    if (m['del'] == true) return;
+    if (user?['admin'] != true) {
+      if (user != null && m['uid'] == user!['uid']) return _delete(m);
+      return _safetyMenu(m);
+    }
     final pinned = pins.any((e) => e is Map && '${e['id']}' == '${m['id']}');
     final action = await showModalBottomSheet<String>(
       context: context,

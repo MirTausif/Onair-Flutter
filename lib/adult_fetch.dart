@@ -15,6 +15,7 @@
 // B85 = custom base85 (alphabet below) of gzip(JSON), ported 1:1 from the
 // old index.html mlCatB85() decoder. Verified by decoding both files in
 // Python: JAVCAT 42974 rows, JAVCAT2 42973 rows, Indian logos 94 entries.
+import 'bridge.dart' show appCheckHeaders;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -3468,6 +3469,7 @@ Future<(int, String)> _postJson(String url, Object payload,
     // Worker JSON payload must never be re-sent to a redirect target.
     req.followRedirects = false;
     req.headers.contentType = ContentType.json;
+    (await appCheckHeaders(url)).forEach(req.headers.set);
     req.add(utf8.encode(jsonEncode(payload)));
     final HttpClientResponse res =
         await req.close().timeout(Duration(seconds: timeoutSec));

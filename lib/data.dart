@@ -643,7 +643,9 @@ List<Channel> parseM3u(String text) {
       // or after it; resetting here dropped the before-form entirely.
     } else if (line.startsWith('#EXTGRP:')) {
       extGroup = line.substring(8).trim();
-    } else if (line.isNotEmpty && !line.startsWith('#') && info != null) {
+    } else if (line.isNotEmpty && !line.startsWith('#') && info != null &&
+        // A playlist must not point at files inside the phone.
+        !line.startsWith('file:') && !line.startsWith('content:')) {
       final a = {for (final m in _attr.allMatches(info)) m[1]!: m[2]!};
       final comma = info.indexOf(',', info.lastIndexOf('"') + 1);
       final name = comma < 0 ? '' : info.substring(comma + 1).trim();

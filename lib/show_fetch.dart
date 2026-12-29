@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'bridge.dart' show appCheckHeaders;
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -12580,6 +12581,7 @@ Future<(String, List<ShowItem>)> askShowAiWithCards(
     final req =
         await client.postUrl(Uri.parse('$kShowWorkerBase$aiPath'));
     req.headers.contentType = ContentType.json;
+    (await appCheckHeaders('$kShowWorkerBase$aiPath')).forEach(req.headers.set);
     req.add(utf8.encode(jsonEncode({
       'messages': tail,
       'language': language,

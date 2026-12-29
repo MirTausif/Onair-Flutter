@@ -49,6 +49,7 @@
 //    and answers 429; the app surfaces retryAfter, never retries
 //    in a loop burning Groq quota.
 
+import 'bridge.dart' show appCheckHeaders;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data' show Uint8List;
@@ -800,8 +801,9 @@ class MangaTranslator {
       // queue (and every later page) forever.
       r = await fetch(
         Uri.parse('$base/manga-ocr'),
-        headers: const <String, String>{
+        headers: <String, String>{
           'Content-Type': 'application/json',
+          ...await appCheckHeaders('$base/manga-ocr'),
         },
         postBody: jsonEncode(<String, Object?>{
           'route': 'manga-ocr-v2',
