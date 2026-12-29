@@ -16,9 +16,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
+          flutter-version: '3.50.4'
           cache: true
       - name: Create Android folder
         run: |
@@ -39,7 +40,7 @@ jobs:
           cp logo_onair.png logo_orbit.png android/app/src/main/assets/
           printf '\ndependencies {\n' >> android/app/build.gradle.kts
           for m in exoplayer exoplayer-hls exoplayer-dash exoplayer-rtsp ui; do echo "    implementation(\"androidx.media3:media3-$m:1.5.0\")" >> android/app/build.gradle.kts; done
-          for d in androidx.activity:activity-ktx:1.9.2 androidx.webkit:webkit:1.12.1 androidx.core:core:1.13.1 com.google.firebase:firebase-auth:23.1.0 com.google.firebase:firebase-firestore:25.1.1 com.google.android.gms:play-services-auth:21.2.0; do echo "    implementation(\"$d\")" >> android/app/build.gradle.kts; done
+          for d in androidx.activity:activity-ktx:1.9.2 androidx.webkit:webkit:1.12.1 androidx.core:core:1.13.1 com.google.firebase:firebase-auth:23.1.0 com.google.firebase:firebase-firestore:25.1.1 com.google.android.gms:play-services-auth:21.2.0 com.google.firebase:firebase-appcheck-playintegrity:18.0.0; do echo "    implementation(\"$d\")" >> android/app/build.gradle.kts; done
           echo '}' >> android/app/build.gradle.kts
           sed -i -E 's/minSdk *= *flutter\.minSdkVersion/minSdk = 24/' android/app/build.gradle.kts
           cp Chat.kt android/app/src/main/kotlin/com/onair/tv/
@@ -59,6 +60,12 @@ jobs:
           printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@string/default_web_client_id,@string/google_app_id" />' > android/app/src/main/res/raw/keep.xml
           printf '%s\n' '<androidx.media3.ui.PlayerView xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto" android:layout_width="match_parent" android:layout_height="match_parent" app:surface_type="texture_view"/>' > android/app/src/main/res/layout/player_view.xml
           cp PlayerActivity.kt android/app/src/main/kotlin/com/onair/tv/
+          # Security: own server is HTTPS only (streams may stay HTTP);
+          # nothing is copied to a new phone or a backup.
+          mkdir -p android/app/src/main/res/xml
+          printf '%s\n' '<network-security-config>' '<base-config cleartextTrafficPermitted="true" />' '<domain-config cleartextTrafficPermitted="false">' '<domain includeSubdomains="true">tausif01729.workers.dev</domain>' '</domain-config>' '</network-security-config>' > android/app/src/main/res/xml/network_security.xml
+          X='<exclude domain="root" /><exclude domain="file" /><exclude domain="database" /><exclude domain="sharedpref" /><exclude domain="external" />'
+          printf '%s\n' '<data-extraction-rules>' "<cloud-backup>$X</cloud-backup>" "<device-transfer>$X</device-transfer>" '</data-extraction-rules>' > android/app/src/main/res/xml/data_extraction.xml
           # Kotlin bridge.
           cp MainActivity.kt android/app/src/main/kotlin/com/onair/tv/MainActivity.kt
       # Firebase config (Google login / My Shows / Community) comes only
@@ -88,7 +95,7 @@ jobs:
           sed -i 's|id("com.android.application")|&\n    id("com.google.gms.google-services")|' android/app/build.gradle.kts
           grep -q 'com.google.gms.google-services' android/app/build.gradle.kts
       - name: Build
-        run: flutter build apk --release --target-platform android-arm64 --build-number=$((100000 + GITHUB_RUN_NUMBER))
+        run: flutter build apk --release --obfuscate --split-debug-info="$RUNNER_TEMP/symbols" --target-platform android-arm64 --build-number=$((100000 + GITHUB_RUN_NUMBER))
       - name: Sign with Onair key (from secret, never from repo)
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
