@@ -68,6 +68,34 @@ jobs:
           printf '%s\n' '<data-extraction-rules>' "<cloud-backup>$X</cloud-backup>" "<device-transfer>$X</device-transfer>" '</data-extraction-rules>' > android/app/src/main/res/xml/data_extraction.xml
           # Kotlin bridge.
           cp MainActivity.kt android/app/src/main/kotlin/com/onair/tv/MainActivity.kt
+          # Music (2026-12-31): Dart files live in lib/ (picked up by
+          # flutter build); native service + bridge copied like the rest.
+          test -f lib/music.dart
+          test -f lib/music_fetch.dart
+          test -f lib/music_player.dart
+          cp MusicService.kt MusicChannel.kt android/app/src/main/kotlin/com/onair/tv/
+          sed -i 's|super.configureFlutterEngine(flutterEngine)|&\n        MusicChannel.register(flutterEngine, this)|' android/app/src/main/kotlin/com/onair/tv/MainActivity.kt
+          grep -q 'MusicChannel.register' android/app/src/main/kotlin/com/onair/tv/MainActivity.kt
+          python3 - <<'PYEOF'
+          import re
+          m = open('android/app/src/main/AndroidManifest.xml').read()
+          perms = ''.join(
+              f'    <uses-permission android:name="android.permission.{x}" />\n'
+              for x in ('FOREGROUND_SERVICE',
+                        'FOREGROUND_SERVICE_MEDIA_PLAYBACK',
+                        'POST_NOTIFICATIONS', 'WAKE_LOCK')
+              if x not in m)
+          if perms:
+              m = m.replace('<application', perms + '    <application', 1)
+          if 'MusicService' not in m:
+              svc = ('        <service android:name=".MusicService"'
+                     ' android:exported="false"'
+                     ' android:foregroundServiceType="mediaPlayback" />\n')
+              m = m.replace('</application>', svc + '    </application>', 1)
+          open('android/app/src/main/AndroidManifest.xml', 'w').write(m)
+          print('Music manifest entries OK')
+          PYEOF
+          grep -q 'MusicService' "$M"
       # Firebase config (Google login / My Shows / Community) comes only
       # from the GOOGLE_SERVICES_JSON GitHub secret, never from the repo:
       # secret -> android/app/google-services.json + google-services
