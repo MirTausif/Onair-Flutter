@@ -1025,27 +1025,86 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
         } catch (e: Exception) { replyError(result, "shows", e.message) }
     }
 
-    fun latest(result: MethodChannel.Result) {
-        if (!readyQuiet()) return replyError(result, "update", "Firebase config নেই")
+    private fun myVersionCode(): Long {
         @Suppress("DEPRECATION")
-        val mine = try {
+        return try {
             val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
             if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode
             else info.versionCode.toLong()
         } catch (e: Exception) { 0L }
+    }
+
+    /** pCloud direct-download link only: https, real pCloud host,
+     *  no userinfo, and a direct shape (.apk path, pCloud API host,
+     *  or download=1). A publink/show landing page is not a direct
+     *  download and is rejected at publish time. */
+    private fun pcloudDirect(raw: String): String? {
+        if (raw.length > 600) return null
+        val uri = try { android.net.Uri.parse(raw) } catch (e: Exception) { return null }
+        if (uri.scheme != "https" || !uri.userInfo.isNullOrEmpty()) return null
+        val host = uri.host?.lowercase() ?: return null
+        val pcloud = host == "pcloud.com" || host.endsWith(".pcloud.com") ||
+            host == "pcloud.link" || host.endsWith(".pcloud.link")
+        if (!pcloud) return null
+        val path = (uri.path ?: "").lowercase()
+        val direct = path.endsWith(".apk") ||
+            host.startsWith("api") && host.endsWith(".pcloud.com") ||
+            uri.getQueryParameter("download") == "1"
+        return if (direct) raw else null
+    }
+
+    fun latest(result: MethodChannel.Result) {
+        if (!readyQuiet()) return replyError(result, "update", "Firebase config নেই")
+        val mine = myVersionCode()
         try {
         db.collection("appUpdate").document("latest").get()
             .addOnSuccessListener { d ->
                 val code = (d.get("code") as? Number)?.toLong() ?: (d.get("code") as? String)?.toLongOrNull() ?: 0L
                 val min = (d.get("min") as? Number)?.toLong() ?: (d.get("min") as? String)?.toLongOrNull() ?: 0L
-                // Only https links. Never force unless the offered APK satisfies the minimum.
-                val url = (d.get("url") as? String)?.takeIf { it.startsWith("https://") }
-                reply(result, mapOf("newer" to (code > mine),
+                // Only a pCloud direct link is ever offered. Never
+                // force unless the offered APK satisfies the minimum.
+                val url = (d.get("url") as? String)?.let { pcloudDirect(it.trim()) }
+                reply(result, mapOf("newer" to (url != null && code > mine),
                     "force" to (url != null && mine > 0 && min > mine && code >= min),
+                    "code" to code, "mine" to mine, "min" to min,
+                    "name" to (d.get("name") as? String),
                     "url" to url,
                     "note" to (d.get("note") as? String)))
             }
             .addOnFailureListener { replyError(result, "update", it.message) }
+        } catch (e: Exception) { replyError(result, "update", e.message) }
+    }
+
+    /** Publish the update record (Ruposh 2026-12-30). No loophole:
+     *  signed-in, email-verified admin allowlist here in native AND
+     *  Firestore rules re-check the same allowlist server-side, so a
+     *  modified app or another account cannot write appUpdate.
+     *  No secret exists in the app. Android itself refuses to
+     *  install an update APK whose signature differs. */
+    fun publishUpdate(json: String, result: MethodChannel.Result) {
+        if (!readyQuiet()) return replyError(result, "update", "Firebase config নেই")
+        val u = auth.currentUser
+        if (u == null || !isAdmin(u))
+            return replyError(result, "update", "admin only")
+        try {
+            val o = org.json.JSONObject(json)
+            val code = o.optLong("code", 0L)
+            val url = pcloudDirect(o.optString("url").trim())
+                ?: return replyError(result, "update", "pcloud direct link only")
+            if (code <= 0L || code > 999999999L)
+                return replyError(result, "update", "bad version code")
+            val min = o.optLong("min", 0L).coerceIn(0L, code)
+            val data = hashMapOf<String, Any>(
+                "code" to code,
+                "name" to o.optString("name").trim().take(30),
+                "url" to url,
+                "note" to o.optString("note").trim().take(600),
+                "min" to min,
+                "by" to u.uid,
+                "at" to FieldValue.serverTimestamp())
+            db.collection("appUpdate").document("latest").set(data)
+                .addOnSuccessListener { reply(result, true) }
+                .addOnFailureListener { replyError(result, "update", it.message) }
         } catch (e: Exception) { replyError(result, "update", e.message) }
     }
 

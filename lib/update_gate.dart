@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'bridge.dart' show openExternalChrome;
+import 'bridge.dart' show getPref, openExternalChrome, setPref;
 import 'i18n.dart';
 
 const _ch = MethodChannel('onair');
 
-/// Blocks the app only when the server's minimum version is above this
-/// one. If the check fails (no internet), the app opens normally.
+/// Startup update check (Ruposh 2026-12-30): forced only when the
+/// server minimum is above this version; otherwise a dismissible
+/// prompt once per published version. Check failure (offline)
+/// opens the app normally — fail-open, never a lockout.
 class UpdateGate extends StatefulWidget {
   const UpdateGate({super.key});
   @override
@@ -15,6 +17,8 @@ class UpdateGate extends StatefulWidget {
 
 class _UpdateGateState extends State<UpdateGate> with WidgetsBindingObserver {
   Map? forced;
+  Map? optional;
+  bool _checking = false;
 
   @override
   void initState() {
@@ -35,17 +39,77 @@ class _UpdateGateState extends State<UpdateGate> with WidgetsBindingObserver {
   }
 
   Future<void> _check() async {
+    if (_checking) return;
+    _checking = true;
     try {
       final r = await _ch.invokeMethod<Map>('update');
-      if (mounted) setState(() => forced = r?['force'] == true ? r : null);
-    } catch (_) {}
+      if (!mounted || r == null) return;
+      if (r['force'] == true) {
+        setState(() {
+          forced = r;
+          optional = null;
+        });
+        return;
+      }
+      setState(() => forced = null);
+      if (r['newer'] == true && '${r['url'] ?? ''}'.isNotEmpty) {
+        final code = '${(r['code'] as num?)?.toInt() ?? 0}';
+        if (await getPref('updateDismissedCode') != code && mounted) {
+          setState(() => optional = r);
+        }
+      } else if (optional != null) {
+        setState(() => optional = null);
+      }
+    } catch (_) {
+      // Offline / server down: app opens normally.
+    } finally {
+      _checking = false;
+    }
+  }
+
+  Future<void> _later() async {
+    final code = '${(optional?['code'] as num?)?.toInt() ?? 0}';
+    if (mounted) setState(() => optional = null);
+    await setPref('updateDismissedCode', code);
   }
 
   @override
   Widget build(BuildContext context) {
+    final bn = language.value == 'bn';
+    final o = optional;
+    if (forced == null && o != null) {
+      return Align(
+        alignment: Alignment.bottomCenter,
+        child: SafeArea(
+          child: Card(
+            margin: const EdgeInsets.all(16),
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Text(bn ? 'নতুন আপডেট আছে' : 'A new update is available',
+                    style: const TextStyle(
+                        fontSize: 17, fontWeight: FontWeight.w800)),
+                if ('${o['name'] ?? ''}'.isNotEmpty)
+                  Text('${o['name']}'),
+                if ('${o['note'] ?? ''}'.isNotEmpty)
+                  Text('${o['note']}', textAlign: TextAlign.center),
+                const SizedBox(height: 12),
+                Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                  TextButton(
+                      onPressed: _later,
+                      child: Text(bn ? 'পরে' : 'Later')),
+                  FilledButton(
+                      onPressed: () => openExternalChrome('${o['url']}'),
+                      child: Text(bn ? 'ডাউনলোড' : 'Download')),
+                ]),
+              ]),
+            ),
+          ),
+        ),
+      );
+    }
     final f = forced;
     if (f == null) return const SizedBox.shrink();
-    final bn = language.value == 'bn';
     return Material(
       color: Theme.of(context).colorScheme.surface,
       child: SafeArea(

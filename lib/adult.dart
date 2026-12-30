@@ -2716,6 +2716,33 @@ _FreshKind? _freshKindOf(JavItem item) {
   return _FreshKind.newBadge;
 }
 
+/// Fold a live listing into the card already shown for its
+/// code (catalogue or earlier live). Catalogue existence must
+/// never suppress the badge (Ruposh 2026-12-30 16:43): a
+/// website re-upload within 24h can mean a NEW source
+/// replaced a dead old one, so the newest real website
+/// upload time wins on the shown card, and the new source
+/// joins its Where/Source rows. Date is never guessed: a
+/// dateless live hit leaves the card dateless.
+void _foldLiveIntoCard(JavItem card, JavItem live) {
+  if (identical(card, live)) return;
+  final Set<String> have = card.sources
+      .map((JavSource s) =>
+          '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')
+      .toSet();
+  for (final JavSource s in live.sources) {
+    if (isJavSiteId(s.site) &&
+        have.add('${s.site.toLowerCase()}|${_rowUrlKey(s.url)}') &&
+        card.sources.length < 40) {
+      card.sources.add(s);
+    }
+  }
+  card.addPosterAlt(live.poster);
+  if (live.uploadedAtMs > card.uploadedAtMs) {
+    card.uploadedAtMs = live.uploadedAtMs;
+  }
+}
+
 /// One shared ticker drives every visible flame: many cards
 /// must not mean many AnimationControllers (lag rule). The
 /// ticker runs only while at least one badge is mounted;
@@ -3180,7 +3207,8 @@ class _JavCardState extends State<JavCard> {
               favButton,
             ]),
           ],
-          if (!portrait) const SizedBox(height: 1),
+          // Compact (Ruposh 2026-12-30): no gap thumb->code.
+          if (!portrait) const SizedBox(height: 0),
           if (!portrait)
             Row(
             children: <Widget>[
@@ -3201,7 +3229,7 @@ class _JavCardState extends State<JavCard> {
                             softWrap: false,
                             style: const TextStyle(
                                 fontSize: 12,
-                                height: 1.1,
+                                height: 1.0,
                                 fontWeight: FontWeight.w700)),
                       )
                     : Text(
@@ -3225,7 +3253,7 @@ class _JavCardState extends State<JavCard> {
             Text(cardTitle,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 11, height: 1.12)),
+                style: const TextStyle(fontSize: 11, height: 1.05)),
         ],
       ),
       ),
@@ -3349,18 +3377,28 @@ Widget _morePlaceholder(BuildContext context, {bool portrait = false}) =>
     );
 
 
-/// Two-card row for the full-ratio grids (Ruposh 2026-12-30):
-/// each card keeps its poster's own ratio (16:9 landscape,
-/// portrait poster tall), row height = taller card, shorter
-/// neighbour top-aligned with blank space under its text —
-/// nothing cropped, order unchanged, rows build lazily.
-Widget _cardRow(List<JavItem> shown, int row,
+/// Two-column masonry for the full-ratio grids (Ruposh
+/// 2026-12-30 15:39): each card keeps its poster's own ratio
+/// (16:9 landscape, portrait poster tall) and each COLUMN
+/// flows at its own height — the old equal-height row left a
+/// big blank under a landscape card beside a portrait one.
+/// Built in lazy blocks of 24 so scroll stays smooth (no
+/// whole-list build, no frame-drop regression); inside a
+/// block the left column takes even items, right odd, so
+/// reading order is preserved as closely as masonry allows.
+/// Only the block tail can leave a small gap, never a
+/// per-row one. Hentai portrait keeps its 3/4 poster.
+const int _masonryBlock = 24;
+
+Widget _cardBlock(List<JavItem> shown, int block,
     {bool portrait = false, bool loadingMore = false}) {
+  final int total = shown.length + (loadingMore ? 2 : 0);
+  final int start = block * _masonryBlock;
+  final int end =
+      start + _masonryBlock > total ? total : start + _masonryBlock;
   Widget cell(int i) {
     if (i >= shown.length) {
-      return loadingMore
-          ? _morePlaceholderCell(portrait: portrait)
-          : const SizedBox.shrink();
+      return _morePlaceholderCell(portrait: portrait);
     }
     _prefetchGridPosters(shown, i);
     return RepaintBoundary(
@@ -3368,24 +3406,33 @@ Widget _cardRow(List<JavItem> shown, int row,
         child: JavCard(item: shown[i], wide: true, portrait: portrait));
   }
 
-  return Padding(
-    padding: const EdgeInsets.only(bottom: 8),
-    child: Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        Expanded(child: cell(row * 2)),
-        const SizedBox(width: 6),
-        Expanded(child: cell(row * 2 + 1)),
-      ],
-    ),
+  Widget column(int parity) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          for (int i = start + parity; i < end; i += 2)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: cell(i),
+            ),
+        ],
+      );
+  return Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: <Widget>[
+      Expanded(child: column(0)),
+      const SizedBox(width: 6),
+      Expanded(child: column(1)),
+    ],
   );
 }
 
 Widget _morePlaceholderCell({bool portrait = false}) => Builder(
     builder: (BuildContext c) => _morePlaceholder(c, portrait: portrait));
 
-int _rowCount(int items, bool loadingMore) =>
-    ((items + (loadingMore ? 2 : 0)) + 1) ~/ 2;
+int _blockCount(int items, bool loadingMore) {
+  final int total = items + (loadingMore ? 2 : 0);
+  return total <= 0 ? 0 : (total + _masonryBlock - 1) ~/ _masonryBlock;
+}
 
 Widget _grid(BuildContext context, List<JavItem> items,
     {bool shrink = false,
@@ -3421,11 +3468,12 @@ Widget _grid(BuildContext context, List<JavItem> items,
         bottomPad && shown.length <= 10
             ? MediaQuery.sizeOf(context).height * 0.8
             : 6),
-    itemCount: _rowCount(shown.length, loadingMore),
+    itemCount: _blockCount(shown.length, loadingMore),
     addRepaintBoundaries: false,
     addAutomaticKeepAlives: false,
-    itemBuilder: (BuildContext context, int row) =>
-        _cardRow(shown, row, portrait: portrait, loadingMore: loadingMore),
+    itemBuilder: (BuildContext context, int block) => _cardBlock(
+        shown, block,
+        portrait: portrait, loadingMore: loadingMore),
   );
 }
 
@@ -3444,11 +3492,11 @@ Widget _gridSliver(BuildContext context, List<JavItem> items,
   return SliverPadding(
     padding: const EdgeInsets.all(6),
     sliver: SliverList.builder(
-      itemCount: _rowCount(shown.length, false),
+      itemCount: _blockCount(shown.length, false),
       addRepaintBoundaries: false,
       addAutomaticKeepAlives: false,
-      itemBuilder: (BuildContext context, int row) =>
-          _cardRow(shown, row),
+      itemBuilder: (BuildContext context, int block) =>
+          _cardBlock(shown, block),
     ),
   );
 }
@@ -3984,7 +4032,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     // Only the AI line itself rebuilds (it used to setState the whole
     // hub every 4s: banner, rows, every grid card).
     _aiTimer = Timer.periodic(const Duration(seconds: 4), (_) {
-      if (!mounted) return;
+      if (!mounted || !TickerMode.of(context)) return;
       if (ModalRoute.of(context)?.isCurrent != true) return;
       _aiLine.value = (_aiLine.value + 1) % 4;
     });
@@ -4560,35 +4608,28 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   /// Fold one live item into the hub: catalogue code merges its
   /// source + poster into that card (never a duplicate, never
   /// fewer sources); live-only appends as its own card.
-  /// Returns 1 when a new card landed, 0 when folded/duplicate.
-  bool _foldLiveItem(JavItem i) {
+  /// Returns the card to land in the grid, or null when folded
+  /// into a catalogue card that is already shown / not fresh.
+  /// A FRESH folded card (real upload <=24h) lands at the top:
+  /// before, it stayed buried at its catalogue position, so its
+  /// flame badge was never seen (Ruposh 2026-12-30 15:39).
+  /// _hubSeen dedupe in the caller keeps _fillHub from seating
+  /// the same card again later.
+  JavItem? _foldLiveItem(JavItem i) {
     _learnDuration(i);
     // JAV hub is the 12 javSites only: a western/adult item or
     // source (Sxyprn & co) never folds into a JAV card.
-    if (!isJavSiteId(i.site)) return true;
+    if (!isJavSiteId(i.site)) return null;
     final JavItem? cat =
         i.code.isEmpty ? null : JavCatalogue.instance.exact(i.code);
     if (cat != null) {
-      final Set<String> have = cat.sources
-          .map((JavSource s) =>
-              '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')
-          .toSet();
-      for (final JavSource s in i.sources) {
-        if (isJavSiteId(s.site) &&
-            have.add('${s.site.toLowerCase()}|${_rowUrlKey(s.url)}') &&
-            cat.sources.length < 40) {
-          cat.sources.add(s);
-        }
-      }
-      cat.addPosterAlt(i.poster);
-      // Fresh-badge proof rides the live listing onto the
-      // catalogue card it folded into (newest upload wins).
-      if (i.uploadedAtMs > cat.uploadedAtMs) {
-        cat.uploadedAtMs = i.uploadedAtMs;
-      }
-      return true;
+      // Fresh-badge proof + new source ride the live listing
+      // onto the catalogue card (newest upload wins), even
+      // though the code is already catalogued (16:43 rule).
+      _foldLiveIntoCard(cat, i);
+      return _freshKindOf(cat) != null ? cat : null;
     }
-    return false;
+    return i;
   }
 
   /// Folds one site's whole batch, then copies the hub list only once.
@@ -4596,10 +4637,20 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   /// Returns the cards that landed, in arrival order.
   List<JavItem> _mergeLiveItems(Iterable<JavItem> items,
       {bool appendOnly = false}) {
-    final List<JavItem> landed = <JavItem>[
-      for (final JavItem i in items)
-        if (!_foldLiveItem(i) && _hubSeen.add(_hubKeyOf(i))) i,
-    ];
+    final List<JavItem> landed = <JavItem>[];
+    for (final JavItem i in items) {
+      final JavItem? card = _foldLiveItem(i);
+      if (card == null) continue;
+      if (_hubSeen.add(_hubKeyOf(card))) {
+        landed.add(card);
+      } else if (!appendOnly && _freshKindOf(card) != null) {
+        // Catalogue card already seated deep in the hub just
+        // proved fresh (re-upload/new source): lift that same
+        // card to the top so its badge is seen, never a copy.
+        _hubItems.remove(card);
+        landed.add(card);
+      }
+    }
     if (landed.isNotEmpty) {
       // appendOnly = Verify-return refresh (problems 58/66): new
       // cards land below, so the exact cards/scroll/query the user
@@ -4666,10 +4717,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                   ? null
                   : JavCatalogue.instance.exact(i.code);
               if (cat != null) {
-                cat.addPosterAlt(i.poster);
-                if (i.uploadedAtMs > cat.uploadedAtMs) {
-                  cat.uploadedAtMs = i.uploadedAtMs;
-                }
+                _foldLiveIntoCard(cat, i);
               } else if (cached.add(i.url)) {
                 _browseCache.add(i);
                 fresh++;
@@ -6811,24 +6859,26 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
     final List<AdultSite> batch =
         sites.skip(_siteCursor).take(4).toList();
     _siteCursor += batch.length;
-    final List<List<JavItem>> lists = await Future.wait(
+    final int before = _items.length;
+    // Progressive per-site append (Ruposh 2026-12-30 15:40
+    // "Adult section a video ashte onek time lagche"): the old
+    // Future.wait held every card until the SLOWEST of the 4
+    // sources answered (25 s cap), so first paint waited on
+    // the worst site. Each source's cards (capped 6) now land
+    // the moment it answers; a slow/blocked source fills in
+    // later and never blocks the fast ones. No site dropped:
+    // the batch still awaits all four for fail accounting.
+    await Future.wait(
       batch.map((AdultSite s) => genericAdultList(s, '',
               page: _feedPage, onVerify: _noteVerify)
           .timeout(const Duration(seconds: 25),
               onTimeout: () => <JavItem>[])
-          .catchError((Object e) => <JavItem>[])),
+          .catchError((Object e) => <JavItem>[])
+          .then((List<JavItem> l) {
+        if (l.isNotEmpty) _append(l.take(6).toList(), gen);
+      })),
     );
     if (!mounted || gen != _gen) return;
-    // Round-robin interleave, capped per source: one fast site
-    // never fills the whole batch.
-    final List<JavItem> mixed = <JavItem>[];
-    for (int k = 0; k < 6; k++) {
-      for (final List<JavItem> l in lists) {
-        if (k < l.length) mixed.add(l[k]);
-      }
-    }
-    final int before = _items.length;
-    _append(mixed, gen);
     if (_items.length > before) {
       _fails = 0;
     } else if (++_fails >= 6) {
@@ -8867,12 +8917,13 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
         'Babepedia' =>
           '$base/babe/${Uri.encodeComponent(name.split(RegExp(r'\s+')).map((String w) => w.isEmpty ? w : '${w[0].toUpperCase()}${w.substring(1).toLowerCase()}').join('_'))}/',
         'Freeones' => '$base/?s=${Uri.encodeQueryComponent(q)}',
-        // Photos shelf only: search stays inside /photos so
-        // video posts never seat as galleries.
-        'XMoviesForYou' => page == 0
-            ? '$base/photos/?s=${Uri.encodeQueryComponent(q)}'
-            : '$base/photos/page/${page + 1}/'
-                '?s=${Uri.encodeQueryComponent(q)}',
+        // Browser-verified 2026-12-30: gallery shelf is
+        // /pictures (the old /photos/ route 404s); site search
+        // indexes videos only, galleries are not in it, so a
+        // search honestly seats no XMoviesForYou cards (the
+        // pictures-only parser below) instead of wrong cards.
+        'XMoviesForYou' =>
+          '$base/new-search?q=${Uri.encodeQueryComponent(q)}',
         'Mitaku' =>
           '$base/?search=${Uri.encodeQueryComponent(q)}${page > 0 ? '&start=${page * 20}' : ''}',
         // WordPress cosplay sites: ?s= search, /page/N/ paging.
@@ -8896,8 +8947,10 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       'JAV' => '$base/porn${page > 0 ? '/${page + 1}' : ''}',
       'Babepedia' => '$base/',
       'Freeones' => '$base/photos/',
+      // /pictures: 24 cards/page, query-style paging
+      // (browser-verified 2026-12-30, 41,493 galleries).
       'XMoviesForYou' =>
-        page == 0 ? '$base/photos/' : '$base/photos/page/${page + 1}/',
+        page == 0 ? '$base/pictures' : '$base/pictures?page=${page + 1}',
       'Mitaku' => '$base/${page > 0 ? '?start=${page * 20}' : ''}',
       // FoamGirl's cosplay index is /cosplay (its home mixes
       // other shelves); the rest are WP post grids at home.
@@ -9255,20 +9308,25 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           if (out.length >= 120) break;
         }
       case 'XMoviesForYou':
-        // Gallery cards only: anchor into the photos/gallery
-        // shelf carrying its own cover. Video posts, studio/
-        // category/index anchors never seat. Title from the
-        // anchor/img, slug only as last resort (add()).
+        // Browser-verified 2026-12-30: gallery cards link
+        // /pictures/{slug} with cover
+        // assets.xmoviescdn.online/images/gallery/pictures/
+        // {YYYY}/{MM}/{id}/t/0001.jpg. Only that exact shape
+        // seats: ad/live/sponsored cards interleaved in the
+        // grid, video posts and index/paging links never do.
         for (final RegExpMatch m in RegExp(
-                r"""<a\b([^>]*)href=["']([^"']*/(?:photos|gallery|galleries)/[^"'#?]+)["']([^>]*)>([\s\S]{0,1200}?)</a>""",
+                r"""<a\b([^>]*)href=["']([^"']*/pictures/[^"'#?/]+/?)["']([^>]*)>([\s\S]{0,1200}?)</a>""",
                 caseSensitive: false)
             .allMatches(html)) {
-          final String href = m.group(2) ?? '';
-          final String path =
-              Uri.tryParse(_absUrl(href, base))?.path ?? '';
-          // Shelf index / paging / sort links are not galleries.
-          if (RegExp(r'/(?:photos|gallery|galleries)/(?:page/\d+/?)?$')
-              .hasMatch(path)) {
+          final String href = (m.group(2) ?? '')
+              .split('?')
+              .first
+              .split('#')
+              .first;
+          final Uri? uri = Uri.tryParse(_absUrl(href, base));
+          if (uri == null ||
+              !uri.host.toLowerCase().endsWith('xmoviesforyou.com') ||
+              !RegExp(r'^/pictures/[^/]+/?$').hasMatch(uri.path)) {
             continue;
           }
           final String inner = m.group(4) ?? '';
@@ -9280,12 +9338,24 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           String thumb = _attrOf(imgTag, 'data-src');
           if (thumb.isEmpty) thumb = _attrOf(imgTag, 'data-lazy-src');
           if (thumb.isEmpty) thumb = _attrOf(imgTag, 'src');
+          thumb = thumb.replaceAll('&amp;', '&');
+          if (!RegExp(
+                  r'^https://assets\.xmoviescdn\.online/images/gallery/pictures/\d{4}/\d{2}/[^/]+/t/\d+\.(?:jpg|jpeg|png|webp)$',
+                  caseSensitive: false)
+              .hasMatch(thumb)) {
+            continue;
+          }
           String title =
               _attrOf('${m.group(1)} ${m.group(3)}', 'title');
           if (title.isEmpty) title = _attrOf(imgTag, 'alt');
           if (title.isEmpty) title = _attrOf(imgTag, 'title');
-          if (title.isEmpty) title = _clean(inner);
-          add(title, href, thumb.replaceAll('&amp;', '&'));
+          if (title.isEmpty) {
+            final String innerText = _clean(inner);
+            // Card chrome (studio/date/views/photo count) glues
+            // onto a long inner text; slug title beats that.
+            title = innerText.length <= 120 ? innerText : '';
+          }
+          add(title, uri.toString(), thumb);
           if (out.length >= 120) break;
         }
       case 'Western':
@@ -9620,7 +9690,6 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       if (gen == _gen) _srcState[src] = v;
     }
 
-    final String baseAlt = _bases[src] ?? '';
     try {
       final Future<List<_GalleryCard>>? mkWorker =
           src == 'Mitaku' ? _mitakuWorker(page) : null;
@@ -9678,34 +9747,9 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           }
         }
       }
-      // XMoviesForYou shelf spelling unverified live (VM fetch
-      // blocked): try the other gallery-shelf shapes once each
-      // before calling it empty/failed. Search stays in-shelf.
-      if (cards.isEmpty && src == 'XMoviesForYou' && !challenge) {
-        final String q = _q.trim();
-        final List<String> alts = q.isNotEmpty
-            ? <String>[
-                '$baseAlt/galleries/?s=${Uri.encodeQueryComponent(q)}',
-                '$baseAlt/gallery/?s=${Uri.encodeQueryComponent(q)}',
-              ]
-            : <String>[
-                if (page > 0) '$baseAlt/photos/?page=${page + 1}',
-                '$baseAlt/galleries/${page > 0 ? 'page/${page + 1}/' : ''}',
-                '$baseAlt/gallery/${page > 0 ? 'page/${page + 1}/' : ''}',
-              ];
-        for (final String alt in alts) {
-          final AdultFetchResult rAlt =
-              await adultGet(alt, timeoutSec: 18);
-          if (!rAlt.ok) continue;
-          final List<_GalleryCard> altCards =
-              _parse(rAlt.body, src, _bases[src]!);
-          if (altCards.isNotEmpty) {
-            cards = altCards;
-            r = rAlt;
-            break;
-          }
-        }
-      }
+      // XMoviesForYou shelf is browser-verified /pictures;
+      // no alternate-shape guessing (old /photos/, /galleries/
+      // and /gallery/ probes only burned 404s).
       // One retry on transient failure only. Cosplay legit
       // empty is never retried; other sources keep their old
       // empty-retry (transient blank answers there).
@@ -9933,6 +9977,45 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     ]);
   }
 
+  /// XMoviesForYou gallery photos (browser-verified
+  /// 2026-12-30): own full-size pictures live at
+  /// assets.xmoviescdn.online/images/gallery/pictures/
+  /// {YYYY}/{MM}/{id}/{NNNN}.jpg, thumbs add /t/. The card
+  /// cover carries the gallery's own {id}, so related-gallery
+  /// thumbs (same CDN, different id) and ad iframes never mix
+  /// in. Numbered order, full-size only.
+  List<String> _xMoviesGalleryPics(String html, _GalleryCard card) {
+    final RegExp picRe = RegExp(
+        r'https://assets\.xmoviescdn\.online/images/gallery/pictures/(\d{4}/\d{2}/[^/]+/)(?:t/)?(\d+)\.(jpg|jpeg|png|webp)',
+        caseSensitive: false);
+    String own = picRe.firstMatch(card.thumb)?.group(1) ?? '';
+    final Map<String, Map<String, String>> byPrefix =
+        <String, Map<String, String>>{};
+    final Map<String, int> fullCount = <String, int>{};
+    for (final RegExpMatch m in picRe.allMatches(html)) {
+      final String prefix = m.group(1) ?? '';
+      final String num = m.group(2) ?? '';
+      final bool isThumb = (m.group(0) ?? '').contains('/t/');
+      if (!isThumb) {
+        fullCount[prefix] = (fullCount[prefix] ?? 0) + 1;
+      }
+      byPrefix.putIfAbsent(prefix, () => <String, String>{})[num] =
+          'https://assets.xmoviescdn.online/images/gallery/pictures/$prefix$num.${m.group(3)}';
+    }
+    if (own.isEmpty && fullCount.isNotEmpty) {
+      // No usable cover id: the prefix with the most full-size
+      // pictures is the gallery itself (related are thumbs).
+      own = fullCount.entries
+          .reduce((a, b) => b.value > a.value ? b : a)
+          .key;
+    }
+    final Map<String, String> byNum = byPrefix[own] ?? <String, String>{};
+    final List<String> nums = byNum.keys.toList()
+      ..sort((String a, String b) =>
+          (int.tryParse(a) ?? 0).compareTo(int.tryParse(b) ?? 0));
+    return <String>[for (final String n in nums) byNum[n]!];
+  }
+
   Future<void> _openGallery(_GalleryCard card) async {
     if (!AdultGate.open) return;
     _searchFocus.unfocus();
@@ -9960,9 +10043,17 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     );
     List<String> photos = <String>[];
     try {
-      final AdultFetchResult r = await adultGet(card.url, timeoutSec: 18);
+      // Old cached XMoviesForYou cards may still carry the
+      // 404 /photos/{slug} route; canonicalise to /pictures/.
+      final String galleryUrl = card.source == 'XMoviesForYou'
+          ? card.url.replaceFirst(
+              RegExp(r'/photos/(?=[^/]+/?$)'), '/pictures/')
+          : card.url;
+      final AdultFetchResult r = await adultGet(galleryUrl, timeoutSec: 18);
       if (r.ok) {
-        if (_oldGalleryPics(r.body, card.url) != null) {
+        if (card.source == 'XMoviesForYou') {
+          photos = _xMoviesGalleryPics(r.body, card);
+        } else if (_oldGalleryPics(r.body, card.url) != null) {
           photos = await _oldGalleryAll(r.body, card.url);
         } else {
         // Full-size hrefs first, then img srcs; dedupe by photo stem
@@ -11454,18 +11545,35 @@ class _JavDetailState extends State<JavDetailScreen>
 
   /// A server that can actually enter the play queue (mirrors
   /// _toVariants: stream, or a non-landing embed).
-  // AnimeIDHentai/Hentai.tv/HentaiStream/UncensoredHentai nhplayer /v/ is landing
+  // AnimeIDHentai/Hentai.tv/UncensoredHentai nhplayer /v/ is landing
   // HTML isLandingEmbedUrl does not know (phone Gals Fiction /
   // Futanari Jinja Ep2 PARSING_CONTAINER_UNSUPPORTED): never
   // usable/queued as a stream; only its resolved file may
   // play. Other nhplayer sites untouched this round.
   bool _animeIdNhEmbed(AdultServer s) =>
-      (s.site == 'animeidhentai' ||
-          s.site == 'hentaitv' ||
+      (((s.site == 'animeidhentai' ||
+                  s.site == 'hentaitv' ||
+                  s.site == 'uncensoredhentai') &&
+              s.embedUrl.contains('nhplayer.com')) ||
+          // HentaiStream (browser 2026-12-30): embed host
+          // unconfirmed, nhplayer never seen; ANY embed-only
+          // row is landing HTML until the resolver extracts
+          // the file inside it — never queued as a stream
+          // (phone PARSING_CONTAINER_UNSUPPORTED).
           s.site == 'hentaistream' ||
-          s.site == 'uncensoredhentai') &&
+          // FreeHentaiStream (browser 2026-12-30): embed
+          // host unconfirmed; ANY embed-only row is
+          // landing HTML until the resolver extracts the
+          // file inside it — never queued as a stream
+          // (phone PARSING_CONTAINER_UNSUPPORTED).
+          s.site == 'freehentaistream' ||
+          // TioHentai (browser 2026-12-30): MEGA/
+          // YourUpload/Voe option embeds are landing
+          // HTML (all three failed in browser); only a
+          // resolved file may queue, never the embed.
+          s.site == 'tiohentai') &&
       s.streamUrl.isEmpty &&
-      s.embedUrl.contains('nhplayer.com');
+      s.embedUrl.isNotEmpty;
 
   bool _usableServer(AdultServer s) =>
       s.status >= 1 &&
@@ -11954,6 +12062,27 @@ class _JavDetailState extends State<JavDetailScreen>
             });
           }).catchError((Object _) {});
         }
+      }
+      // HentaiWorld card with empty/placeholder listing
+      // poster (phone 2026-12-30 poster FAIL, video
+      // PASS): rescue the episode page's own og:image /
+      // CDN poster.webp into both poster slots. Poster
+      // fields only — sources/video untouched; a real
+      // listing cover never triggers the fetch.
+      if (widget.item.site.toLowerCase() == 'hentaiworld' &&
+          widget.item.url.startsWith('http') &&
+          (!isRealPosterUrl(widget.item.poster) ||
+              hentaiWorldPosterJunk(widget.item.poster)) &&
+          (!isRealPosterUrl(widget.item.posterAlt) ||
+              hentaiWorldPosterJunk(widget.item.posterAlt))) {
+        hentaiWorldDetailPoster(widget.item.url)
+            .then((String url) {
+          if (!mounted || url.isEmpty) return;
+          setState(() {
+            widget.item.posterAlt = url;
+            widget.item.poster = url;
+          });
+        }).catchError((Object _) {});
       }
       // JAV merges by code; adult merges by title. Western
       // and hentai main video each come from ONE website:
@@ -13630,8 +13759,12 @@ class _JavDetailState extends State<JavDetailScreen>
                         bestQ = x.quality;
                       }
                     }
-                    final String host =
-                        Uri.tryParse(s.url)?.host ?? '';
+                    final String host = Uri.tryParse(
+                                s.pageUrl.startsWith('http')
+                                    ? s.pageUrl
+                                    : s.url)
+                            ?.host ??
+                        '';
                     final int status = _whereStatus(s);
                     final String sub = <String>[
                       if (bestQ > 0) '${bestQ}p',
@@ -13708,8 +13841,17 @@ class _JavDetailState extends State<JavDetailScreen>
                       ],
                     );
                     void openSite() {
-                      if (AdultGate.open && s.url.startsWith('http')) {
-                        browse(s.url, returnToCaller: true);
+                      // Where opens the website title page; a
+                      // carried embed source keeps it in pageUrl
+                      // (Hentai.tv/AnimeID nhplayer embed must
+                      // not pose as the title page).
+                      final String target =
+                          s.pageUrl.startsWith('http')
+                              ? s.pageUrl
+                              : s.url;
+                      if (AdultGate.open &&
+                          target.startsWith('http')) {
+                        browse(target, returnToCaller: true);
                       }
                     }
                     if (_provenJav) {
@@ -14162,14 +14304,31 @@ class _JavStudioVideosState extends State<JavStudioVideosScreen>
     try {
       final List<LiveSiteResult> r = await liveSearchJav(widget.name,
           enabled: AdultGate.enabledSiteIds);
-      final Set<String> seen =
-          _items.map((JavItem e) => e.code).toSet();
-      final List<JavItem> extra = <JavItem>[
-        for (final LiveSiteResult x in r)
-          for (final JavItem it in x.items)
-            if (seen.add(it.code)) it,
-      ];
-      if (mounted && extra.isNotEmpty) {
+      // A live hit for a code already shown folds into that
+      // card (newest upload date + new source), never dropped
+      // by dedupe: a fresh re-upload must badge here too
+      // (Ruposh 2026-12-30 16:43), catalogue or not.
+      final Map<String, JavItem> shown = <String, JavItem>{
+        for (final JavItem e in _items)
+          if (e.code.isNotEmpty) e.code: e,
+      };
+      final List<JavItem> extra = <JavItem>[];
+      bool folded = false;
+      for (final LiveSiteResult x in r) {
+        for (final JavItem it in x.items) {
+          final JavItem? twin =
+              it.code.isEmpty ? null : shown[it.code];
+          if (twin != null) {
+            _foldLiveIntoCard(twin, it);
+            folded = true;
+          } else if (it.code.isEmpty ||
+              shown[it.code] == null) {
+            if (it.code.isNotEmpty) shown[it.code] = it;
+            extra.add(it);
+          }
+        }
+      }
+      if (mounted && (extra.isNotEmpty || folded)) {
         setState(() => _items = <JavItem>[..._items, ...extra]);
       }
     } catch (e) {
@@ -15987,11 +16146,27 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
       _catShown = cat.length;
       final Set<String> catUrls =
           cat.map((JavItem i) => i.url).toSet();
+      // Live card that landed first for a catalogue code folds
+      // into the catalogue card (fresh date + new source ride
+      // over), so the badge survives the catalogue landing
+      // and no duplicate card stays (16:43 rule).
+      final Map<String, JavItem> catByCode = <String, JavItem>{
+        for (final JavItem i in cat)
+          if (i.code.isNotEmpty) i.code: i,
+      };
+      final List<JavItem> liveOnly = <JavItem>[];
+      for (final JavItem i in _vids) {
+        if (catUrls.contains(i.url)) continue;
+        final JavItem? twin =
+            i.code.isEmpty ? null : catByCode[i.code];
+        if (twin != null && !identical(twin, i)) {
+          _foldLiveIntoCard(twin, i);
+        } else {
+          liveOnly.add(i);
+        }
+      }
       setState(() {
-        _vids = <JavItem>[
-          ...cat,
-          ..._vids.where((JavItem i) => !catUrls.contains(i.url)),
-        ];
+        _vids = <JavItem>[...cat, ...liveOnly];
         _busy = false;
       });
       _vidsCache[widget.name.toLowerCase()] = _vids;
@@ -16068,10 +16243,31 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     }
     void mergeLive(List<JavItem> items) {
       if (!mounted || !AdultGate.open || items.isEmpty) return;
+      // Same code already shown (catalogue first): fold the
+      // live hit into that card so a fresh re-upload badges
+      // and its new source joins Where/Source, instead of
+      // dedupe dropping it (Ruposh 2026-12-30 16:43).
+      final Map<String, JavItem> shownByCode = <String, JavItem>{
+        for (final JavItem i in _vids)
+          if (i.code.isNotEmpty) i.code: i,
+      };
       final Set<String> seen = _vids.map((JavItem i) => i.url).toSet();
-      final List<JavItem> fresh =
-          items.where((JavItem i) => seen.add(i.url)).toList();
-      if (fresh.isEmpty) return;
+      final List<JavItem> fresh = <JavItem>[];
+      bool folded = false;
+      for (final JavItem i in items) {
+        final JavItem? twin =
+            i.code.isEmpty ? null : shownByCode[i.code];
+        if (twin != null &&
+            !identical(twin, i) &&
+            isJavSiteId(i.site)) {
+          _foldLiveIntoCard(twin, i);
+          folded = true;
+        } else if (seen.add(i.url)) {
+          if (i.code.isNotEmpty) shownByCode[i.code] = i;
+          fresh.add(i);
+        }
+      }
+      if (fresh.isEmpty && !folded) return;
       setState(() {
         _vids = <JavItem>[..._vids, ...fresh];
         _busy = false;
@@ -16139,8 +16335,24 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
         .byActress(widget.name, limit: 300, offset: _catShown);
     _catShown += more.length;
     final Set<String> seen = _vids.map((JavItem i) => i.url).toSet();
-    final List<JavItem> fresh =
-        more.where((JavItem i) => seen.add(i.url)).toList();
+    // Catalogue twin of a live card already shown folds into
+    // it (sources merge, fresh date kept) instead of seating
+    // a second dateless copy beside the badged one.
+    final Map<String, JavItem> shownByCode = <String, JavItem>{
+      for (final JavItem i in _vids)
+        if (i.code.isNotEmpty) i.code: i,
+    };
+    final List<JavItem> fresh = <JavItem>[];
+    for (final JavItem i in more) {
+      final JavItem? twin =
+          i.code.isEmpty ? null : shownByCode[i.code];
+      if (twin != null && !identical(twin, i)) {
+        _foldLiveIntoCard(twin, i);
+      } else if (seen.add(i.url)) {
+        if (i.code.isNotEmpty) shownByCode[i.code] = i;
+        fresh.add(i);
+      }
+    }
     _learnDurations(fresh);
     setState(() {
       if (more.isEmpty) _catTotal = _catShown; // count mismatch: stop
@@ -16973,11 +17185,11 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                     padding: const EdgeInsets.all(10),
                     // Stars Videos: full-ratio rows like the hub.
                     sliver: SliverList.builder(
-                      itemCount: _rowCount(_vids.length, false),
+                      itemCount: _blockCount(_vids.length, false),
                       addRepaintBoundaries: false,
                       addAutomaticKeepAlives: false,
-                      itemBuilder: (BuildContext c, int row) =>
-                          _cardRow(_vids, row),
+                      itemBuilder: (BuildContext c, int block) =>
+                          _cardBlock(_vids, block),
                     ),
                   )
           else
@@ -25934,7 +26146,7 @@ class _JavAirState extends State<JavAirScreen> with _GateLoad {
     _tick = Timer.periodic(const Duration(seconds: 30), (_) {
       // No rebuild while covered by another route or gate-locked:
       // the tick kept repainting a screen nobody could see.
-      if (!mounted || !AdultGate.open) return;
+      if (!mounted || !AdultGate.open || !TickerMode.of(context)) return;
       if (ModalRoute.of(context)?.isCurrent != true) return;
       setState(() {});
     });

@@ -1,11 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show StandardMessageCodec;
 
-import 'bridge.dart' show browse, play;
+import 'bridge.dart' show browse, keepScreenOn, play;
 import 'i18n.dart' show tr;
 import 'show.dart' show getJson;
-import 'theme.dart' show showGlassMenuSheet;
 
 /// Sports, rebuilt from scratch (Ruposh 2026-12-28): the old
 /// "Onair Live Sports" UI is gone. Everything comes live from the
@@ -96,6 +96,7 @@ class _SportsScreenState extends State<SportsScreen> {
   String _q = '';
   String _league = '';
   bool _loading = true;
+  bool _loadBusy = false;
   bool _error = false;
   Timer? _poll;
   final _searchCtl = TextEditingController();
@@ -105,7 +106,14 @@ class _SportsScreenState extends State<SportsScreen> {
     super.initState();
     _load();
     // API docs: poll every 1-2 minutes.
-    _poll = Timer.periodic(const Duration(seconds: 60), (_) => _load(quiet: true));
+    // Visible-only (lag fix 2026-12-30): IndexedStack keeps this
+    // tab alive, so the poll kept hitting the API every minute
+    // while the user was on another tab / a pushed route.
+    _poll = Timer.periodic(const Duration(seconds: 60), (_) {
+      if (!mounted || !TickerMode.of(context)) return;
+      if (ModalRoute.of(context)?.isCurrent != true) return;
+      _load(quiet: true);
+    });
   }
 
   @override
@@ -116,6 +124,16 @@ class _SportsScreenState extends State<SportsScreen> {
   }
 
   Future<void> _load({bool quiet = false}) async {
+    if (_loadBusy) return; // polls never stack on a slow API
+    _loadBusy = true;
+    try {
+      await _loadInner(quiet: quiet);
+    } finally {
+      _loadBusy = false;
+    }
+  }
+
+  Future<void> _loadInner({bool quiet = false}) async {
     if (!quiet && mounted) setState(() => _loading = true);
     try {
       var out = <_Ev>[];
@@ -184,8 +202,14 @@ class _SportsScreenState extends State<SportsScreen> {
     // player (phone-proven), embed page itself loads.
     final m = _s(s['play']) == 'native' ? _s(s['m3u8']) : '';
     if (m.isNotEmpty) {
-      play([m], ['${e.name} · ${_s(s['name'])}'], 0,
-          referer: 'https://ondemand.st/');
+      // Referer = this source's own embed page when known: the
+      // bare site root 403'd signed playlists in the main
+      // player (phone 2026-12-30); the embed page is the page
+      // the playlist was issued for.
+      final ref = _s(s['embed']).startsWith('http')
+          ? _s(s['embed'])
+          : 'https://ondemand.st/';
+      play([m], ['${e.name} · ${_s(s['name'])}'], 0, referer: ref);
     } else {
       // In-app play (Ruposh 2026-12-29): the DAMITV playlist is
       // handshake-bound (bare m3u8 403; the embed page fetches a
@@ -202,42 +226,28 @@ class _SportsScreenState extends State<SportsScreen> {
     }
   }
 
+  // Match click opens the Sports-only mini page (Ruposh
+  // 2026-12-30, inspiration screenshot): video on top, channel
+  // chips under it, match list below, fullscreen from there.
+  // Never straight into the main player any more.
   void _play(_Ev e) {
-    final src = e.sources;
-    if (src.isEmpty) return;
-    if (src.length == 1) {
-      _open(e, src.first);
-      return;
+    if (e.sources.isEmpty && !e.live) {
+      // Upcoming with no source yet still opens the page: it
+      // shows the start time and the match list, no fake play.
     }
-    showGlassMenuSheet<void>(
-      context: context,
-      blur: 3,
-      builder: (ctx) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Text(e.name,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                    color: Colors.white, fontWeight: FontWeight.w700)),
-          ),
-          for (final s in src)
-            ListTile(
-              leading: const Icon(Icons.play_circle_fill,
-                  color: Color(0xFFFF5A1F)),
-              title: Text(
-                  '${_s(s['name'])}${_n(s['hd']) == 1 ? '  HD' : ''}',
-                  style: const TextStyle(color: Colors.white)),
-              onTap: () {
-                Navigator.pop(ctx);
-                _open(e, s);
-              },
-            ),
-          const SizedBox(height: 8),
-        ]),
-      ),
-    );
+    final others = [..._all]..sort((a, b) {
+        if (a.live != b.live) return a.live ? -1 : 1;
+        if (a.live) return b.viewers.compareTo(a.viewers);
+        return a.starts.compareTo(b.starts);
+      });
+    Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => _SportsMiniPage(
+              event: e,
+              matches: others,
+              open: _open,
+              poster: _poster,
+              when: _when,
+            )));
   }
 
   String _when(_Ev e) {
@@ -270,7 +280,7 @@ class _SportsScreenState extends State<SportsScreen> {
               children: [
                 for (final side in const ['home', 'away'])
                   if (e.badge(side).isNotEmpty)
-                    Image.network(e.badge(side),
+                    Image.network(e.badge(side), cacheWidth: 120,
                         width: 64,
                         height: 64,
                         fit: BoxFit.contain,
@@ -283,7 +293,7 @@ class _SportsScreenState extends State<SportsScreen> {
               ]),
         );
     if (e.poster.isEmpty) return crest();
-    return Image.network(e.poster,
+    return Image.network(e.poster, cacheWidth: 360,
         fit: BoxFit.cover,
         errorBuilder: (_, __, ___) => crest());
   }
@@ -690,14 +700,17 @@ class _SportsScreenState extends State<SportsScreen> {
             ),
             for (final e in upcoming.take(30))
               ListTile(
-                leading: (e.poster.isEmpty && e.badge('home').isEmpty) ? const Icon(Icons.sports, color: Colors.white54) : ClipRRect(borderRadius: BorderRadius.circular(8), child: Image.network(e.poster.isEmpty ? e.badge('home') : e.poster, width: 64, height: 44, fit: BoxFit.cover, errorBuilder: (_, __, ___) => const SizedBox(width: 64, child: Icon(Icons.sports, color: Colors.white54)))),
+                leading: (e.poster.isEmpty && e.badge('home').isEmpty) ? const Icon(Icons.sports, color: Colors.white54) : ClipRRect(borderRadius: BorderRadius.circular(8), child: Image.network(e.poster.isEmpty ? e.badge('home') : e.poster, cacheWidth: 160, width: 64, height: 44, fit: BoxFit.cover, errorBuilder: (_, __, ___) => const SizedBox(width: 64, child: Icon(Icons.sports, color: Colors.white54)))),
                 title: Text(e.name, style: const TextStyle(color: Colors.white)),
                 subtitle: Text('${e.league} · ${_when(e)}', style: const TextStyle(color: Colors.white54)),
                 trailing: const Icon(Icons.play_circle_fill, color: Color(0xFFFF5A1F)),
                 onTap: () => _play(e),
               ),
           ],
-          const SizedBox(height: 110),
+          // Clearance so the last headings/cards never rest
+          // behind the floating nav bar (Upcoming Fights
+          // heading was hidden under it, phone 2026-12-30).
+          const SizedBox(height: 190),
         ]),
       ),
     );
@@ -780,6 +793,368 @@ class _LeaguePage extends StatelessWidget {
             ),
           );
         },
+      ),
+    );
+  }
+}
+
+/// Sports-only mini page (Ruposh 2026-12-30): video on top,
+/// channel chips under it, match list below — Onair style
+/// (black, orange accent), fullscreen from the video area.
+/// A Worker-verified native playlist plays inline here; an
+/// embed-only source (all of them on 2026-12-30) shows the
+/// match poster with Play — tapping runs the existing hidden
+/// embed detection, which hands the signed playlist to Onair's
+/// main player in-app (never the website as player). Upcoming
+/// matches show their start time, never a fake play button.
+class _SportsMiniPage extends StatefulWidget {
+  const _SportsMiniPage({
+    required this.event,
+    required this.matches,
+    required this.open,
+    required this.poster,
+    required this.when,
+  });
+  final _Ev event;
+  final List<_Ev> matches;
+  final void Function(_Ev, Map) open;
+  final Widget Function(_Ev) poster;
+  final String Function(_Ev) when;
+  @override
+  State<_SportsMiniPage> createState() => _SportsMiniPageState();
+}
+
+class _SportsMiniPageState extends State<_SportsMiniPage> {
+  late _Ev _e;
+  int _src = 0;
+  int _nonce = 0;
+  final _scroll = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    _e = widget.event;
+    keepScreenOn(true);
+  }
+
+  @override
+  void dispose() {
+    keepScreenOn(false);
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  Map? get _source {
+    final src = _e.sources;
+    if (src.isEmpty) return null;
+    return src[_src.clamp(0, src.length - 1)];
+  }
+
+  String get _nativeUrl {
+    final s = _source;
+    if (s == null || !_e.live) return '';
+    return _s(s['play']) == 'native' ? _s(s['m3u8']) : '';
+  }
+
+  void _pick(_Ev e) {
+    setState(() {
+      _e = e;
+      _src = 0;
+      _nonce++;
+    });
+    if (_scroll.hasClients) _scroll.jumpTo(0);
+  }
+
+  void _fullscreen() {
+    final s = _source;
+    if (s == null || !_e.live) return;
+    widget.open(_e, s);
+  }
+
+  Widget _badge(String side, double size) {
+    final b = _e.badge(side);
+    if (b.isEmpty) {
+      return Icon(Icons.shield, color: Colors.white38, size: size);
+    }
+    return Image.network(b,
+        width: size,
+        height: size,
+        fit: BoxFit.contain,
+        errorBuilder: (_, __, ___) =>
+            Icon(Icons.shield, color: Colors.white38, size: size));
+  }
+
+  Widget _videoArea() {
+    final native = _nativeUrl;
+    return AspectRatio(
+      aspectRatio: 16 / 9,
+      child: ColoredBox(
+        color: Colors.black,
+        child: Stack(fit: StackFit.expand, children: [
+          if (native.isNotEmpty)
+            AndroidView(
+              key: ValueKey('sports-$native-$_nonce'),
+              viewType: 'onair/inline',
+              creationParams: <String, dynamic>{
+                'url': native,
+                'referer': _s(_source?['embed']).startsWith('http')
+                    ? _s(_source?['embed'])
+                    : 'https://ondemand.st/',
+                'muted': false,
+                'loop': false,
+                'shared': true,
+              },
+              creationParamsCodec: const StandardMessageCodec(),
+            )
+          else ...[
+            widget.poster(_e),
+            const DecoratedBox(
+                decoration: BoxDecoration(color: Colors.black38)),
+            Center(
+              child: _e.live && _source != null
+                  ? GestureDetector(
+                      onTap: _fullscreen,
+                      child: Container(
+                        width: 72,
+                        height: 72,
+                        decoration: const BoxDecoration(
+                            color: Color(0xFFFF5A1F),
+                            shape: BoxShape.circle),
+                        child: const Icon(Icons.play_arrow,
+                            color: Colors.white, size: 42),
+                      ),
+                    )
+                  : Column(mainAxisSize: MainAxisSize.min, children: [
+                      const Icon(Icons.schedule,
+                          color: Colors.white70, size: 40),
+                      const SizedBox(height: 8),
+                      Text(widget.when(_e),
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 18,
+                              fontWeight: FontWeight.w800)),
+                    ]),
+            ),
+          ],
+          if (_e.live)
+            Positioned(
+              left: 12,
+              top: 12,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                    color: const Color(0xFFE50914),
+                    borderRadius: BorderRadius.circular(6)),
+                child: const Text('● LIVE',
+                    style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800)),
+              ),
+            ),
+          if (_e.live && _source != null)
+            Positioned(
+              right: 8,
+              bottom: 8,
+              child: IconButton(
+                onPressed: _fullscreen,
+                icon: const Icon(Icons.fullscreen,
+                    color: Colors.white, size: 28),
+              ),
+            ),
+        ]),
+      ),
+    );
+  }
+
+  Widget _chips() {
+    final src = _e.sources;
+    return SizedBox(
+      height: 48,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        children: [
+          // Refresh: rebuild the inline player / re-arm the
+          // selected channel (screenshot's round arrow).
+          GestureDetector(
+            onTap: () => setState(() => _nonce++),
+            child: Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(color: const Color(0xFF444444))),
+              child: const Icon(Icons.refresh, color: Colors.white),
+            ),
+          ),
+          const SizedBox(width: 10),
+          for (var i = 0; i < src.length; i++)
+            Padding(
+              padding: const EdgeInsets.only(right: 10),
+              child: GestureDetector(
+                onTap: () => setState(() {
+                  _src = i;
+                  _nonce++;
+                }),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 16, vertical: 12),
+                  decoration: BoxDecoration(
+                      color: const Color(0xFF161616),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                          color: i == _src
+                              ? const Color(0xFFFF5A1F)
+                              : const Color(0xFF333333),
+                          width: i == _src ? 2 : 1)),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    if (i == _src) ...[
+                      const Icon(Icons.check,
+                          color: Color(0xFFFF5A1F), size: 18),
+                      const SizedBox(width: 6),
+                    ],
+                    Text(
+                        '${_s(src[i]['name'])}${_n(src[i]['hd']) == 1 ? '  HD' : ''}',
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700)),
+                  ]),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _matchCard(_Ev e) {
+    final home = e.teamName('home');
+    final away = e.teamName('away');
+    return GestureDetector(
+      onTap: () => _pick(e),
+      child: Container(
+        margin: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+            color: const Color(0xFF10141C),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: const Color(0xFF26303F))),
+        child: Column(children: [
+          Text(
+              '${_catLabel[e.category] ?? e.category}${e.league.isEmpty ? '' : '  ||  ${e.league}'}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w800)),
+          const SizedBox(height: 12),
+          Row(children: [
+            Expanded(
+              child: Column(children: [
+                _miniBadge(e, 'home'),
+                const SizedBox(height: 6),
+                Text(home.isEmpty ? e.name : home,
+                    maxLines: 2,
+                    textAlign: TextAlign.center,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white)),
+              ]),
+            ),
+            Column(children: [
+              Text(e.live ? '● LIVE' : widget.when(e),
+                  style: TextStyle(
+                      color: e.live
+                          ? const Color(0xFFE50914)
+                          : Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800)),
+              if (e.viewers > 0)
+                Text('👁 ${e.viewers}',
+                    style: const TextStyle(color: Colors.white54)),
+            ]),
+            Expanded(
+              child: Column(children: [
+                _miniBadge(e, 'away'),
+                const SizedBox(height: 6),
+                Text(away.isEmpty ? '' : away,
+                    maxLines: 2,
+                    textAlign: TextAlign.center,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white)),
+              ]),
+            ),
+          ]),
+        ]),
+      ),
+    );
+  }
+
+  Widget _miniBadge(_Ev e, String side) {
+    final b = e.badge(side);
+    if (b.isEmpty) {
+      return const Icon(Icons.shield, color: Colors.white38, size: 52);
+    }
+    return Image.network(b,
+        width: 52,
+        height: 52,
+        fit: BoxFit.contain,
+        errorBuilder: (_, __, ___) =>
+            const Icon(Icons.shield, color: Colors.white38, size: 52));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final others = [
+      for (final e in widget.matches)
+        if (!identical(e, _e)) e
+    ].take(40).toList();
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: SafeArea(
+        child: ListView(controller: _scroll, children: [
+          _videoArea(),
+          const SizedBox(height: 14),
+          _chips(),
+          const SizedBox(height: 16),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Row(children: [
+              _badge('home', 54),
+              Expanded(
+                child: Column(children: [
+                  Text(_e.name,
+                      maxLines: 2,
+                      textAlign: TextAlign.center,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 17,
+                          fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 4),
+                  Text(
+                      _e.live
+                          ? '● LIVE${_e.league.isEmpty ? '' : ' · ${_e.league}'}'
+                          : '${widget.when(_e)}${_e.league.isEmpty ? '' : ' · ${_e.league}'}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          color: _e.live
+                              ? const Color(0xFFE50914)
+                              : Colors.white54,
+                          fontWeight: FontWeight.w700)),
+                ]),
+              ),
+              _badge('away', 54),
+            ]),
+          ),
+          const SizedBox(height: 22),
+          for (final e in others) _matchCard(e),
+          const SizedBox(height: 30),
+        ]),
       ),
     );
   }

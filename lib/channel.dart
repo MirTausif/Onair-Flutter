@@ -381,13 +381,16 @@ class _ChannelState extends State<ChannelPage> {
         _loadSimilar();
         _loadPanels();
         _poll?.cancel();
-        _poll = Timer.periodic(
-            const Duration(seconds: 8), (_) => _loadChat(quiet: true));
+        _poll = Timer.periodic(const Duration(seconds: 8), (_) {
+          if (ModalRoute.of(context)?.isCurrent != true) return;
+          _loadChat(quiet: true);
+        });
         _viewers?.cancel();
         _viewers = Timer.periodic(const Duration(seconds: 30), (_) async {
           // A fetch slower than the period must not stack polls that
           // then land out of order (stale viewers/gate overwriting).
           if (_viewersBusy) return;
+          if (ModalRoute.of(context)?.isCurrent != true) return;
           _viewersBusy = true;
           try {
             final fresh = await loadKickChannel(widget.slug, widget.fetch);

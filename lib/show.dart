@@ -912,7 +912,7 @@ class _ShowScreenState extends State<ShowScreen> {
       return;
     }
     final urls = <String>[];
-    for (var i = from; i < items.length && urls.length < 6; i++) {
+    for (var i = from; i < items.length && urls.length < 4; i++) {
       final p = items[i].poster;
       if (badPoster(p)) continue;
       // Same sized URL the card loads, else the disk-cache file
@@ -942,7 +942,7 @@ class _ShowScreenState extends State<ShowScreen> {
   void _prefetchHero(List<ShowItem> items, int from) {
     if (verticalScrollingNow) return;
     final entries = <(String, Map<String, String>)>[];
-    for (var i = from; i < items.length && entries.length < 6; i++) {
+    for (var i = from; i < items.length && entries.length < 2; i++) {
       final m = items[i];
       final primary = !badPoster(m.backdrop) ? m.backdrop : m.poster;
       if (badPoster(primary)) continue;
@@ -7921,7 +7921,10 @@ class _DownloadsState extends State<DownloadsScreen> {
   }
 
   void _ensurePoll() {
-    _poll ??= Timer.periodic(const Duration(seconds: 1), (_) => _refresh());
+    _poll ??= Timer.periodic(const Duration(seconds: 1), (_) {
+      if (ModalRoute.of(context)?.isCurrent != true) return;
+      _refresh();
+    });
   }
 
   static String _size(num b) {

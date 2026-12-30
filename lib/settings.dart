@@ -101,7 +101,11 @@ class _SettingsState extends State<SettingsScreen> {
         context: context,
         builder: (d) => AlertDialog(
           title: Text(tr('A new update is available')),
-          content: Text('${r?['note'] ?? ''}'),
+          content: Text([
+            if ('${r?['name'] ?? ''}'.isNotEmpty)
+              tr('Version {n}').replaceAll('{n}', '${r?['name']}'),
+            '${r?['note'] ?? ''}',
+          ].where((e) => e.isNotEmpty).join('\n')),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(d, false),
@@ -164,7 +168,7 @@ class _SettingsState extends State<SettingsScreen> {
     // Every pref key the app writes (grep getPref/setPref), incl. adult
     // history/collect/JAVair queues and recent searches — clear-all
     // used to leave those behind.
-    const clearKeys = ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped', 'layout', 'dataSaver', 'boost', 'subFont', 'recheck', 'lastScan', 'scanCount', 'gfx', 'adult18', 'familyMode', 'adultPin', 'adultPinOwner', 'adultPinDirty', 'adultSitesOff', 'ytSubs', 'follows', 'catNames', 'recent', 'lang', 'style', 'theme', 'accent', 'fpsMeter', 'subAlpha', 'subWin', 'subWinA', 'recentSearches', 'epgLink', 'epgSources', 'playlistNames', 'removed', 'adultCollect', 'adultCollectOn', 'javAiHistory', 'sportSaved', 'pip', 'javQueue_jav-mism', 'javQueue_jav-mism-plus', 'javQueue_jav-gtj', 'javQueue_jav-neob', 'javAirResume_jav-mism', 'javAirResume_jav-mism-plus', 'javAirResume_jav-gtj', 'javAirResume_jav-neob', 'learnedDurations', 'exclusiveCreatorMeta', 'exclusiveLiked', 'exclusiveSaved', 'reelLiked', 'reelSaved', 'reelSavedMeta', 'shortLiked', 'shortSaved', 'shortMeta', 'shortFollowingMeta', 'javShortsAutoplay', 'wetreelAutoplay', 'actressSaved', 'continueWatching', 'downloads', 'links', 'communityDraft', 'showAiHistory', 'shellTab', 'authMode', 'profileName', 'profileEmail', 'profilePhoto', 'pinRecoveryQ', 'pinRecoveryA', 'playlistMeta', 'updateLink', 'problemReports', 'scannerOn', 'recheckHours', 'deadAction', 'subBgColor', 'gamingRecent', 'gamingSearches', 'ytHistory', 'ytLiked', 'communityCache', 'myShowsLocal', 'myShowsDeleted', 'myShowsOrder', 'wrappedSince', 'streamNames', 'browserAds', 'browserDark', 'browserDesktop', 'fav', 'tmdb'];
+    const clearKeys = ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped', 'layout', 'dataSaver', 'boost', 'subFont', 'recheck', 'lastScan', 'scanCount', 'gfx', 'adult18', 'familyMode', 'adultPin', 'adultPinOwner', 'adultPinDirty', 'adultSitesOff', 'ytSubs', 'follows', 'catNames', 'recent', 'lang', 'style', 'theme', 'accent', 'fpsMeter', 'subAlpha', 'subWin', 'subWinA', 'recentSearches', 'epgLink', 'epgSources', 'playlistNames', 'removed', 'adultCollect', 'adultCollectOn', 'javAiHistory', 'sportSaved', 'pip', 'javQueue_jav-mism', 'javQueue_jav-mism-plus', 'javQueue_jav-gtj', 'javQueue_jav-neob', 'javAirResume_jav-mism', 'javAirResume_jav-mism-plus', 'javAirResume_jav-gtj', 'javAirResume_jav-neob', 'learnedDurations', 'exclusiveCreatorMeta', 'exclusiveLiked', 'exclusiveSaved', 'reelLiked', 'reelSaved', 'reelSavedMeta', 'shortLiked', 'shortSaved', 'shortMeta', 'shortFollowingMeta', 'javShortsAutoplay', 'wetreelAutoplay', 'actressSaved', 'continueWatching', 'downloads', 'links', 'communityDraft', 'showAiHistory', 'shellTab', 'authMode', 'profileName', 'profileEmail', 'profilePhoto', 'pinRecoveryQ', 'pinRecoveryA', 'playlistMeta', 'updateLink', 'updateDismissedCode', 'initCacheVersion', 'problemReports', 'scannerOn', 'recheckHours', 'deadAction', 'subBgColor', 'gamingRecent', 'gamingSearches', 'ytHistory', 'ytLiked', 'communityCache', 'myShowsLocal', 'myShowsDeleted', 'myShowsOrder', 'wrappedSince', 'streamNames', 'browserAds', 'browserDark', 'browserDesktop', 'fav', 'tmdb'];
     // One failed key must not abandon the rest of the wipe, and
     // ~70 sequential channel round-trips kept the clear spinner
     // (and the window to toggle things back on) open for seconds.
@@ -562,51 +566,135 @@ class _SettingsState extends State<SettingsScreen> {
   }
 
   // ------------------------------------------------------------ admin
+  /// Admin publish (Ruposh 2026-12-30): pCloud direct APK link +
+  /// version code/name + note + force toggle go to the server
+  /// record every app checks at startup. Native re-checks the
+  /// verified-admin allowlist and Firestore rules re-check it
+  /// server-side — nobody else can publish, no secret in the app.
   Future<void> _publishUpdateLink() async {
     if (!adminVerified.value) return;
-    final ctl = TextEditingController(
-        text: await getPref('updateLink') ?? '');
-    if (!mounted) {
-      ctl.dispose();
-      return;
-    }
-    final link = await showGlassDialog<String>(
+    const ch = MethodChannel('onair');
+    Map? cur;
+    try {
+      cur = await ch.invokeMethod<Map>('update');
+    } catch (_) {}
+    if (!mounted) return;
+    final linkCtl = TextEditingController(
+        text: '${cur?['url'] ?? await getPref('updateLink') ?? ''}');
+    final codeCtl = TextEditingController(
+        text: (cur?['code'] as num?)?.toInt() != null &&
+                (cur!['code'] as num).toInt() > 0
+            ? '${(cur['code'] as num).toInt()}'
+            : '');
+    final nameCtl =
+        TextEditingController(text: '${cur?['name'] ?? ''}');
+    final noteCtl =
+        TextEditingController(text: '${cur?['note'] ?? ''}');
+    var force = (cur?['min'] as num?)?.toInt() != null &&
+        (cur!['min'] as num).toInt() > 0;
+    final mine = (cur?['mine'] as num?)?.toInt() ?? 0;
+    final go = await showGlassDialog<bool>(
       context: context,
-      builder: (d) => AlertDialog(
-        title: Text(tr('Upload update link (admins only)')),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          Text(tr('The link will only be saved on this phone and copied.')),
-          TextField(
-            controller: ctl,
-            keyboardType: TextInputType.url,
-            decoration: const InputDecoration(hintText: 'https://…'),
+      builder: (d) => StatefulBuilder(
+        builder: (d, setD) => AlertDialog(
+          title: Text(tr('Upload update link (admins only)')),
+          content: SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              Text(tr(
+                  'Publish to all apps. pCloud direct download link only. The APK must be signed with the same key, or Android will refuse the install.')),
+              if (mine > 0)
+                Text(tr('This phone version code: {n}')
+                    .replaceAll('{n}', '$mine')),
+              TextField(
+                controller: linkCtl,
+                keyboardType: TextInputType.url,
+                decoration: const InputDecoration(
+                    labelText: 'pCloud APK link', hintText: 'https://…'),
+              ),
+              TextField(
+                controller: codeCtl,
+                keyboardType: TextInputType.number,
+                decoration: InputDecoration(
+                    labelText: tr('Version code'),
+                    hintText: mine > 0 ? '${mine + 1}' : '100001'),
+              ),
+              TextField(
+                controller: nameCtl,
+                decoration: InputDecoration(labelText: tr('Version name')),
+              ),
+              TextField(
+                controller: noteCtl,
+                decoration: InputDecoration(labelText: tr('Update note')),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(tr('Force update')),
+                value: force,
+                onChanged: (v) => setD(() => force = v),
+              ),
+            ]),
           ),
-        ]),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(d),
-              child: Text(tr('Cancel'))),
-          FilledButton(
-              onPressed: () => Navigator.pop(d, ctl.text.trim()),
-              child: Text(tr('Save + copy'))),
-        ],
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(d, false),
+                child: Text(tr('Cancel'))),
+            FilledButton(
+                onPressed: () => Navigator.pop(d, true),
+                child: Text(tr('Publish'))),
+          ],
+        ),
       ),
     );
-    Future<void>.delayed(const Duration(milliseconds: 400), ctl.dispose);
-    if (link == null || !mounted) return;
+    final link = linkCtl.text.trim();
+    final code = int.tryParse(codeCtl.text.trim()) ?? 0;
+    final name = nameCtl.text.trim();
+    final note = noteCtl.text.trim();
+    Future<void>.delayed(const Duration(milliseconds: 400), () {
+      linkCtl.dispose();
+      codeCtl.dispose();
+      nameCtl.dispose();
+      noteCtl.dispose();
+    });
+    if (go != true || !mounted) return;
     final uri = Uri.tryParse(link);
-    if (link.isNotEmpty &&
-        (uri == null || uri.scheme != 'https' || uri.host.isEmpty)) {
-      return _say(tr('Enter a valid https link'));
+    final host = (uri?.host ?? '').toLowerCase();
+    final pcloud = host == 'pcloud.com' ||
+        host.endsWith('.pcloud.com') ||
+        host == 'pcloud.link' ||
+        host.endsWith('.pcloud.link');
+    final direct = (uri?.path ?? '').toLowerCase().endsWith('.apk') ||
+        (host.startsWith('api') && host.endsWith('.pcloud.com')) ||
+        uri?.queryParameters['download'] == '1';
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        uri.userInfo.isNotEmpty ||
+        !pcloud ||
+        !direct) {
+      return _say(tr('Enter a pCloud direct download link'));
     }
-    await setPref('updateLink', link);
-    if (link.isNotEmpty) {
-      await Clipboard.setData(ClipboardData(text: link));
-    }
-    if (mounted) {
-      _say(link.isEmpty
-          ? tr('Update link deleted (local)')
-          : tr('Link saved locally and copied, not published'));
+    if (code <= 0) return _say(tr('Enter the version code'));
+    try {
+      final ok = await ch.invokeMethod<bool>('updatePublish', {
+        'value': jsonEncode({
+          'code': code,
+          'name': name,
+          'url': link,
+          'note': note,
+          'min': force ? code : 0,
+        })
+      });
+      if (!mounted) return;
+      if (ok == true) {
+        await setPref('updateLink', link);
+        _say(tr('Update published to all apps'));
+      } else {
+        _say(tr('Publish failed'));
+      }
+    } catch (_) {
+      if (mounted) {
+        _say(tr(
+            'Publish failed — admin login or internet problem. Nothing was published.'));
+      }
     }
   }
 

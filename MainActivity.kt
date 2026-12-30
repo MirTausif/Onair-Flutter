@@ -340,6 +340,8 @@ class MainActivity : FlutterActivity() {
                         call.argument<String>("value") ?: "{}", result)
                     "chatAdmin" -> result.success(c.adminVerified())
                     "update" -> c.latest(result)
+                    "updatePublish" -> c.publishUpdate(
+                        call.argument<String>("value") ?: "{}", result)
                     "shows" -> c.shows(result)
                     "showSave" -> {
                         val data = call.arguments<Map<String, Any>>()

@@ -13,6 +13,7 @@ import 'ai_slop.dart';
 import 'bridge.dart';
 import 'cast.dart';
 import 'community.dart';
+import 'data.dart' show library, loadLibrary;
 import 'drama_rush.dart' show DramaRushSection;
 import 'gaming.dart';
 import 'home.dart';
@@ -22,7 +23,9 @@ import 'manga.dart' show MangaScreen;
 import 'nav_logos.dart' show animeNavLogoPng, dramaRushLogoPng;
 import 'playlists.dart' show chooseGuest, onairAccentGradient, onairAccentInk;
 import 'settings.dart';
+import 'net_image.dart' show DiskImage;
 import 'show.dart';
+import 'show_fetch.dart' show ShowCatalogue;
 import 'sports.dart';
 import 'theme.dart';
 
@@ -293,6 +296,14 @@ class _ShellState extends State<Shell>
   bool _innerHScroll = false;
   double _innerHDelta = 0;
   final visited = <int>{0};
+  // Initializing (Ruposh 2026-12-30): first install / cache-version
+  // bump only. Bump _initCacheVersion when a release needs the
+  // essential cache rebuilt; never shown again once it matches.
+  static const _initCacheVersion = '1';
+  bool _initializing = false;
+  bool _initChecked = false;
+  double _initProgress = 0;
+  String _initLine = 'Initializing\u2026';
   bool _userMoved = false;
   // Tab back stack (problem 66): Back at the shell root returns to
   // the exact previous tab (its IndexedStack state — Adult/JAV hub
@@ -307,6 +318,7 @@ class _ShellState extends State<Shell>
     // Tab-root back arrows (Adult hub as the Adult tab) share the
     // system-Back step instead of a dead maybePop (problem 66).
     shellBackRequest = _backStep;
+    _maybeInitialize();
     // JAV hub gear exits to main Settings (old jvsetGo); adult.dart
     // cannot import settings.dart (circular), so inject the builder.
     // Closure reads current widget.* at tap time, always live props.
@@ -378,6 +390,127 @@ class _ShellState extends State<Shell>
       });
     })
         .catchError((Object e) { if (kDebugMode) debugPrint('FPS pref: $e'); });
+  }
+
+  Future<void> _maybeInitialize() async {
+    try {
+      final v = await getPref('initCacheVersion');
+      if (v == _initCacheVersion) {
+        if (mounted) setState(() => _initChecked = true);
+        return;
+      }
+    } catch (_) {
+      if (mounted) setState(() => _initChecked = true);
+      return; // pref unreadable: never trap the user on this page
+    }
+    if (!mounted) return;
+    setState(() {
+      _initializing = true;
+      _initChecked = true;
+    });
+    // Real units only: settings batch, catalogue, library,
+    // first posters, first logos, favourites/shared metadata.
+    // Progress = finished units / total units, never a timer.
+    var done = 0;
+    const total = 6;
+    void step(String line) {
+      done++;
+      if (mounted) {
+        setState(() {
+          _initProgress = done / total;
+          _initLine = line;
+        });
+      }
+    }
+
+    var catalogueOk = false;
+    Future<void> work() async {
+      // 1. Settings/source metadata the first pages read.
+      try {
+        await Future.wait([
+          getPref('adult18'), getPref('familyMode'), getPref('lang'),
+          getPref('theme'), getPref('accent'), getPref('style'),
+          getPref('adultSitesOff'), getPref('shellTab'),
+        ]).timeout(const Duration(seconds: 5));
+      } catch (_) {}
+      step('Preparing your library\u2026');
+      // 2. Catalogue index (decode runs in compute() inside).
+      ShowCatalogue? cat;
+      try {
+        cat = await ShowCatalogue.load()
+            .timeout(const Duration(seconds: 25));
+        catalogueOk = true;
+      } catch (_) {}
+      step('Preparing your library\u2026');
+      // 3. Live TV library / channel metadata.
+      try {
+        await loadLibrary().timeout(const Duration(seconds: 15));
+      } catch (_) {}
+      step('Loading posters\u2026');
+      // 4. First-page posters only (24), resized decode, through
+      // the same prioritised DiskImage queue the cards use.
+      try {
+        final items = cat?.browse(limit: 24) ?? const [];
+        final posters = <String>{
+          for (final it in items)
+            if (it.poster.startsWith('http')) it.poster,
+        }.take(24).toList();
+        for (var i = 0; i < posters.length; i += 4) {
+          if (!mounted) return;
+          await Future.wait([
+            for (final u in posters.skip(i).take(4))
+              precacheImage(
+                      ResizeImage(DiskImage(u), width: 342), context)
+                  .timeout(const Duration(seconds: 6),
+                      onTimeout: () {}),
+          ]).catchError((Object _) => <void>[]);
+        }
+      } catch (_) {}
+      step('Loading posters\u2026');
+      // 5. First channel logos only (12), same disk cache.
+      try {
+        final logos = <String>{
+          for (final ch in library.value?.channels ?? const [])
+            if (ch.logo.startsWith('http')) ch.logo,
+        }.take(12).toList();
+        for (var i = 0; i < logos.length; i += 4) {
+          if (!mounted) return;
+          await Future.wait([
+            for (final u in logos.skip(i).take(4))
+              precacheImage(
+                      ResizeImage(DiskImage(u), width: 160), context)
+                  .timeout(const Duration(seconds: 6),
+                      onTimeout: () {}),
+          ]).catchError((Object _) => <void>[]);
+        }
+      } catch (_) {}
+      step('Almost ready\u2026');
+      // 6. Favourites + shared-site metadata.
+      try {
+        await Future.wait([loadFavorites(), startShared()])
+            .timeout(const Duration(seconds: 8));
+      } catch (_) {}
+      step('Almost ready\u2026');
+    }
+
+    // 10-30s target: early finish enters at once (no forced
+    // wait); a slow network enters at 30s instead of trapping.
+    try {
+      await work().timeout(const Duration(seconds: 30));
+    } catch (_) {}
+    if (catalogueOk) {
+      // Only a real catalogue landing marks the cache ready;
+      // otherwise the next launch retries the rebuild.
+      try {
+        await setPref('initCacheVersion', _initCacheVersion);
+      } catch (_) {}
+    }
+    if (mounted) {
+      setState(() {
+        _initializing = false;
+        _initProgress = 1;
+      });
+    }
   }
 
   List<int> _visibleOrder() =>
@@ -618,6 +751,12 @@ class _ShellState extends State<Shell>
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
     final dark = c.brightness == Brightness.dark;
+    // Tabs are not built behind the Initializing page, so their
+    // loaders cannot compete with the cache warm-up.
+    if (!_initChecked) return const SizedBox.expand();
+    if (_initializing) {
+      return _InitializingPage(progress: _initProgress, line: _initLine);
+    }
     final pages = <Widget>[
       for (var i = 0; i < 7; i++) _fixedPages[i]!,
       _settings(),
@@ -1699,4 +1838,207 @@ class _NavButtonState extends State<_NavButton> {
       ),
     );
   }
+}
+
+
+/// Premium Initializing page (Ruposh 2026-12-30): smooth
+/// motion-graphics feel from ONE lightweight controller —
+/// transform/opacity/paint only, no blur, no image decode, so
+/// the page itself cannot lag the warm-up behind it. English
+/// status lines only; progress is the real finished-unit ratio
+/// passed in, never animated toward a fake number.
+class _InitializingPage extends StatefulWidget {
+  const _InitializingPage({required this.progress, required this.line});
+  final double progress;
+  final String line;
+  @override
+  State<_InitializingPage> createState() => _InitializingPageState();
+}
+
+class _InitializingPageState extends State<_InitializingPage>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 2600))
+    ..repeat();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: SafeArea(
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 36),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                RepaintBoundary(
+                  child: AnimatedBuilder(
+                    animation: _c,
+                    builder: (context, _) => CustomPaint(
+                      size: const Size(190, 190),
+                      painter: _InitOrb(_c.value,
+                          onairAccentGradient(context), c.onSurface),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 28),
+                Semantics(
+                  label: 'Onair',
+                  child: CustomPaint(
+                    size: const Size(180, 51),
+                    painter: _LoginBrand(onairAccentGradient(context)),
+                  ),
+                ),
+                const SizedBox(height: 22),
+                AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 450),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  transitionBuilder: (child, anim) => FadeTransition(
+                    opacity: anim,
+                    child: SlideTransition(
+                      position: Tween<Offset>(
+                              begin: const Offset(0, 0.35),
+                              end: Offset.zero)
+                          .animate(anim),
+                      child: child,
+                    ),
+                  ),
+                  child: Text(
+                    widget.line,
+                    key: ValueKey<String>(widget.line),
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                        color: c.onSurface),
+                  ),
+                ),
+                const SizedBox(height: 26),
+                // Real progress only: width follows finished units.
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(99),
+                  child: SizedBox(
+                    height: 6,
+                    child: Stack(children: [
+                      Positioned.fill(
+                        child: ColoredBox(
+                            color: c.onSurface.withValues(alpha: .12)),
+                      ),
+                      FractionallySizedBox(
+                        alignment: Alignment.centerLeft,
+                        widthFactor: widget.progress.clamp(0.0, 1.0),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                              gradient: onairAccentGradient(context)),
+                        ),
+                      ),
+                    ]),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  '${(widget.progress.clamp(0.0, 1.0) * 100).round()}%',
+                  style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: c.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Orbiting glass-orb motion graphic: three counter-rotating
+/// arcs + breathing core + drifting particles, all from the
+/// single controller value. Paint-only, ~40 primitives.
+class _InitOrb extends CustomPainter {
+  _InitOrb(this.t, this.gradient, this.ink);
+  final double t; // 0..1 loop
+  final Gradient gradient;
+  final Color ink;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final centre = Offset(size.width / 2, size.height / 2);
+    final base = size.width / 2;
+    final breathe = 1 + 0.045 * math.sin(t * math.pi * 2);
+    // Soft core glow (radial gradient, no blur filter).
+    final coreR = base * 0.34 * breathe;
+    canvas.drawCircle(
+      centre,
+      coreR * 1.9,
+      Paint()
+        ..shader = RadialGradient(colors: [
+          ink.withValues(alpha: .16),
+          ink.withValues(alpha: 0),
+        ]).createShader(
+            Rect.fromCircle(center: centre, radius: coreR * 1.9)),
+    );
+    canvas.drawCircle(
+      centre,
+      coreR,
+      Paint()
+        ..shader = gradient.createShader(
+            Rect.fromCircle(center: centre, radius: coreR)),
+    );
+    // Counter-rotating arcs at three radii.
+    const rings = <(double, double, double, double)>[
+      // radius factor, sweep, speed, stroke
+      (0.62, 4.2, 1.0, 5.0),
+      (0.80, 3.1, -0.65, 3.5),
+      (0.97, 1.9, 0.42, 2.5),
+    ];
+    for (var i = 0; i < rings.length; i++) {
+      final (rf, sweep, speed, stroke) = rings[i];
+      final r = base * rf * breathe;
+      final rect = Rect.fromCircle(center: centre, radius: r);
+      canvas.drawArc(
+        rect,
+        t * math.pi * 2 * speed + i * 1.7,
+        sweep,
+        false,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = stroke
+          ..strokeCap = StrokeCap.round
+          ..shader = gradient.createShader(rect),
+      );
+      // Travelling bead on each ring.
+      final a = t * math.pi * 2 * speed + i * 1.7 + sweep;
+      canvas.drawCircle(
+        centre + Offset(math.cos(a) * r, math.sin(a) * r),
+        stroke * 1.15,
+        Paint()..color = ink.withValues(alpha: .85),
+      );
+    }
+    // Drifting particles, deterministic from index + t.
+    for (var i = 0; i < 14; i++) {
+      final seed = i * 2.399963; // golden angle spread
+      final rr = base * (0.45 + 0.5 * ((i * 37) % 10) / 10);
+      final a = seed + t * math.pi * 2 * (i.isEven ? 0.18 : -0.12);
+      final tw = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(t * math.pi * 2 + i));
+      canvas.drawCircle(
+        centre + Offset(math.cos(a) * rr, math.sin(a) * rr),
+        1.6,
+        Paint()..color = ink.withValues(alpha: .5 * tw),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_InitOrb old) =>
+      old.t != t || old.gradient != gradient || old.ink != ink;
 }

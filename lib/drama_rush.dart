@@ -9,7 +9,7 @@ import 'package:flutter/services.dart';
 import 'adult_fetch.dart' show imageHeadersFor, workerImgProxy;
 import 'bridge.dart' show adminVerified, browse;
 import 'i18n.dart' show tr;
-import 'theme.dart' show LiquidGlass, pushOnce;
+import 'theme.dart' show pushOnce;
 import 'youtube.dart' show YtStream, nativeYtStreams;
 
 /// Drama Rush (old app build-91 index.html, the `dr-` script):
@@ -1042,23 +1042,34 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
       if (!mounted || st == null) return;
       final pos = st['positionMs'];
       final dur = st['durationMs'];
-      setState(() {
-        if (!_dragging) {
-          _posMs = pos is num ? pos.toInt().clamp(0, 86400000) : 0;
-        }
-        _durMs = dur is num ? dur.toInt().clamp(0, 86400000) : 0;
-        if (_durMs > 0 && _posMs > _durMs) _posMs = _durMs;
-        _playing = st['playing'] == true;
-        _buffering = st['buffering'] == true;
-        final err = '${st['error'] ?? ''}';
-        if (err.isNotEmpty) _lastErr = err;
-        if (err.isNotEmpty && _error.isEmpty) {
-          // Deferred: _nextStream setStates, cannot run inside
-          // this setState.
-          final failedUrl = _stream?.url;
-          Future<void>.microtask(() => _nextStream(failedUrl));
-        }
-      });
+      // Lag: 400 ms poll used to setState the whole screen
+      // (video box + overlay) even with controls hidden.
+      // Update fields always (watchdog/resume need them);
+      // rebuild only when something visible changed.
+      final newPos = _dragging
+          ? _posMs
+          : (pos is num ? pos.toInt().clamp(0, 86400000) : 0);
+      var newDur = dur is num ? dur.toInt().clamp(0, 86400000) : 0;
+      final clampedPos =
+          (newDur > 0 && newPos > newDur) ? newDur : newPos;
+      final newPlaying = st['playing'] == true;
+      final newBuffering = st['buffering'] == true;
+      final err = '${st['error'] ?? ''}';
+      final visibleChange = newPlaying != _playing ||
+          newBuffering != _buffering ||
+          newDur != _durMs ||
+          err.isNotEmpty ||
+          (_controls && clampedPos ~/ 1000 != _posMs ~/ 1000);
+      _posMs = clampedPos;
+      _durMs = newDur;
+      _playing = newPlaying;
+      _buffering = newBuffering;
+      if (err.isNotEmpty) _lastErr = err;
+      if (visibleChange && mounted) setState(() {});
+      if (err.isNotEmpty && _error.isEmpty) {
+        final failedUrl = _stream?.url;
+        Future<void>.microtask(() => _nextStream(failedUrl));
+      }
       // Stall watchdog (no error ever fires): buffering with a
       // frozen position for ~15 s = dead stream, auto-next.
       if (_error.isEmpty &&
@@ -1175,8 +1186,10 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(fit: StackFit.expand, children: [
-        // Old dp-bg: blurred thumb behind the portrait video.
-        if (item.thumb.isNotEmpty)
+        // Old dp-bg: blurred thumb behind the portrait video,
+        // faded out once ready (#dr-pl.rdy .dp-bg{opacity:0}).
+        // Keeping it under a playing video only costs composite.
+        if (item.thumb.isNotEmpty && (stream == null || _error.isNotEmpty))
           Transform.scale(
             scale: 1.2,
             child: CachedImage(item.thumb,
@@ -1184,7 +1197,8 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
                 cacheWidth: 400,
                 errorBuilder: (_, __, ___) => const SizedBox.expand()),
           ),
-        const ColoredBox(color: Color(0x99000000)),
+        if (stream == null || _error.isNotEmpty)
+          const ColoredBox(color: Color(0x99000000)),
         if (stream != null && _error.isEmpty) _videoBox(stream),
         // Tap toggles controls; double-tap sides seek -/+10s,
         // centre toggles play (old dp gestures).
@@ -1326,9 +1340,9 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
                     // -10 / play-pause / +10 (old dp-mid).
                     Row(mainAxisAlignment: MainAxisAlignment.center, children: [
                       _roundBtn(Icons.replay_10, () => _seekBy(-10000)),
-                      const SizedBox(width: 28),
+                      const SizedBox(width: 34),
                       _playBtn(),
-                      const SizedBox(width: 28),
+                      const SizedBox(width: 34),
                       _roundBtn(Icons.forward_10, () => _seekBy(10000)),
                     ]),
                     if (_loading) ...[
@@ -1340,56 +1354,20 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
                   ]),
           ),
         ),
-        Padding(
-          padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 14),
+        Container(
+          // Old dp-bot gradient; progress row sits at the very
+          // bottom edge below meta + pills (Ruposh 2026-12-30).
+          padding: EdgeInsets.fromLTRB(16, 70, 16, pad.bottom + 2),
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.bottomCenter,
+              end: Alignment.topCenter,
+              colors: [Color(0xE0000000), Colors.transparent],
+              stops: [.55, 1],
+            ),
+          ),
           child:
               Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            LiquidGlass(
-              radius: 999,
-              sigma: 10,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: .18),
-                  borderRadius: BorderRadius.circular(99),
-                  border: Border.all(color: Colors.white24),
-                ),
-                child: Row(children: [
-              Text(_clock(_posMs),
-                  style: const TextStyle(color: Colors.white70, fontSize: 11)),
-              Expanded(
-                child: SliderTheme(
-                  data: SliderTheme.of(context).copyWith(
-                    trackHeight: 3,
-                    activeTrackColor: const Color(0xFFFF2D55),
-                    thumbColor: Colors.white,
-                    inactiveTrackColor: Colors.white24,
-                    thumbShape:
-                        const RoundSliderThumbShape(enabledThumbRadius: 6),
-                    overlayShape:
-                        const RoundSliderOverlayShape(overlayRadius: 12),
-                  ),
-                  child: Slider(
-                    value: _durMs > 0 ? _posMs.clamp(0, _durMs).toDouble() : 0,
-                    max: _durMs > 0 ? _durMs.toDouble() : 1,
-                    onChangeStart: (_) {
-                      _dragging = true;
-                      _hideTimer?.cancel();
-                    },
-                    onChanged: (v) => setState(() => _posMs = v.toInt()),
-                    onChangeEnd: (v) {
-                      _dragging = false;
-                      _send('seekTo', {'positionMs': v.toInt()});
-                      _armHide();
-                    },
-                  ),
-                ),
-              ),
-              Text(_clock(_durMs),
-                  style: const TextStyle(color: Colors.white70, fontSize: 11)),
-            ])
-              ),
-            ),
             Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
               ClipRRect(
                 borderRadius: BorderRadius.circular(10),
@@ -1486,6 +1464,49 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
                           : _ratios.firstWhere((r) => r.$1 == _ratio).$2,
                       _ratio != 'fit')),
             ]),
+            const SizedBox(height: 6),
+            Row(children: [
+              Text(_clock(_posMs),
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600)),
+              const SizedBox(width: 10),
+              Expanded(
+                child: SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    trackHeight: 3,
+                    activeTrackColor: const Color(0xFFFF3B5C),
+                    thumbColor: Colors.white,
+                    inactiveTrackColor: Colors.white24,
+                    thumbShape:
+                        const RoundSliderThumbShape(enabledThumbRadius: 6),
+                    overlayShape:
+                        const RoundSliderOverlayShape(overlayRadius: 12),
+                  ),
+                  child: Slider(
+                    value: _durMs > 0 ? _posMs.clamp(0, _durMs).toDouble() : 0,
+                    max: _durMs > 0 ? _durMs.toDouble() : 1,
+                    onChangeStart: (_) {
+                      _dragging = true;
+                      _hideTimer?.cancel();
+                    },
+                    onChanged: (v) => setState(() => _posMs = v.toInt()),
+                    onChangeEnd: (v) {
+                      _dragging = false;
+                      _send('seekTo', {'positionMs': v.toInt()});
+                      _armHide();
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Text(_clock(_durMs),
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600)),
+            ]),
           ]),
         ),
       ]),
@@ -1497,18 +1518,21 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
   Widget _playBtn() {
     final busy = _loading || (_buffering && _stream != null);
     return SizedBox(
-      width: 76,
-      height: 76,
+      width: 78,
+      height: 78,
       child: Stack(alignment: Alignment.center, children: [
         _roundBtn(_playing ? Icons.pause : Icons.play_arrow, _togglePlay,
             big: true),
         if (busy)
           const IgnorePointer(
             child: SizedBox(
-              width: 76,
-              height: 76,
+              width: 78,
+              height: 78,
+              // Old dp-spin: white20 ring, #ff3b5c head.
               child: CircularProgressIndicator(
-                  color: Colors.white, strokeWidth: 3),
+                  color: Color(0xFFFF3B5C),
+                  backgroundColor: Color(0x33FFFFFF),
+                  strokeWidth: 3),
             ),
           ),
       ]),
@@ -1518,38 +1542,31 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
   Widget _roundBtn(IconData icon, VoidCallback onTap, {bool big = false}) =>
       GestureDetector(
         onTap: onTap,
-        child: LiquidGlass(
-          radius: 999,
-          sigma: 10,
-          child: Container(
-            width: big ? 68 : 54,
-            height: big ? 68 : 54,
+        // Old dp-g fill, no backdrop blur (lag).
+        child: Container(
+            width: big ? 78 : 54,
+            height: big ? 78 : 54,
             decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: .18),
+              color: const Color(0x801C1C20),
               shape: BoxShape.circle,
               border: Border.all(color: Colors.white24),
             ),
             child: Icon(icon, color: Colors.white, size: big ? 36 : 28),
           ),
-        ),
       );
 
-  Widget _miniChip(String t) => LiquidGlass(
-        radius: 999,
-        sigma: 10,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+  Widget _miniChip(String t) => Container(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
           decoration: BoxDecoration(
-            color: Colors.black.withValues(alpha: .18),
+            color: Colors.white.withValues(alpha: .06),
             borderRadius: BorderRadius.circular(99),
             border: Border.all(color: Colors.white24),
           ),
           child: Text(t,
               style: const TextStyle(
                   color: Colors.white,
-                  fontSize: 10.5,
+                  fontSize: 12,
                   fontWeight: FontWeight.w600)),
-        ),
       );
 
   Widget _pill(String menu, IconData icon, String label, bool active) =>
@@ -1558,12 +1575,12 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
           setState(() => _menu = _menu == menu ? null : menu);
           _showControls();
         },
-        child: LiquidGlass(radius: 999, sigma: 10, child: Container(
-          height: 44,
+        child: Container(
+          height: 38,
           padding: const EdgeInsets.symmetric(horizontal: 6),
           decoration: BoxDecoration(
             gradient: active ? _playGrad : null,
-            color: active ? null : Colors.black.withValues(alpha: .18),
+            color: active ? null : Colors.white.withValues(alpha: .1),
             borderRadius: BorderRadius.circular(99),
             border: Border.all(color: Colors.white24),
           ),
@@ -1584,7 +1601,6 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
               ),
             ),
           ]),
-        ),
         ),
       );
 
@@ -1647,13 +1663,10 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
     };
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
-      child: LiquidGlass(
-        radius: 16,
-        sigma: 10,
-        child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      child: Container(
+        padding: const EdgeInsets.all(5),
         decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: .18),
+          color: const Color(0xF016161A),
           borderRadius: BorderRadius.circular(16),
           border: Border.all(color: Colors.white24),
         ),
@@ -1681,7 +1694,6 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
               ),
             ),
         ]),
-        ),
       ),
     );
   }

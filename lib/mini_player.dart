@@ -642,9 +642,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   Animation<double>? _routeAnim;
   bool _menu = false;
   String _tab = '';
-  // Popup motion: nonce restarts the drop-up entrance per open;
-  // dir +1 = into a submenu, -1 = back to the main list.
-  int _menuNonce = 0;
+  // Submenu slide direction: +1 in, -1 back to the main list.
   int _menuDir = 1;
   bool _mirror = false;
   // Default aspect setting (Ruposh 2026-12-28): Settings/player
@@ -2624,7 +2622,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
       _menu = !_menu;
       _tab = '';
       _menuDir = 1;
-      if (_menu) _menuNonce++;
       _controls = true;
     });
     if (_menu) {
@@ -3204,39 +3201,39 @@ class _MiniWatchState extends State<MiniWatchScreen>
     return InkWell(
       onTap: onTap,
       child: SizedBox(
-        height: 38,
+        height: 28,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
+          padding: const EdgeInsets.symmetric(horizontal: 9),
           child: Row(children: [
             if (icon != null) ...[
-              Icon(icon, size: 17, color: Colors.white),
-              const SizedBox(width: 10),
+              Icon(icon, size: 14, color: Colors.white),
+              const SizedBox(width: 7),
             ],
             if (uBadge) _uBadge(),
             Expanded(
                 child: Text(label,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: color, fontSize: 13.5))),
+                    style: TextStyle(color: color, fontSize: 11.5))),
             if (mark != null) mark,
             if (value.isNotEmpty) ...[
               const SizedBox(width: 8),
               ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 104),
+                constraints: const BoxConstraints(maxWidth: 72),
                 child: Text(value,
                     maxLines: 1,
                     textAlign: TextAlign.right,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                         color: selected ? _green : Colors.white60,
-                        fontSize: 12.5)),
+                        fontSize: 10.5)),
               ),
             ],
             if (chevron)
-              const Icon(Icons.chevron_right, size: 16, color: Colors.white70),
+              const Icon(Icons.chevron_right, size: 14, color: Colors.white70),
             if (selected) ...[
               const SizedBox(width: 6),
-              const Icon(Icons.check, size: 15, color: _green),
+              const Icon(Icons.check, size: 11, color: _green),
             ],
           ]),
         ),
@@ -3432,12 +3429,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
           if (v.siteName != site) {
             site = v.siteName;
             rows.add(Padding(
-              padding: const EdgeInsets.fromLTRB(10, 7, 10, 2),
+              padding: const EdgeInsets.fromLTRB(9, 5, 9, 1),
               child: Text(v.siteName,
                   style: const TextStyle(
                       color: Colors.white54,
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700)),
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600)),
             ));
           }
           // A row the player already failed on is proven dead
@@ -3538,16 +3535,16 @@ class _MiniWatchState extends State<MiniWatchScreen>
               _tab = '';
             }),
             child: SizedBox(
-              height: 40,
+              height: 28,
               child: Row(children: [
-                const SizedBox(width: 8),
-                const Icon(Icons.arrow_back,
-                    size: 18, color: Colors.white),
-                const SizedBox(width: 8),
+                const SizedBox(width: 9),
+                const Icon(Icons.chevron_left,
+                    size: 15, color: Colors.white),
+                const SizedBox(width: 2),
                 Text(tr(_tab),
                     style: const TextStyle(
-                        color: _green,
-                        fontSize: 13.5,
+                        color: Colors.white,
+                        fontSize: 11.5,
                         fontWeight: FontWeight.w700)),
               ]),
             ),
@@ -3555,15 +3552,15 @@ class _MiniWatchState extends State<MiniWatchScreen>
           const Divider(height: 1, color: Colors.white12),
         ],
         ...rows,
-        const SizedBox(height: 4),
+        const SizedBox(height: 2),
       ]),
     );
     return Material(
-      color: const Color(0xF216161A),
+      color: const Color(0xFF1E1A16),
       elevation: 8,
       shadowColor: Colors.black54,
       shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(18),
+          borderRadius: BorderRadius.circular(11),
           side: const BorderSide(color: Colors.white12)),
       clipBehavior: Clip.antiAlias,
       child: SizedBox(
@@ -3888,6 +3885,33 @@ class _MiniWatchState extends State<MiniWatchScreen>
                 if ((_controls || _error.isNotEmpty || cur == null) &&
                     !_menu)
                   _overlay(cur),
+                // Old pp-set, exactly: the settings layer lives
+                // INSIDE the 16:9 player (inset 0), box top 6 /
+                // right 6, width min(186, 72%), max-height the
+                // player minus 12, rows scroll inside. It can
+                // never spill over Refresh / Download below
+                // (Ruposh 2026-12-30); those stay visible and
+                // tappable while the menu is open.
+                if (_menu && _variants.isNotEmpty) ...[
+                  Positioned.fill(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _closeMenu,
+                      child: const ColoredBox(
+                          color: Color(0x2E000000)),
+                    ),
+                  ),
+                  Positioned(
+                    top: 6,
+                    right: 6,
+                    child: _menuBox(
+                      width: box.maxWidth * 0.72 > 186
+                          ? 186
+                          : box.maxWidth * 0.72,
+                      maxHeight: box.maxWidth * 9 / 16 - 12,
+                    ),
+                  ),
+                ],
               ]),
             ),
           ),
@@ -3895,52 +3919,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
           // the title/description/episode list under the video.
           Expanded(child: RepaintBoundary(child: _below(cur, c))),
           ]),
-          // Gear menu overlays the whole page, not just the 16:9
-          // video box: inside the video it had ~161dp for 192dp
-          // of rows, so Mirror/Source were cut off under the
-          // seek bar (Ruposh screenshot 2026-12-29). Width and
-          // height follow the screen; long submenus scroll with
-          // a visible thumb, nothing is clipped silently.
-          if (_menu && _variants.isNotEmpty) ...[
-            // Outside tap closes (whole page, incl. below the
-            // video); the popup itself sits above this barrier.
-            Positioned.fill(
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: _closeMenu,
-                child: const ColoredBox(color: Colors.transparent),
-              ),
-            ),
-            Positioned(
-              // Anchored to the gear side (right), clear of the
-              // status bar (SafeArea + 8), wide enough that
-              // Play Speed / Source values never truncate.
-              // Drop-up entrance rises from the gear corner.
-              top: 8,
-              right: 8,
-              child: TweenAnimationBuilder<double>(
-                key: ValueKey('menu-open-$_menuNonce'),
-                tween: Tween(begin: 0, end: 1),
-                duration: const Duration(milliseconds: 240),
-                curve: Curves.easeOutCubic,
-                builder: (_, t, child) => Opacity(
-                  opacity: t,
-                  child: Transform.translate(
-                    offset: Offset(0, 20 * (1 - t)),
-                    child: Transform.scale(
-                      scale: 0.96 + 0.04 * t,
-                      alignment: Alignment.bottomRight,
-                      child: child,
-                    ),
-                  ),
-                ),
-                child: _menuBox(
-                  width: (box.maxWidth - 16).clamp(228.0, 262.0),
-                  maxHeight: (box.maxHeight - 24).clamp(220.0, 348.0),
-                ),
-              ),
-            ),
-          ],
         ])),
       ),
     ),
