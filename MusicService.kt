@@ -31,6 +31,7 @@ import android.media.MediaMetadata
 import android.media.MediaPlayer
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -86,10 +87,12 @@ class MusicService : Service() {
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() = resume()
                 override fun onPause() = pause()
-                override fun onSkipToNext() =
+                override fun onSkipToNext() {
                     eventSink?.invoke(mapOf("type" to "next"))
-                override fun onSkipToPrevious() =
+                }
+                override fun onSkipToPrevious() {
                     eventSink?.invoke(mapOf("type" to "previous"))
+                }
                 override fun onSeekTo(pos: Long) = seek(pos)
                 override fun onStop() = stopAll()
             })
@@ -162,7 +165,7 @@ class MusicService : Service() {
                 .build())
             setWakeMode(applicationContext,
                 android.os.PowerManager.PARTIAL_WAKE_LOCK)
-            setDataSource(url, headers)
+            setDataSource(applicationContext, Uri.parse(url), headers)
             setOnPreparedListener {
                 loading = false; it.start()
                 updateSession(); refreshNotification(); emitState()
