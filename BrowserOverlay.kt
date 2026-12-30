@@ -1082,6 +1082,7 @@ private const val I_HIST = 21
 private const val I_DOWNLOAD = 22
 private const val I_STORAGE = 23
 private const val I_UNDER = 24
+private const val I_TRANSLATE = 25
 
 private const val SM_VIDEOS = 0
 private const val SM_MENU = 1
@@ -1102,6 +1103,38 @@ private const val DESKTOP_JS = "(function(){try{if(navigator.userAgent.indexOf('
     "fix();new MutationObserver(fix).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['content']});}catch(e){}})();"
 private const val DESKTOP_UA =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+// Translate whole page to English (Ruposh 2026-12-31): every visible
+// text node, page/video titles, placeholders, alt/title/aria labels.
+// Native side does the network call (no CSP block, no key in app);
+// this script collects, applies, watches new content, and restores.
+private const val TRANSLATE_JS = """(function(){try{
+if(window.__onairTr){window.__onairTr.scan();return;}
+var T={on:true,cache:{},pending:{},seq:0,orig:new WeakMap(),attrs:[],title0:document.title,timer:0};
+window.__onairTr=T;
+function skipEl(e){return !e||/^(SCRIPT|STYLE|NOSCRIPT|CODE|PRE|TEXTAREA|SVG|CANVAS|IFRAME)$/.test(e.tagName)||e.isContentEditable;}
+function wanted(t){t=(t||'').trim();if(t.length<2)return false;if(!/[A-Za-z\u00C0-\u024F\u0370-\u1FFF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F]/.test(t))return false;if(/^(https?:\/\/|www\.)/i.test(t))return false;if(/^[A-Z]{2,8}[-_ ]?\d{2,5}$/.test(t))return false;return true;}
+function applyText(n){var o=T.orig.get(n);if(o==null)return;var k=o.trim();var v=T.cache[k];if(v&&n.nodeValue!==o.replace(k,v))n.nodeValue=o.replace(k,v);}
+function applyAttr(a){var v=T.cache[a[2].trim()];if(v&&a[0].getAttribute(a[1])!==v)a[0].setAttribute(a[1],v);}
+function applyAll(){if(!T.on)return;var tw=document.createTreeWalker(document.body||document.documentElement,NodeFilter.SHOW_TEXT);var n;while(n=tw.nextNode())applyText(n);T.attrs.forEach(applyAttr);var tv=T.cache[(T.title0||'').trim()];if(tv&&document.title!==tv)document.title=tv;}
+window.__onairTrDone=function(id,json){try{var arr=JSON.parse(json);var src=T.pending[id]||[];delete T.pending[id];for(var i=0;i<src.length;i++){if(arr[i])T.cache[src[i]]=arr[i];}applyAll();}catch(e){}};
+T.scan=function(){if(!T.on)return;var need={},list=[];
+function ask(t){t=(t||'').trim();if(wanted(t)&&!T.cache[t]&&!need[t]){need[t]=1;list.push(t);}}
+ask(T.title0);
+var root=document.body||document.documentElement;if(!root)return;
+var tw=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);var n;
+while(n=tw.nextNode()){if(skipEl(n.parentElement))continue;if(!T.orig.has(n))T.orig.set(n,n.nodeValue);ask(T.orig.get(n));}
+var els=root.querySelectorAll('[placeholder],[title],[alt],[aria-label]');
+for(var i=0;i<els.length;i++){var e=els[i];if(skipEl(e))continue;['placeholder','title','alt','aria-label'].forEach(function(at){var v=e.getAttribute(at);if(v&&wanted(v)){var found=false;for(var j=0;j<T.attrs.length;j++)if(T.attrs[j][0]===e&&T.attrs[j][1]===at){found=true;break;}if(!found)T.attrs.push([e,at,v]);ask(v);}});}
+applyAll();
+for(var c=0;c<list.length;c+=60){var chunk=list.slice(c,c+60);var id=++T.seq;T.pending[id]=chunk;try{OnairBr.translate(JSON.stringify(chunk),id);}catch(e){}}
+};
+T.off=function(){T.on=false;if(T.obs)T.obs.disconnect();var tw=document.createTreeWalker(document.body||document.documentElement,NodeFilter.SHOW_TEXT);var n;while(n=tw.nextNode()){var o=T.orig.get(n);if(o!=null)n.nodeValue=o;}T.attrs.forEach(function(a){a[0].setAttribute(a[1],a[2]);});document.title=T.title0;};
+T.obs=new MutationObserver(function(){if(!T.on)return;clearTimeout(T.timer);T.timer=setTimeout(function(){T.scan();},700);});
+if(document.body)T.obs.observe(document.body,{childList:true,subtree:true,characterData:true});
+T.scan();setTimeout(function(){T.scan();},1500);setTimeout(function(){T.scan();},4000);
+}catch(e){}})();"""
+private const val TRANSLATE_OFF_JS = "(function(){try{if(window.__onairTr)window.__onairTr.off();}catch(e){}})();"
 
 // Small line icons for the start page (same style as the app's own icons)
 // Onair Smart Search logo (small transparent PNG, shown above the smart search bar)
@@ -2422,6 +2455,15 @@ private class Ico(ctx: Context, private var kind: Int, desc: String = "") : View
                 c.drawLine(cx, cy + 0.55f * s, cx, cy + 1.0f * s, p)
                 c.drawLine(cx - 0.55f * s, cy + 1.0f * s, cx + 0.55f * s, cy + 1.0f * s, p)
             }
+            I_TRANSLATE -> {
+                c.drawCircle(cx, cy, 1.1f * s, p)
+                c.drawLine(cx - 1.1f * s, cy, cx + 1.1f * s, cy, p)
+                path.reset()
+                path.moveTo(cx, cy - 1.1f * s)
+                path.cubicTo(cx - 0.75f * s, cy - 0.35f * s, cx - 0.75f * s, cy + 0.35f * s, cx, cy + 1.1f * s)
+                path.cubicTo(cx + 0.75f * s, cy + 0.35f * s, cx + 0.75f * s, cy - 0.35f * s, cx, cy - 1.1f * s)
+                c.drawPath(path, p)
+            }
             I_LINK -> {
                 c.save()
                 c.rotate(-45f, cx, cy)
@@ -3552,6 +3594,7 @@ class BrowserOverlay(
     @Volatile private var chainUntil = 0L     // server-redirect chain off a deliberate tap (shortener / download wrapper) may finish
     private val intentToken = kotlin.random.Random.nextLong().toString(16) + kotlin.random.Random.nextLong().toString(16)   // page script cannot forge a trusted-tap intent without it
     private var darkOn = prefs.getBoolean("dark", false)
+    private var translateOn = prefs.getBoolean("translateEn", false)
     private val findBar = LinearLayout(ctx)
     private val findBox = EditText(ctx)
     private val findCount = TextView(ctx)
@@ -3624,6 +3667,8 @@ class BrowserOverlay(
         "copied" to "Link copied",
         "none" to "No video found yet. Start playing the video on the page, then tap here.",
         "desktop" to "Desktop site",
+        "translate" to "Translate to English",
+        "translating" to "Translating page to English...",
         "copypage" to "Copy page link",
         "cleardata" to "Clear history and cookies",
         "cleared" to "Browsing data cleared",
@@ -3922,6 +3967,29 @@ class BrowserOverlay(
         /** The search page asks to show a search engine's own page on screen, to solve its check (captcha). */
         @JavascriptInterface
         fun verify(name: String, q: String) { ui.post { showVerify(name, q) } }
+
+        /** Page text -> English, native HTTP so site CSP cannot block it. */
+        @JavascriptInterface
+        fun translate(json: String, id: Int) {
+            io.execute {
+                val out = JSONArray()
+                try {
+                    val src = JSONArray(json)
+                    val list = (0 until src.length()).map { src.optString(it) }
+                    val done = translateBatch(list)
+                    for (v in done) out.put(v)
+                } catch (_: Throwable) {
+                }
+                ui.post {
+                    try {
+                        web.evaluateJavascript(
+                            "window.__onairTrDone&&window.__onairTrDone(" + id + "," +
+                                JSONObject.quote(out.toString()) + ")", null)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
 
         @JavascriptInterface
         fun res(url: String, sizes: String) {
@@ -4909,6 +4977,7 @@ class BrowserOverlay(
                 view.evaluateJavascript(DESKTOP_JS, null)
                 view.evaluateJavascript(AD_GUARD_JS.replace("__ONAIR_INTENT_TOKEN__", intentToken), null)
                 view.evaluateJavascript(ADB_POPUP_JS, null)
+                if (translateOn && !isStart(url ?: "")) view.evaluateJavascript(TRANSLATE_JS, null)
                 if (autoPlay && expectCode.isNotEmpty()) {
                     val _ttl = (view.title ?: "") + " " + (url ?: "")
                     val _m = Regex("(?i)\\b(?:\\d{2,4})?([a-z]{2,8})[-_ ]0*(\\d{2,5})(?!\\d)").find(_ttl)
@@ -6892,6 +6961,62 @@ return best}catch(e){return ''}})()
 
     // ------------------------------------------------------------ menu
 
+
+    /** Batch translate via Google Translate free endpoint (no key).
+     *  Separator lines survive translation; if a batch shape breaks,
+     *  fall back to one-by-one so nothing is silently left. */
+    private fun translateBatch(list: List<String>): List<String> {
+        if (list.isEmpty()) return emptyList()
+        val sep = "\n---ONAIR---\n"
+        val joined = translateOne(list.joinToString(sep))
+        if (joined != null) {
+            val parts = joined.split(Regex("\\s*-{2,}\\s*ONAIR\\s*-{2,}\\s*"))
+            if (parts.size == list.size) return parts.map { it.trim() }
+        }
+        return list.map { translateOne(it)?.trim() ?: it }
+    }
+
+    private fun translateOne(text: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val q = URLEncoder.encode(text, "UTF-8")
+            conn = URL(
+                "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=" + q
+            ).openConnection() as HttpURLConnection
+            conn.connectTimeout = 12000
+            conn.readTimeout = 12000
+            conn.setRequestProperty("User-Agent", ua)
+            if (conn.responseCode !in 200..299) return null
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            val segs = JSONArray(body).optJSONArray(0) ?: return null
+            val sb = StringBuilder()
+            for (i in 0 until segs.length()) {
+                val seg = segs.optJSONArray(i) ?: continue
+                sb.append(seg.optString(0))
+            }
+            sb.toString().ifEmpty { null }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun toggleTranslate() {
+        translateOn = !translateOn
+        prefs.edit().putBoolean("translateEn", translateOn).apply()
+        hideSheet()
+        try {
+            if (translateOn) {
+                Toast.makeText(ctx, t("translating"), Toast.LENGTH_SHORT).show()
+                web.evaluateJavascript(TRANSLATE_JS, null)
+            } else {
+                web.evaluateJavascript(TRANSLATE_OFF_JS, null)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun fillMenu() {
         sheetTitle.text = t("menu")
         sheetAct.visibility = View.GONE
@@ -6912,6 +7037,7 @@ return best}catch(e){return ''}})()
         menuRow(t("ads"), adsOn, I_SHIELD) { toggleAds() }
         if (darkSupported()) menuRow(t("dark"), darkOn, I_MOON) { toggleDark() }
         menuRow(t("desktop"), desktop, I_DESKTOP) { toggleDesktop() }
+        menuRow(t("translate"), translateOn, I_TRANSLATE) { toggleTranslate() }
         menuRow(t("copypage"), false, I_LINK) {
             hideSheet()
             if (!isStart(pageUrl)) copyLink(pageUrl)
