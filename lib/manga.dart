@@ -199,9 +199,14 @@ bool mangaItemMaySeat(MangaItem item, {required bool adultScreen}) {
 /// every Japanese/Thai title key '' and the feed dropped them
 /// all (and accented titles collided). No-letter titles fall
 /// back to site+id, never a shared ''.
-String mangaNormTitleKey(String title) => title
-    .toLowerCase()
-    .replaceAll(RegExp(r'[^\p{L}\p{N}]', unicode: true), '');
+final Map<String, String> _titleKeyMemo = <String, String>{};
+final RegExp _titleKeyStrip = RegExp(r'[^\p{L}\p{N}]', unicode: true);
+
+String mangaNormTitleKey(String title) {
+  if (_titleKeyMemo.length > 20000) _titleKeyMemo.clear();
+  return _titleKeyMemo[title] ??=
+      title.toLowerCase().replaceAll(_titleKeyStrip, '');
+}
 
 String mangaItemDedupeKey(MangaItem item) {
   final String key = mangaNormTitleKey(item.title);
@@ -4096,7 +4101,6 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
             height: 40,
             child: ListView(
               scrollDirection: Axis.horizontal,
-              clipBehavior: Clip.none,
               padding:
                   const EdgeInsets.symmetric(horizontal: 16),
               children: <Widget>[
@@ -4727,7 +4731,6 @@ class _CategoryRailState extends State<_CategoryRail> {
         height: 158,
         child: ListView.builder(
           scrollDirection: Axis.horizontal,
-          clipBehavior: Clip.none,
           padding: const EdgeInsets.symmetric(horizontal: 16),
           itemCount: _items.length,
           itemBuilder: (BuildContext c, int i) => Padding(
@@ -5231,16 +5234,28 @@ class _MangaState extends State<MangaScreen> {
             (!adult || mangaItemExplicitAdult(i)))
           i,
     ];
-    setState(() {
-      if (kept.isNotEmpty) {
-        _items = mangaMergeInto(_items, kept);
-        _busy = false;
-        _note = '';
-      }
-      _noMore = _pager?.done ?? false;
-    });
+    final bool first = _items.isEmpty;
+    if (kept.isNotEmpty) {
+      _items = mangaMergeInto(_items, kept);
+      _busy = false;
+      _note = '';
+    }
+    _noMore = _pager?.done ?? false;
+    if (first) {
+      setState(() {});
+    } else {
+      // Hundreds of websites answer one by one: redraw at most
+      // twice a second, and not at all while this page is hidden
+      // (it redraws by itself when shown again).
+      _batchRedraw ??= Timer(const Duration(milliseconds: 500), () {
+        _batchRedraw = null;
+        if (mounted && TickerMode.of(context)) setState(() {});
+      });
+    }
     if (kept.isNotEmpty) mangaLoadColorEvidence(kept);
   }
+
+  Timer? _batchRedraw;
 
   Future<void> _load(String q) async {
     if (_adultOnly && !mangaAdultAllowed()) return;
@@ -5294,6 +5309,7 @@ class _MangaState extends State<MangaScreen> {
   void dispose() {
     AdultGate.enabled.removeListener(_gateChanged);
     AdultGate.unlockTick.removeListener(_gateChanged);
+    _batchRedraw?.cancel();
     _mangaColorTick.removeListener(_colorEvidenceChanged);
     _searchDebounce?.cancel();
     _box.dispose();
@@ -5512,7 +5528,6 @@ class _MangaState extends State<MangaScreen> {
       height: h,
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
-        clipBehavior: Clip.none,
         padding: const EdgeInsets.symmetric(horizontal: 16),
         itemCount: items.length,
         itemBuilder: (BuildContext c, int i) => Padding(
@@ -5779,6 +5794,7 @@ class _MangaState extends State<MangaScreen> {
                   style: TextStyle(color: Colors.white))));
     }
     _rowClaimed.clear();
+    TickerMode.of(context); // redraw when the page is shown again
     final List<MangaItem> visible = _visibleItems;
     final bool searching =
         _query.trim().isNotEmpty || _genre.isNotEmpty;
@@ -6453,7 +6469,6 @@ class _MangaState extends State<MangaScreen> {
                       height: 104,
                       child: ListView.builder(
                         scrollDirection: Axis.horizontal,
-                        clipBehavior: Clip.none,
                         padding: const EdgeInsets.symmetric(
                             horizontal: 16),
                         itemCount: _visibleLibrary.length,
@@ -6567,7 +6582,6 @@ class _MangaState extends State<MangaScreen> {
                       height: 40,
                       child: ListView(
                         scrollDirection: Axis.horizontal,
-                        clipBehavior: Clip.none,
                         padding: const EdgeInsets.symmetric(
                             horizontal: 16),
                         children: <Widget>[
@@ -7156,7 +7170,46 @@ class _MangaDetailState extends State<MangaDetailScreen> {
     } catch (_) {}
   }
 
+  List<MangaChapter>? _sortedFor;
+  bool _sortedLatest = true;
+  List<MangaChapter> _sortedCache = const <MangaChapter>[];
+  List<MangaChapter>? _latestFor, _firstFor;
+  MangaChapter? _latestCache, _firstCache;
+
+  List<MangaChapter> get _sortedChapters {
+    if (identical(_sortedFor, _chapters) &&
+        _sortedLatest == _chaptersLatestFirst) {
+      return _sortedCache;
+    }
+    _sortedFor = _chapters;
+    _sortedLatest = _chaptersLatestFirst;
+    final Map<MangaChapter, double> nums = <MangaChapter, double>{
+      for (final MangaChapter c in _chapters)
+        c: src.mangaChapterNumber(c.label) ?? -1
+    };
+    return _sortedCache = List<MangaChapter>.of(_chapters)
+      ..sort((MangaChapter a, MangaChapter b) => _chaptersLatestFirst
+          ? nums[b]!.compareTo(nums[a]!)
+          : nums[a]!.compareTo(nums[b]!));
+  }
+
   MangaChapter? get _latestChapter {
+    if (!identical(_latestFor, _chapters)) {
+      _latestFor = _chapters;
+      _latestCache = _findLatest();
+    }
+    return _latestCache;
+  }
+
+  MangaChapter? get _firstChapter {
+    if (!identical(_firstFor, _chapters)) {
+      _firstFor = _chapters;
+      _firstCache = _findFirst();
+    }
+    return _firstCache;
+  }
+
+  MangaChapter? _findLatest() {
     MangaChapter? best;
     double bestNum = -1;
     for (final MangaChapter c in _chapters) {
@@ -7169,7 +7222,7 @@ class _MangaDetailState extends State<MangaDetailScreen> {
     return best ?? (_chapters.isEmpty ? null : _chapters.first);
   }
 
-  MangaChapter? get _firstChapter {
+  MangaChapter? _findFirst() {
     MangaChapter? best;
     double bestNum = double.infinity;
     for (final MangaChapter c in _chapters) {
@@ -7303,14 +7356,7 @@ class _MangaDetailState extends State<MangaDetailScreen> {
     final MangaChapter? latest = _latestChapter;
     final MangaChapter? readTarget =
         _continue?.chapter ?? _firstChapter;
-    final List<MangaChapter> sorted = List<MangaChapter>.of(_chapters)
-      ..sort((MangaChapter a, MangaChapter b) {
-        final double na = src.mangaChapterNumber(a.label) ?? -1;
-        final double nb = src.mangaChapterNumber(b.label) ?? -1;
-        return _chaptersLatestFirst
-            ? nb.compareTo(na)
-            : na.compareTo(nb);
-      });
+    final List<MangaChapter> sorted = _sortedChapters;
     final List<MangaItem> related = widget.related
         .where((MangaItem i) =>
             !(i.siteId == _item.siteId && i.id == _item.id) &&
@@ -7718,7 +7764,7 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                                         '最古')),
                               ),
                             ]),
-                            chapterList(),
+                            if (_busy || _chapters.isEmpty) chapterList(),
                           ] else ...<Widget>[
                             Text(_mt('RELATED', 'সম্পর্কিত', '関連'),
                                 style: _edHead(18)),
@@ -7785,11 +7831,29 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                               },
                             ),
                           ],
-                          const SizedBox(height: 110),
                         ]),
                   ),
                 ]),
           ),
+          if (_tab == 1 && !_busy && _chapters.isNotEmpty)
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              sliver: SliverList.builder(
+                itemCount: sorted.length,
+                itemBuilder: (BuildContext context, int i) {
+                  final MangaChapter c = sorted[i];
+                  return Column(children: <Widget>[
+                    _chapterRow(
+                        c,
+                        latest != null &&
+                            c.id == latest.id &&
+                            c.url == latest.url),
+                    const Divider(color: Colors.white12, height: 1),
+                  ]);
+                },
+              ),
+            ),
+          const SliverToBoxAdapter(child: SizedBox(height: 110)),
         ],
       ),
     );
@@ -9758,9 +9822,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
             final bool z = s > 1.01;
             if (z != _zoomed) setState(() => _zoomed = z);
           },
-          // No boundary on the zoomed page (gallery fix):
-          // direct GPU texture sample per zoom frame.
-          child: _pageSlot(i, vertical: false),
+          child: RepaintBoundary(child: _pageSlot(i, vertical: false)),
         );
       },
       );

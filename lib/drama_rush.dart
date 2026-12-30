@@ -429,9 +429,10 @@ class _DramaRushSectionState extends State<DramaRushSection> {
     ];
     final cols = (MediaQuery.sizeOf(context).width / 115).round().clamp(3, 8);
     return SliverMainAxisGroup(slivers: [
-      const SliverToBoxAdapter(child: SizedBox(height: 12)),
       SliverToBoxAdapter(
-          child: SingleChildScrollView(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const SizedBox(height: 12),
+      SingleChildScrollView(
         controller: _chipScroll,
         scrollDirection: Axis.horizontal,
         child: Row(children: [
@@ -441,11 +442,11 @@ class _DramaRushSectionState extends State<DramaRushSection> {
               child: _chip(i, items),
             ),
         ]),
-      )),
-      const SliverToBoxAdapter(child: SizedBox(height: 6)),
+      ),
+      const SizedBox(height: 6),
+      ])),
       if (shown.isEmpty)
-        SliverToBoxAdapter(
-            child: Padding(
+        SliverToBoxAdapter(child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 40),
           child: Center(child: Text(tr('Nothing found'))),
         ))
