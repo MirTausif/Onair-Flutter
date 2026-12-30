@@ -2886,6 +2886,14 @@ void invalidateJavTrailer(String code) {
 /// Cloudflare wall in a rendered/raw body (the hidden page
 /// returns the challenge HTML on timeout; raw 403/503 is
 /// AdultFetchResult.blocked).
+/// Real human-check wall only. A bare 403/503 from a guessed
+/// search/detail URL is NOT proof (YUJ-082 phone 2026-12-31:
+/// Verify opened the javfilms homepage with no challenge at
+/// all, then Checking ran long and read Still blocked — a
+/// fake Verify). Only challenge markup raises Verify.
+bool _trailerRealBlock(AdultFetchResult r) =>
+    _trailerChallengeBody(r.body);
+
 bool _trailerChallengeBody(String? body) {
   if (body == null || body.isEmpty) return false;
   return body.contains('Just a moment') ||
@@ -3321,7 +3329,7 @@ Future<(List<String>, int, bool)> _trailerDetailUrls(
       await Future.wait(<Future<AdultFetchResult>>[
     for (final String u in searchUrls) adultGet(u, timeoutSec: 8),
   ]);
-  bool blocked = pages.any((AdultFetchResult p) => p.blocked);
+  bool blocked = pages.any(_trailerRealBlock);
   for (int i = 0; i < pages.length; i++) {
     if (!pages[i].ok) continue;
     // Exact search only when the FINAL url is still that search:
@@ -3336,7 +3344,8 @@ Future<(List<String>, int, bool)> _trailerDetailUrls(
     scan(pages[i].body, pages[i].url, exactSearch);
   }
   int hiddenUsed = 0;
-  if (exact.isEmpty && videoCards.isEmpty && hiddenBudget > 0) {
+  if (exact.isEmpty && videoCards.isEmpty && hiddenBudget > 0 &&
+      host != 'javfilms.com') {
     hiddenUsed = 1;
     final String bare = code.replaceAll('-', '');
     final String readyWhen = host == 'javtrailers.com'
@@ -3517,9 +3526,13 @@ Future<JavTrailer?> _trailerFromSite(
         await Future.wait(<Future<AdultFetchResult>>[
       for (final String d in details) adultGet(d, timeoutSec: 8),
     ]);
-    if (pages.any((AdultFetchResult p) => p.blocked)) {
+    if (pages.any(_trailerRealBlock)) {
       blocked = true;
     }
+    // Any reachable non-challenge page proves no human wall:
+    // never raise Verify for a site that just answered.
+    final bool reachable = pages.any((AdultFetchResult p) =>
+        p.ok && !_trailerChallengeBody(p.body));
     int probeBudget = 8;
     for (int i = 0; i < details.length; i++) {
       final String detail = details[i];
@@ -3720,7 +3733,7 @@ Future<JavTrailer?> _trailerFromSite(
   // seated: Verify. A proven page with no trailer marker is
   // a genuine miss and clears the chip instead.
   if (host == 'javfilms.com') {
-    javFilmsTrailerVerify.value = blocked && !provenAny;
+    javFilmsTrailerVerify.value = blocked && !provenAny && !reachable;
   }
   return null;
 }

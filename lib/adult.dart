@@ -5711,6 +5711,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     // repaint dragged the whole header sliver with it.
     return RepaintBoundary(
         child: Container(
+      // Rails must stay inside the rounded panel: horizontal
+      // lists with Clip.none painted actress/Shorts tiles past
+      // the box edges (Ruposh screenshot 2026-12-31).
+      clipBehavior: Clip.antiAlias,
       margin: const EdgeInsets.fromLTRB(12, 6, 12, 0),
       padding: const EdgeInsets.fromLTRB(0, 6, 0, 6),
       decoration: BoxDecoration(
@@ -5878,7 +5882,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       height: rowH,
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
-        clipBehavior: Clip.none,
+        clipBehavior: Clip.hardEdge,
         // Visible circles only (Part1/94): the default cache
         // built offscreen circles whose photos queued ahead
         // of the ones on screen.
@@ -12235,7 +12239,7 @@ class _JavDetailState extends State<JavDetailScreen>
     // legitimately pass 45 s; abandoning it here left the
     // trailer Source JavTrailers-only after a good Verify.
     final List<JavTrailer> list = await fetchJavTrailers(_detailQuery)
-        .timeout(const Duration(seconds: 120),
+        .timeout(const Duration(seconds: 50),
             onTimeout: () => const <JavTrailer>[])
         .catchError((Object _) => const <JavTrailer>[]);
     if (!mounted) return false;
@@ -35691,7 +35695,7 @@ class _HubShortsRowState extends State<_HubShortsRow> {
           child: ListView.builder(
             controller: _sc,
             scrollDirection: Axis.horizontal,
-            clipBehavior: Clip.none,
+            clipBehavior: Clip.hardEdge,
             // Visible cards only (Part1/96/97): offscreen
             // thumbs queued ahead of the 4 on screen.
             cacheExtent: 0,
