@@ -963,6 +963,7 @@ class _GamingState extends State<GamingScreen> {
           const SizedBox(height: 8),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
+            clipBehavior: Clip.none,
             child: Row(children: [
               for (final t in const [
                 'Home',
@@ -1020,6 +1021,7 @@ class _GamingState extends State<GamingScreen> {
                 child: ListView.separated(
                   addAutomaticKeepAlives: false,
                   scrollDirection: Axis.horizontal,
+                  clipBehavior: Clip.none,
                   itemCount: featured.length - 1,
                   separatorBuilder: (_, __) => const SizedBox(width: 10),
                   itemBuilder: (_, j) =>
@@ -1079,6 +1081,7 @@ class _GamingState extends State<GamingScreen> {
               child: ListView.separated(
                 addAutomaticKeepAlives: false,
                 scrollDirection: Axis.horizontal,
+                clipBehavior: Clip.none,
                 itemCount: recentWatched.length - 1,
                 separatorBuilder: (_, __) => const SizedBox(width: 12),
                 itemBuilder: (_, j) {
@@ -1132,6 +1135,7 @@ class _GamingState extends State<GamingScreen> {
               child: ListView.separated(
                 addAutomaticKeepAlives: false,
                 scrollDirection: Axis.horizontal,
+                clipBehavior: Clip.none,
                 itemCount: categories.length,
                 separatorBuilder: (_, __) => const SizedBox(width: 10),
                 itemBuilder: (_, j) => _categoryCard(categories[j]),
@@ -1155,6 +1159,7 @@ class _GamingState extends State<GamingScreen> {
           child: ListView.separated(
             addAutomaticKeepAlives: false,
             scrollDirection: Axis.horizontal,
+            clipBehavior: Clip.none,
             itemCount: list.take(10).length,
             separatorBuilder: (_, __) => const SizedBox(width: 10),
             itemBuilder: (_, j) => _clipCard(list[j], width: 240),
@@ -1719,6 +1724,7 @@ class _GamingState extends State<GamingScreen> {
               child: ListView.separated(
                 addAutomaticKeepAlives: false,
                 scrollDirection: Axis.horizontal,
+                clipBehavior: Clip.none,
                 itemCount: categories.length,
                 separatorBuilder: (_, __) => const SizedBox(width: 10),
                 itemBuilder: (_, j) => _categoryCard(categories[j]),

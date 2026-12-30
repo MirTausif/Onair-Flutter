@@ -433,6 +433,7 @@ class _DramaRushSectionState extends State<DramaRushSection> {
       SingleChildScrollView(
         controller: _chipScroll,
         scrollDirection: Axis.horizontal,
+        clipBehavior: Clip.none,
         child: Row(children: [
           for (var i = 0; i < dramaChips.length; i++)
             Padding(
@@ -651,6 +652,7 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                         child: ListView.separated(
                           addAutomaticKeepAlives: false,
                           scrollDirection: Axis.horizontal,
+                          clipBehavior: Clip.none,
                           itemCount: math.min(12, related.length),
                           separatorBuilder: (_, __) =>
                               const SizedBox(width: 10),

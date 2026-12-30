@@ -402,6 +402,7 @@ class _SportsScreenState extends State<SportsScreen> {
         child: ListView.separated(
           controller: ctl,
           scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.none,
           padding: const EdgeInsets.symmetric(horizontal: 16),
           itemCount: items.length,
           separatorBuilder: (_, __) => const SizedBox(width: 14),
@@ -445,6 +446,7 @@ class _SportsScreenState extends State<SportsScreen> {
         height: 300,
         child: ListView.separated(
           scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.none,
           padding: const EdgeInsets.symmetric(horizontal: 16),
           itemCount: leagues.length,
           separatorBuilder: (_, __) => const SizedBox(width: 14),
@@ -547,6 +549,7 @@ class _SportsScreenState extends State<SportsScreen> {
             height: 34,
             child: ListView(
               scrollDirection: Axis.horizontal,
+              clipBehavior: Clip.none,
               padding: const EdgeInsets.symmetric(horizontal: 16),
               children: [
                 _chip(tr('All'), _cat.isEmpty, () => setState(() => _cat = '')),

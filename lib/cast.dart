@@ -1360,6 +1360,7 @@ class _PersonPageState extends State<_PersonPage> {
                         child: ListView.separated(
                           addAutomaticKeepAlives: false,
                           scrollDirection: Axis.horizontal,
+                          clipBehavior: Clip.none,
                           // ~3 posters ahead: built+decoded before
                           // they slide in, not on the arrival frame.
                           cacheExtent: 360,
@@ -1382,6 +1383,7 @@ class _PersonPageState extends State<_PersonPage> {
                         child: ListView.separated(
                           addAutomaticKeepAlives: false,
                           scrollDirection: Axis.horizontal,
+                          clipBehavior: Clip.none,
                           cacheExtent: 360,
                           itemCount: _photos.length,
                           separatorBuilder: (_, __) =>
@@ -1814,6 +1816,7 @@ class _TmdbTitlePageState extends State<_TmdbTitlePage> {
                             child: ListView.separated(
                               addAutomaticKeepAlives: false,
                               scrollDirection: Axis.horizontal,
+                              clipBehavior: Clip.none,
                               cacheExtent: 300,
                               itemCount: castRows.length,
                               separatorBuilder: (_, __) =>

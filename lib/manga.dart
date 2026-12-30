@@ -4096,6 +4096,7 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
             height: 40,
             child: ListView(
               scrollDirection: Axis.horizontal,
+              clipBehavior: Clip.none,
               padding:
                   const EdgeInsets.symmetric(horizontal: 16),
               children: <Widget>[
@@ -4726,6 +4727,7 @@ class _CategoryRailState extends State<_CategoryRail> {
         height: 158,
         child: ListView.builder(
           scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.none,
           padding: const EdgeInsets.symmetric(horizontal: 16),
           itemCount: _items.length,
           itemBuilder: (BuildContext c, int i) => Padding(
@@ -5510,6 +5512,7 @@ class _MangaState extends State<MangaScreen> {
       height: h,
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
+        clipBehavior: Clip.none,
         padding: const EdgeInsets.symmetric(horizontal: 16),
         itemCount: items.length,
         itemBuilder: (BuildContext c, int i) => Padding(
@@ -6450,6 +6453,7 @@ class _MangaState extends State<MangaScreen> {
                       height: 104,
                       child: ListView.builder(
                         scrollDirection: Axis.horizontal,
+                        clipBehavior: Clip.none,
                         padding: const EdgeInsets.symmetric(
                             horizontal: 16),
                         itemCount: _visibleLibrary.length,
@@ -6563,6 +6567,7 @@ class _MangaState extends State<MangaScreen> {
                       height: 40,
                       child: ListView(
                         scrollDirection: Axis.horizontal,
+                        clipBehavior: Clip.none,
                         padding: const EdgeInsets.symmetric(
                             horizontal: 16),
                         children: <Widget>[
@@ -8656,6 +8661,10 @@ class _MangaReaderState extends State<MangaReaderScreen>
   // mode zooms the WHOLE strip; page mode pinch is the
   // InteractiveViewer's, here it only suppresses the tap.
   void _onPointerDown(PointerDownEvent e) {
+    // Second touch in the double-tap window kills the
+    // pending chrome toggle on finger-down (gallery nav
+    // flicker fix, same mechanism here).
+    if (_tapTimer?.isActive ?? false) _tapTimer?.cancel();
     _pointers[e.pointer] = e.localPosition;
     if (_pointers.length == 1) {
       _panLockStart = e.localPosition;
@@ -9749,7 +9758,9 @@ class _MangaReaderState extends State<MangaReaderScreen>
             final bool z = s > 1.01;
             if (z != _zoomed) setState(() => _zoomed = z);
           },
-          child: RepaintBoundary(child: _pageSlot(i, vertical: false)),
+          // No boundary on the zoomed page (gallery fix):
+          // direct GPU texture sample per zoom frame.
+          child: _pageSlot(i, vertical: false),
         );
       },
       );

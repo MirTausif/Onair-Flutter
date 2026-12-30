@@ -828,6 +828,7 @@ class _ChannelState extends State<ChannelPage> {
           child: ListView.separated(
             addAutomaticKeepAlives: false,
             scrollDirection: Axis.horizontal,
+            clipBehavior: Clip.none,
             itemCount: similar.length,
             separatorBuilder: (_, __) => const SizedBox(width: 12),
             itemBuilder: (_, i) {
@@ -1102,6 +1103,7 @@ class _ChannelState extends State<ChannelPage> {
           ]),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
+            clipBehavior: Clip.none,
             child: Row(children: [
               for (final t in const [
                 'Home',

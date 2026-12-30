@@ -318,7 +318,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
   MethodChannel? _viewCh;
   Timer? _poll;
   Timer? _hideTimer;
-  final ScrollController _menuScroll = ScrollController();
   bool _controls = true;
   bool _wantPlay = true;
   bool _playing = false;
@@ -643,6 +642,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
   Animation<double>? _routeAnim;
   bool _menu = false;
   String _tab = '';
+  // Popup motion: nonce restarts the drop-up entrance per open;
+  // dir +1 = into a submenu, -1 = back to the main list.
+  int _menuNonce = 0;
+  int _menuDir = 1;
   bool _mirror = false;
   // Default aspect setting (Ruposh 2026-12-28): Settings/player
   // pref 'aspect' 1/7=Stretch, 2/8=Fill(crop), else Original/Fit.
@@ -846,7 +849,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
     _poll?.cancel();
     _updatesSub?.cancel();
     _hideTimer?.cancel();
-    _menuScroll.dispose();
     _viewCh = null; // native side releases in PlatformView.dispose()
     super.dispose();
   }
@@ -2621,6 +2623,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
     setState(() {
       _menu = !_menu;
       _tab = '';
+      _menuDir = 1;
+      if (_menu) _menuNonce++;
       _controls = true;
     });
     if (_menu) {
@@ -3200,34 +3204,34 @@ class _MiniWatchState extends State<MiniWatchScreen>
     return InkWell(
       onTap: onTap,
       child: SizedBox(
-        height: 31,
+        height: 38,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 9),
+          padding: const EdgeInsets.symmetric(horizontal: 12),
           child: Row(children: [
             if (icon != null) ...[
-              Icon(icon, size: 15, color: Colors.white),
-              const SizedBox(width: 9),
+              Icon(icon, size: 17, color: Colors.white),
+              const SizedBox(width: 10),
             ],
             if (uBadge) _uBadge(),
             Expanded(
                 child: Text(label,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: color, fontSize: 12.5))),
+                    style: TextStyle(color: color, fontSize: 13.5))),
             if (mark != null) mark,
-            if (value.isNotEmpty)
-              Flexible(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 110),
-                  child: Text(value,
-                      maxLines: 1,
-                      textAlign: TextAlign.right,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                          color: selected ? _green : Colors.white60,
-                          fontSize: 12)),
-                ),
+            if (value.isNotEmpty) ...[
+              const SizedBox(width: 8),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 104),
+                child: Text(value,
+                    maxLines: 1,
+                    textAlign: TextAlign.right,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        color: selected ? _green : Colors.white60,
+                        fontSize: 12.5)),
               ),
+            ],
             if (chevron)
               const Icon(Icons.chevron_right, size: 16, color: Colors.white70),
             if (selected) ...[
@@ -3485,7 +3489,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
           }));
         }
       default:
-        void open(String t) => setState(() => _tab = t);
+        void open(String t) => setState(() {
+              _menuDir = 1;
+              _tab = t;
+            });
         rows.addAll([
           for (final item in <(String, IconData, String)>[
             (
@@ -3513,8 +3520,48 @@ class _MiniWatchState extends State<MiniWatchScreen>
     // Mini menu is the old opaque box: backdrop glass over a
     // TextureView forced a full blur pass on every poll and
     // lagged/crashed Show/Anime. Main player glass untouched.
+    // List <-> submenu switch slides/fades (forward from the
+    // right, back from the left); AnimatedSize smooths the
+    // height change so nothing jumps. Transform/opacity only.
+    final Widget page = SingleChildScrollView(
+      key: ValueKey('menu-$_tab'),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        if (_tab.isNotEmpty) ...[
+          // Back icon ONLY inside this popup (Ruposh
+          // 2026-12-30): submenu -> main settings list.
+          // The no-back-arrow rule elsewhere is unchanged;
+          // it was removed here by the blanket removal and
+          // the header text alone was not discoverable.
+          InkWell(
+            onTap: () => setState(() {
+              _menuDir = -1;
+              _tab = '';
+            }),
+            child: SizedBox(
+              height: 40,
+              child: Row(children: [
+                const SizedBox(width: 8),
+                const Icon(Icons.arrow_back,
+                    size: 18, color: Colors.white),
+                const SizedBox(width: 8),
+                Text(tr(_tab),
+                    style: const TextStyle(
+                        color: _green,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700)),
+              ]),
+            ),
+          ),
+          const Divider(height: 1, color: Colors.white12),
+        ],
+        ...rows,
+        const SizedBox(height: 4),
+      ]),
+    );
     return Material(
       color: const Color(0xF216161A),
+      elevation: 8,
+      shadowColor: Colors.black54,
       shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
           side: const BorderSide(color: Colors.white12)),
@@ -3523,32 +3570,35 @@ class _MiniWatchState extends State<MiniWatchScreen>
         width: width,
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxHeight),
-          child: Scrollbar(
-            controller: _menuScroll,
-            thumbVisibility: true,
-            child: SingleChildScrollView(
-              controller: _menuScroll,
-              key: ValueKey('menu-$_tab'),
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            if (_tab.isNotEmpty) ...[
-              InkWell(
-                onTap: () => setState(() => _tab = ''),
-                child: SizedBox(
-                  height: 32,
-                  child: Row(children: [
-                    const SizedBox(width: 10),
-                    Text(tr(_tab),
-                        style: const TextStyle(
-                            color: _green,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700)),
-                  ]),
+          child: AnimatedSize(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 220),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                layoutBuilder: (current, previous) => Stack(
+                  alignment: Alignment.topCenter,
+                  children: [...previous, if (current != null) current],
                 ),
-              ),
-              const Divider(height: 1, color: Colors.white12),
-            ],
-              ...rows,
-              ]),
+                transitionBuilder: (child, animation) {
+                  final bool incoming =
+                      child.key == ValueKey('menu-$_tab');
+                  final double dx =
+                      _menuDir * (incoming ? 0.16 : -0.16);
+                  return FadeTransition(
+                    opacity: animation,
+                    child: SlideTransition(
+                      position: Tween<Offset>(
+                        begin: Offset(dx, 0),
+                        end: Offset.zero,
+                      ).animate(animation),
+                      child: child,
+                    ),
+                  );
+                },
+              child: page,
             ),
           ),
         ),
@@ -3851,24 +3901,46 @@ class _MiniWatchState extends State<MiniWatchScreen>
           // seek bar (Ruposh screenshot 2026-12-29). Width and
           // height follow the screen; long submenus scroll with
           // a visible thumb, nothing is clipped silently.
-          if (_menu && _variants.isNotEmpty)
-            Positioned(
-              // Old position (Ruposh Beta 201): small box just
-              // above the settings button at the video's bottom
-              // right, never over the progress bar. Video box
-              // is 16:9 across the page width.
-              // Small old box inside the video's top-right:
-              // 176 wide, height capped to the video box so
-              // Source (6th row) is fully visible and the box
-              // never reaches controls/time below or Next
-              // under the video (Ah! My Goddess 2026-12-30).
-              top: 4,
-              right: 8,
-              child: _menuBox(
-                width: 176,
-                maxHeight: (box.maxWidth * 9 / 16 - 8).clamp(150.0, 210.0),
+          if (_menu && _variants.isNotEmpty) ...[
+            // Outside tap closes (whole page, incl. below the
+            // video); the popup itself sits above this barrier.
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _closeMenu,
+                child: const ColoredBox(color: Colors.transparent),
               ),
             ),
+            Positioned(
+              // Anchored to the gear side (right), clear of the
+              // status bar (SafeArea + 8), wide enough that
+              // Play Speed / Source values never truncate.
+              // Drop-up entrance rises from the gear corner.
+              top: 8,
+              right: 8,
+              child: TweenAnimationBuilder<double>(
+                key: ValueKey('menu-open-$_menuNonce'),
+                tween: Tween(begin: 0, end: 1),
+                duration: const Duration(milliseconds: 240),
+                curve: Curves.easeOutCubic,
+                builder: (_, t, child) => Opacity(
+                  opacity: t,
+                  child: Transform.translate(
+                    offset: Offset(0, 20 * (1 - t)),
+                    child: Transform.scale(
+                      scale: 0.96 + 0.04 * t,
+                      alignment: Alignment.bottomRight,
+                      child: child,
+                    ),
+                  ),
+                ),
+                child: _menuBox(
+                  width: (box.maxWidth - 16).clamp(228.0, 262.0),
+                  maxHeight: (box.maxHeight - 24).clamp(220.0, 348.0),
+                ),
+              ),
+            ),
+          ],
         ])),
       ),
     ),

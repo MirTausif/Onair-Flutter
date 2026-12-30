@@ -1719,6 +1719,7 @@ class _YouTubeState extends State<YouTubeScreen> {
         child: ListView.separated(
           addAutomaticKeepAlives: false,
           scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.none,
           itemCount: names.length,
           separatorBuilder: (_, __) => const SizedBox(width: 8),
           itemBuilder: (_, i) => ChoiceChip(
@@ -2011,6 +2012,7 @@ class _YouTubeState extends State<YouTubeScreen> {
             child: ListView.separated(
               addAutomaticKeepAlives: false,
               scrollDirection: Axis.horizontal,
+              clipBehavior: Clip.none,
               padding: const EdgeInsets.symmetric(horizontal: 14),
               itemCount: shelf.length,
               separatorBuilder: (_, __) => const SizedBox(width: 8),

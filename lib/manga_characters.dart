@@ -185,6 +185,7 @@ class _MangaCharactersSectionState extends State<MangaCharactersSection> {
         height: 196,
         child: ListView.builder(
                 scrollDirection: Axis.horizontal,
+                clipBehavior: Clip.none,
                 cacheExtent: 600,
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 itemCount: chars.length,
@@ -811,6 +812,7 @@ class _MangaCharacterProfileState
                 height: 196,
                 child: ListView.builder(
                   scrollDirection: Axis.horizontal,
+                  clipBehavior: Clip.none,
                   itemCount: _related.length,
                   itemBuilder: (_, int i) => Padding(
                       padding: const EdgeInsets.only(right: 12),
@@ -871,6 +873,7 @@ class _MangaTitleCastRailState extends State<MangaTitleCastRail> {
         height: 196,
         child: ListView.builder(
                 scrollDirection: Axis.horizontal,
+                clipBehavior: Clip.none,
                 cacheExtent: 600,
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 itemCount: chars.length,

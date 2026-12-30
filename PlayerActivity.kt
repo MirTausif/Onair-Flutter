@@ -1081,7 +1081,8 @@ class PlayerActivity : Activity() {
 
         // ---- Bottom panel ----
         val times = TextView(this).apply {
-            setTextColor(Color.argb(190, 255, 255, 255))
+            setTextColor(Color.WHITE)
+            setShadowLayer(6f, 0f, 1f, Color.BLACK)
             textSize = 12.5f
             text = "0:00"
         }
@@ -1761,15 +1762,26 @@ class PlayerActivity : Activity() {
         return IconDrawable(parts, dp(sizeDp), tint)
     }
 
-    /** Plain old-player surface: translucent black, thin rim.
-     *  Static drawable, zero per-frame cost. Active = white. */
+    /** Water-glass surface (Ruposh 2026-12-30: black কেন,
+     *  transparent glass করো): light white-blue transparent
+     *  gradient + bright rim, video visible behind. Static
+     *  drawable only — NO blur, NO frame capture (that lagged).
+     *  Slight dark foot keeps white icons/text readable on
+     *  bright frames. Active = white. */
     private fun glassBg(active: Boolean, oval: Boolean, radiusDp: Int = 22): Drawable =
-        GradientDrawable().apply {
+        GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            if (active) intArrayOf(
+                Color.argb(245, 255, 255, 255),
+                Color.argb(245, 255, 255, 255))
+            else intArrayOf(
+                Color.argb(72, 255, 255, 255),
+                Color.argb(38, 190, 220, 255),
+                Color.argb(66, 12, 20, 32))
+        ).apply {
             if (oval) shape = GradientDrawable.OVAL
             else cornerRadius = dp(radiusDp).toFloat()
-            setColor(if (active) Color.argb(245, 255, 255, 255)
-                     else Color.argb(150, 0, 0, 0))
-            setStroke(dp(1), Color.argb(if (active) 235 else 70, 255, 255, 255))
+            setStroke(dp(1), Color.argb(if (active) 235 else 165, 255, 255, 255))
         }
 
     /** Round plain icon button, old-player style. */
@@ -2643,11 +2655,17 @@ class PlayerActivity : Activity() {
         sleeper.postDelayed(hideSwipe, 700L)
     }
 
-    /** Popup sheet: plain dark old-player panel, no blur. */
-    private fun sheet(): Drawable = GradientDrawable().apply {
+    /** Popup sheet: transparent water-glass, no blur (static
+     *  gradient only, zero per-frame cost). Darker foot than
+     *  the bars so menu text stays readable over bright video. */
+    private fun sheet(): Drawable = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(
+            Color.argb(150, 70, 90, 115),
+            Color.argb(175, 16, 24, 38))
+    ).apply {
         cornerRadius = dp(18).toFloat()
-        setColor(Color.argb(238, 18, 18, 22))
-        setStroke(dp(1), Color.argb(80, 255, 255, 255))
+        setStroke(dp(1), Color.argb(150, 255, 255, 255))
     }
 
     private fun label(value: String, size: Float) = TextView(this).apply {

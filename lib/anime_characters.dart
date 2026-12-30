@@ -835,6 +835,7 @@ class _AnimeCharacterRailState extends State<AnimeCharacterRail> {
         child: chars == null
             ? ListView.builder(
                 scrollDirection: Axis.horizontal,
+                clipBehavior: Clip.none,
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 itemCount: 5,
                 itemBuilder: (_, __) => Container(
@@ -845,6 +846,7 @@ class _AnimeCharacterRailState extends State<AnimeCharacterRail> {
                         borderRadius: BorderRadius.circular(12))))
             : ListView.builder(
                 scrollDirection: Axis.horizontal,
+                clipBehavior: Clip.none,
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 itemCount: chars.length,
                 itemBuilder: (_, i) {

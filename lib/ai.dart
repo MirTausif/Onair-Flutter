@@ -408,6 +408,7 @@ class _AiState extends State<AiScreen> {
                     height: 190 + 34 * (fontGrow(context) - 1),
                     child: ListView.separated(
                       scrollDirection: Axis.horizontal,
+                      clipBehavior: Clip.none,
                       itemCount: cards.length,
                       separatorBuilder: (_, __) => const SizedBox(width: 10),
                       itemBuilder: (_, i) {

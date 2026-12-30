@@ -158,6 +158,7 @@ class HomeScreen extends StatelessWidget {
         child: ListView.builder(
           addAutomaticKeepAlives: false,
           scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.none,
           physics: const BouncingScrollPhysics(),
           cacheExtent: 400,
           itemCount: list.length,

@@ -282,7 +282,7 @@ class _ShellState extends State<Shell>
   int? _pendingTab;
   int _tabDir = 1; // +1 = moving right in display order
   late final AnimationController _tabAnim = AnimationController(
-      vsync: this, duration: const Duration(milliseconds: 260))
+      vsync: this, duration: const Duration(milliseconds: 220))
     ..addListener(_tabAnimTick);
   // Raw-pointer swipe tracking (Listener, not a GestureDetector,
   // so it never enters the gesture arena against inner
@@ -291,6 +291,7 @@ class _ShellState extends State<Shell>
   Offset _swipeStart = Offset.zero;
   DateTime? _swipeAt;
   bool _innerHScroll = false;
+  double _innerHDelta = 0;
   final visited = <int>{0};
   bool _userMoved = false;
   // Tab back stack (problem 66): Back at the shell root returns to
@@ -456,6 +457,7 @@ class _ShellState extends State<Shell>
     _swipeStart = e.localPosition;
     _swipeAt = DateTime.now();
     _innerHScroll = false;
+    _innerHDelta = 0;
   }
 
   void _swipeUp(PointerUpEvent e) {
@@ -468,7 +470,7 @@ class _ShellState extends State<Shell>
     final int ms = DateTime.now().difference(at).inMilliseconds;
     final double h = MediaQuery.sizeOf(context).height;
     if (_swipeStart.dy > h - 120) return; // mini-player / nav zone
-    if (ms > 700 || d.dx.abs() < 64 || d.dx.abs() < d.dy.abs() * 1.6) {
+    if (ms > 900 || d.dx.abs() < 48 || d.dx.abs() < d.dy.abs() * 1.2) {
       return;
     }
     final order = _visibleOrder();
@@ -478,6 +480,28 @@ class _ShellState extends State<Shell>
     final int next = pos + (d.dx < 0 ? 1 : -1);
     if (next < 0 || next >= order.length) return;
     _go(order[next]);
+  }
+
+  void _swipeMove(PointerMoveEvent e) {
+    if (e.pointer != _swipePointer || _innerHScroll ||
+        layerBackArmed.value) {
+      return;
+    }
+    final Offset d = e.localPosition - _swipeStart;
+    final double h = MediaQuery.sizeOf(context).height;
+    if (_swipeStart.dy > h - 120) return;
+    // Early trigger once clearly horizontal: waiting for finger-up
+    // felt like the swipe did nothing, then jumped (Ruposh).
+    if (d.dx.abs() >= 72 && d.dx.abs() > d.dy.abs() * 1.4) {
+      _swipePointer = null;
+      _swipeAt = null;
+      final order = _visibleOrder();
+      final int pos = order.indexOf(_navIndex);
+      if (pos < 0) return;
+      final int next = pos + (d.dx < 0 ? 1 : -1);
+      if (next < 0 || next >= order.length) return;
+      _go(order[next]);
+    }
   }
 
   void _swipeCancel(PointerCancelEvent e) {
@@ -551,16 +575,18 @@ class _ShellState extends State<Shell>
   // instance like _fixedPages; recreate only when its props change.
   // Gated pages cached per active flag: a fresh widget every build
   // re-ran the Adult/Manga builder on every tab tap.
-  final _gatedCache = <(int, bool), Widget>{};
+  // ONE instance per gated tab (Ruposh 2026-12-30): keying by
+  // active flag swapped the widget on every tab switch, which
+  // could recreate the Adult hub State and re-run its feed
+  // search on return. Active is read from TickerMode instead.
+  final _gatedCache = <int, Widget>{};
   Widget _gated(int i, String title, WidgetBuilder? page) {
-    final bool active = tab == i;
     return _gatedCache.putIfAbsent(
-        (i, active),
+        i,
         () => _GatedPage(
             title: title,
             icon: i == 10 ? adultIcon() : mangaIcon(),
-            page: page,
-            active: active));
+            page: page));
   }
 
   Widget? _settingsPage;
@@ -645,13 +671,18 @@ class _ShellState extends State<Shell>
                 if (_swipePointer != null &&
                     n is ScrollUpdateNotification &&
                     n.metrics.axis == Axis.horizontal) {
-                  _innerHScroll = true;
+                  // Only a real carousel drag suppresses the tab
+                  // swipe; tiny/auto horizontal movement (marquee
+                  // rows) used to kill every swipe.
+                  _innerHDelta += (n.scrollDelta ?? 0).abs();
+                  if (_innerHDelta > 28) _innerHScroll = true;
                 }
                 return false;
               },
               child: Listener(
                 behavior: HitTestBehavior.translucent,
                 onPointerDown: _swipeDown,
+                onPointerMove: _swipeMove,
                 onPointerUp: _swipeUp,
                 onPointerCancel: _swipeCancel,
                 child: Stack(children: [
@@ -676,13 +707,14 @@ class _ShellState extends State<Shell>
                             Curves.easeOutCubic.transform(
                                 t < 0.5 ? t * 2 : (t - 0.5) * 2);
                         final double dx = t < 0.5
-                            ? -_tabDir * w * 0.16 * p
-                            : _tabDir * w * 0.16 * (1 - p);
-                        final double op =
-                            t < 0.5 ? 1 - 0.35 * p : 0.65 + 0.35 * p;
+                            ? -_tabDir * w * 0.12 * p
+                            : _tabDir * w * 0.12 * (1 - p);
+                        // Transform only: Opacity over the whole
+                        // page forced a saveLayer every frame and
+                        // dropped frames on heavy tabs.
                         return Transform.translate(
                           offset: Offset(dx, 0),
-                          child: Opacity(opacity: op, child: child),
+                          child: child,
                         );
                       },
                       child: IndexedStack(index: tab, children: [
@@ -829,11 +861,10 @@ class _DramaRushPage extends StatelessWidget {
 /// the PIN asked for elsewhere.
 class _GatedPage extends StatefulWidget {
   const _GatedPage(
-      {required this.title, required this.icon, this.page, this.active = false});
+      {required this.title, required this.icon, this.page});
   final String title;
   final Path icon;
   final WidgetBuilder? page;
-  final bool active;
   @override
   State<_GatedPage> createState() => _GatedPageState();
 }
@@ -842,26 +873,24 @@ class _GatedPageState extends State<_GatedPage> {
   bool _askingPin = false;
   bool _autoAsked = false;
 
+  bool _wasActive = false;
   @override
-  void initState() {
-    super.initState();
-    if (widget.active) _scheduleAutoAsk();
-  }
-
-  @override
-  void didUpdateWidget(_GatedPage old) {
-    super.didUpdateWidget(old);
-    if (widget.active && !old.active) {
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // TickerMode is enabled only for the visible tab.
+    final bool active = TickerMode.of(context);
+    if (active && !_wasActive) {
       _autoAsked = false;
       _scheduleAutoAsk();
     }
+    _wasActive = active;
   }
 
   // Ask once per arrival on the tab; cancelling leaves the card's
   // Enter PIN button, it must not reopen by itself.
   void _scheduleAutoAsk() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !widget.active || _autoAsked) return;
+      if (!mounted || !_wasActive || _autoAsked) return;
       if (!AdultGate.enabled.value || !_needsPin) return;
       _autoAsked = true;
       _askPin();

@@ -794,6 +794,7 @@ class _FadeMarqueeState extends State<_FadeMarquee>
               child: ListView.builder(
                 controller: _ctl,
                 scrollDirection: Axis.horizontal,
+                clipBehavior: Clip.none,
                 // Fixed slot width: per-jumpTo layout O(1) instead
                 // of measuring children; pre-build 4 slots ahead;
                 // manual RepaintBoundary below, so the list's own
@@ -1912,8 +1913,8 @@ class _ShowScreenState extends State<ShowScreen> {
 
   /// Old row heading: title + chevron, tap opens the full grid page
   /// (with its own in-row search) like old Airing Now / Platforms.
-  Widget _heading(String text, {VoidCallback? onTap}) => Padding(
-        padding: const EdgeInsets.fromLTRB(0, 22, 0, 10),
+  Widget _heading(String text, {VoidCallback? onTap, bool inset = false}) => Padding(
+        padding: EdgeInsets.fromLTRB(inset ? 14 : 0, 22, inset ? 14 : 0, 10),
         child: GestureDetector(
           onTap: onTap,
           behavior: HitTestBehavior.opaque,
@@ -2067,6 +2068,8 @@ class _ShowScreenState extends State<ShowScreen> {
       child: ListView.separated(
         addAutomaticKeepAlives: false,
         scrollDirection: Axis.horizontal,
+        clipBehavior: Clip.none,
+        padding: const EdgeInsets.symmetric(horizontal: 14),
         physics: const NeverScrollableScrollPhysics(),
         itemCount: 6,
         separatorBuilder: (_, __) => const SizedBox(width: 6),
@@ -2113,6 +2116,12 @@ class _ShowScreenState extends State<ShowScreen> {
         addAutomaticKeepAlives: false,
         key: storeKey == null ? null : PageStorageKey<String>(storeKey),
         scrollDirection: Axis.horizontal,
+        clipBehavior: Clip.none,
+        // Full-bleed rail (Ruposh 2026-12-30): viewport spans the
+        // whole screen width, cards slide off the screen edge
+        // instead of being cut 14px early by parent padding.
+        // Inset lives inside the list so first/last card align.
+        padding: const EdgeInsets.symmetric(horizontal: 14),
         cacheExtent: 200,
         itemCount: items.length,
         separatorBuilder: (_, __) => const SizedBox(width: 6),
@@ -2724,6 +2733,7 @@ class _ShowScreenState extends State<ShowScreen> {
         child: ListView.separated(
           addAutomaticKeepAlives: false,
           scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.none,
           cacheExtent: 280,
           itemCount: entries.length,
           separatorBuilder: (_, __) => const SizedBox(width: 10),
@@ -2796,6 +2806,7 @@ class _ShowScreenState extends State<ShowScreen> {
             child: ListView.separated(
               addAutomaticKeepAlives: false,
               scrollDirection: Axis.horizontal,
+              clipBehavior: Clip.none,
               itemCount: 8,
               separatorBuilder: (_, __) => const SizedBox(width: 8),
               itemBuilder: (_, i) {
@@ -2816,6 +2827,7 @@ class _ShowScreenState extends State<ShowScreen> {
         const SizedBox(height: 14),
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.none,
           child: Row(children: [
             for (final name in _chips)
               Padding(
@@ -2826,7 +2838,7 @@ class _ShowScreenState extends State<ShowScreen> {
         ),
         ],
         for (final row in rows.take(3)) ...[
-            _heading(row.name),
+            _heading(row.name, inset: true),
             _rowSkeleton(),
           ],
       ],
@@ -3450,6 +3462,7 @@ class _ShowScreenState extends State<ShowScreen> {
           const SizedBox(height: 14),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
+            clipBehavior: Clip.none,
             child: Row(children: [
               for (final name in _chips)
                 Padding(
@@ -3499,7 +3512,7 @@ class _ShowScreenState extends State<ShowScreen> {
                     return Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          _heading(row.name),
+                          _heading(row.name, inset: true),
                           _rowSkeleton(),
                         ]);
                   }
@@ -3507,6 +3520,7 @@ class _ShowScreenState extends State<ShowScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         _heading(row.name,
+                            inset: true,
                             onTap: () =>
                                 _openRowPage(row.name, items)),
                         _posterRow(
@@ -3517,13 +3531,15 @@ class _ShowScreenState extends State<ShowScreen> {
                 final List<Widget> tail = <Widget>[
                   if (allLoaded && !anyLoaded)
                     Padding(
-                      padding: const EdgeInsets.only(top: 24),
+                      padding: const EdgeInsets.fromLTRB(14, 24, 14, 0),
                       child: Text(tr('Nothing found')),
                     ),
                   // Old Anime end: Hentai tile, 18+ only,
                   // after every anime row (nf-hentai).
                   if (chip == 'Anime' && AdultGate.open)
-                    Column(
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           const SizedBox(height: 22),
@@ -3556,10 +3572,10 @@ class _ShowScreenState extends State<ShowScreen> {
                               const Icon(Icons.chevron_right),
                             ]),
                           ),
-                        ]),
+                        ])),
                 ];
                 return SliverPadding(
-                  padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
+                  padding: EdgeInsets.fromLTRB(0, 0, 0, pad.bottom + 16),
                   sliver: SliverList.builder(
                     addAutomaticKeepAlives: false,
                     itemCount: visibleRows.length + tail.length,
@@ -7443,6 +7459,7 @@ class _ShowDetailState extends State<ShowDetail> {
                     child: ListView.separated(
                       addAutomaticKeepAlives: false,
                       scrollDirection: Axis.horizontal,
+                      clipBehavior: Clip.none,
                       padding: const EdgeInsets.only(right: 2),
                       itemCount: _cast.length,
                       separatorBuilder: (_, __) => const SizedBox(width: 12),
@@ -7673,6 +7690,7 @@ class _ShowDetailState extends State<ShowDetail> {
                     child: ListView.separated(
                       addAutomaticKeepAlives: false,
                       scrollDirection: Axis.horizontal,
+                      clipBehavior: Clip.none,
                       itemCount: _similar.length,
                       separatorBuilder: (_, __) => const SizedBox(width: 12),
                       itemBuilder: (_, i) {

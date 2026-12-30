@@ -3818,7 +3818,8 @@ Future<(int, String)> _postJson(String url, Object payload,
 
 const Map<String, String> _namedEntities = <String, String>{
   'amp': '&', 'lt': '<', 'gt': '>', 'quot': '"', 'apos': "'",
-  'nbsp': ' ', 'tab': ' ', 'newline': ' ', 'ndash': '\u2013',
+  'nbsp': ' ', 'tab': ' ', 'newline': ' ',
+  'emsp': ' ', 'ensp': ' ', 'thinsp': ' ', 'hairsp': ' ', 'ndash': '\u2013',
   'mdash': '\u2014', 'hellip': '\u2026', 'rsquo': '\u2019',
   'lsquo': '\u2018', 'rdquo': '\u201d', 'ldquo': '\u201c',
   'sbquo': '\u201a', 'bdquo': '\u201e', 'copy': '\u00a9',
@@ -4167,6 +4168,31 @@ String _cleanListingTitle(String raw,
   if (raw.contains(r'$(this)')) return '';
   String t = _stripTags(raw);
   if (t.isEmpty) return '';
+  // Oppai.stream (phone 2026-12-30): card alt text glues
+  // "... Episode 1 thumbnail" — the trailing word is img
+  // chrome, never title. Scoped to this site only.
+  if (siteName == 'Oppai.stream') {
+    t = t.replaceAll(
+        RegExp(r'\s+(?:thumbnail|poster|cover)\s*$',
+            caseSensitive: false),
+        '');
+    if (t.trim().isEmpty) return '';
+  }
+  // MioHentai (phone 2026-12-30): card text glues the view
+  // count after an em-space entity ("... Episode 1 &emsp;
+  // 198 063") — entity + grouped count are meta, never
+  // title. Scoped to this site; a bare episode number stays.
+  if (siteName == 'MioHentai') {
+    t = t
+        .replaceAll(
+            RegExp(r'&(?:emsp|ensp|thinsp|hairsp|nbsp);.*$',
+                caseSensitive: false),
+            '')
+        .replaceAll(
+            RegExp(r'\s+\d{1,3}[ ,]\d{3}\s*$'), '')
+        .trim();
+    if (t.isEmpty) return '';
+  }
   // FC2-PPV-1234567 is the written form of catalogue code
   // FC2PPV-1234567: normalise the prefix so the code strips
   // below recognise it instead of leaving it in the title.
@@ -4866,37 +4892,76 @@ List<JavItem> _parseArticleListing(
 /// has no time, so it cannot prove <=24h and is not used.
 int _uploadedAtMsOf(String inner) {
   final int now = DateTime.now().millisecondsSinceEpoch;
+  int accept(int ms) => (ms > 0 && ms <= now + 5 * 60 * 1000) ? ms : 0;
+  // Epoch evidence in data attributes (seconds or millis).
+  final RegExpMatch? epoch = RegExp(
+          r'''(?:data-(?:timestamp|time|date|uploaded|published)|timestamp)=["'](\d{10,13})["']''',
+          caseSensitive: false)
+      .firstMatch(inner);
+  if (epoch != null) {
+    final int v = int.tryParse(epoch.group(1) ?? '') ?? 0;
+    final int ms = v > 100000000000 ? v : v * 1000;
+    if (accept(ms) > 0) return ms;
+  }
   for (final RegExp re in <RegExp>[
     RegExp(r"""datetime=["']([^"']+)["']""", caseSensitive: false),
     RegExp(r'"(?:datePublished|uploadDate|dateCreated)"\s*:\s*"([^"]+)"',
         caseSensitive: false),
-    RegExp(r"""(?:datePublished|uploadDate|itemprop=["']datePublished["'][^>]*content)=["']([^"']+)["']""",
+    RegExp(
+        r"""(?:datePublished|uploadDate|itemprop=["']datePublished["'][^>]*content|data-(?:date|uploaded|published|time))=["']([^"']+)["']""",
         caseSensitive: false),
   ]) {
     final RegExpMatch? m = re.firstMatch(inner);
-    final String v = (m?.group(1) ?? '').trim();
-    // Time part required: date-only cannot prove the hour band.
-    if (!RegExp(r'[T ]\d{1,2}:\d{2}').hasMatch(v)) continue;
-    final DateTime? d = DateTime.tryParse(v.replaceAll(' ', 'T'));
-    if (d == null) continue;
-    final int ms = d.millisecondsSinceEpoch;
-    // Future-dated (site clock ahead) is not proof of fresh.
-    if (ms > 0 && ms <= now + 5 * 60 * 1000) return ms;
+    String v = (m?.group(1) ?? '').trim();
+    if (v.isEmpty) continue;
+    v = v.replaceAll('/', '-');
+    final RegExpMatch? dmy =
+        RegExp(r'^(\d{1,2})\.(\d{1,2})\.(\d{4})(.*)$').firstMatch(v);
+    if (dmy != null) {
+      v = '${dmy.group(3)}-${dmy.group(2)!.padLeft(2, '0')}-'
+          '${dmy.group(1)!.padLeft(2, '0')}${dmy.group(4)}';
+    }
+    if (RegExp(r'[T ]\d{1,2}:\d{2}').hasMatch(v)) {
+      final DateTime? d = DateTime.tryParse(v.replaceAll(' ', 'T'));
+      if (d != null && accept(d.millisecondsSinceEpoch) > 0) {
+        return d.millisecondsSinceEpoch;
+      }
+      continue;
+    }
+    // Bare date = today only proves the <=24h NEW band, never a
+    // tighter one: seat it at 18h old (under-claim, not guess-up).
+    final DateTime? d = DateTime.tryParse(v);
+    if (d != null) {
+      final DateTime t = DateTime.now();
+      if (d.year == t.year && d.month == t.month && d.day == t.day) {
+        return now - 18 * 3600000;
+      }
+    }
   }
   final String text = inner.replaceAll(RegExp(r'<[^>]+>'), ' ');
+  final DateTime t = DateTime.now();
+  final String today =
+      '${t.year}-${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')}';
+  if (text.contains(today) || text.contains(today.replaceAll('-', '/'))) {
+    return now - 18 * 3600000;
+  }
   final RegExpMatch? rel = RegExp(
-          r'\b(\d+|a|an)\s+(minutes?|mins?|hours?|hrs?)\s+ago\b',
+          r'\b(\d+|a|an)\s*(minutes?|mins?|m|hours?|hrs?|h)\s+ago\b',
           caseSensitive: false)
       .firstMatch(text);
   if (rel != null) {
     final String nRaw = (rel.group(1) ?? '').toLowerCase();
-    final int n = (nRaw == 'a' || nRaw == 'an')
-        ? 1
-        : int.tryParse(nRaw) ?? 0;
+    final int n =
+        (nRaw == 'a' || nRaw == 'an') ? 1 : int.tryParse(nRaw) ?? 0;
     if (n > 0) {
       final bool hours = (rel.group(2) ?? '').toLowerCase().startsWith('h');
       return now - n * (hours ? 3600000 : 60000);
     }
+  }
+  final RegExpMatch? jp = RegExp(r'(\d+)\s*(時間|分)前').firstMatch(text);
+  if (jp != null) {
+    final int n = int.tryParse(jp.group(1) ?? '') ?? 0;
+    if (n > 0) return now - n * (jp.group(2) == '時間' ? 3600000 : 60000);
   }
   if (RegExp(r'\bjust\s+(?:now|added|uploaded|posted)\b',
           caseSensitive: false)
@@ -5371,7 +5436,8 @@ List<JavItem> _parseListing(String html, AdultSite site, String pageUrl,
     String poster = _posterFromHtml(inner, pageUrl);
     final String title = _titleFromHtml(inner, m.group(0) ?? '', site.name);
     int duration = _durationOf(inner);
-    if (poster.isEmpty || duration == 0) {
+    int uploaded = _uploadedAtMsOf(inner);
+    if (poster.isEmpty || duration == 0 || uploaded == 0) {
       // Poster/duration badge may sit OUTSIDE the anchor, in the
       // card block between this anchor and the next card's anchor
       // (thumb-anchor + sibling meta layout). Bounded region, and
@@ -5390,10 +5456,10 @@ List<JavItem> _parseListing(String html, AdultSite site, String pageUrl,
         final String region = html.substring(m.end, to);
         if (poster.isEmpty) poster = _posterFromHtml(region, pageUrl);
         if (duration == 0) duration = _durationOf(region);
+        if (uploaded == 0) uploaded = _uploadedAtMsOf(region);
       }
     }
     final int views = _viewsOf(inner);
-    final int uploaded = _uploadedAtMsOf(inner);
     final JavItem? old = byHref[href];
     if (old == null) {
       order.add(href);
@@ -11545,6 +11611,7 @@ bool _hentaiChromePath(String path) {
     'hentai-series', 'hentai-release', 'top-10', 'contact-us',
     'directorio', 'explore', 'browse', 'videos', 'home',
     'library', 'community', 'playlists', 'join-matrix',
+    'genre-list', 'category-list', 'faq',
     'api-docs', 'scroller', 'profile', 'auth', 'cartoon',
     'shop', 'me', 'legal', 'genres-list',
     'big-tits', 'big-boobs', 'hentai-videos', 'sub-eng',
@@ -11691,6 +11758,52 @@ List<JavItem> parseHentaiApiListing(
   return out;
 }
 
+/// HentaiCity card poster rescue (phone 2026-12-30: poster
+/// blank): thumb-list imgs may carry the real thumb only in
+/// a data-* attr / srcset / background the generic poster
+/// scan missed, or on a thumb CDN path with no image
+/// extension. Scan the card region for image-shaped URLs,
+/// junk chrome (logo/icon/avatar/flag/sprite/banner/ad)
+/// rejected, thumb/poster-shaped URL preferred. Never a
+/// guessed URL: only what the card itself carries.
+String _hentaiCityPoster(String region, String pageUrl) {
+  final List<String> cands = <String>[];
+  for (final RegExpMatch m in RegExp(
+          r'''(?:https?:)?//[^\s"'<>()]+|/[^\s"'<>()]+''')
+      .allMatches(_unescape(region))) {
+    String u = (m.group(0) ?? '').trim();
+    if (u.startsWith('//')) u = 'https:$u';
+    final String low = u.toLowerCase();
+    final bool imageShape =
+        RegExp(r'\.(?:jpe?g|png|webp)(?:[?#]|$)').hasMatch(low) ||
+            low.contains('/thumb') ||
+            low.contains('poster');
+    if (!imageShape) continue;
+    if (RegExp(
+            r'logo|icon|avatar|flag|sprite|banner|favicon|placeholder|blank|loading|spinner|/ads?/|advert',
+            caseSensitive: false)
+        .hasMatch(low)) {
+      continue;
+    }
+    final String abs = _abs(pageUrl, u);
+    if (isRealPosterUrl(abs) && !cands.contains(abs)) cands.add(abs);
+  }
+  if (cands.isEmpty) return '';
+  cands.sort((String a, String b) {
+    int score(String u) {
+      final String low = u.toLowerCase();
+      int v = 0;
+      if (low.contains('thumb')) v += 2;
+      if (low.contains('poster') || low.contains('cover')) v += 2;
+      if (RegExp(r'\.(?:jpe?g|webp)(?:[?#]|$)').hasMatch(low)) v += 1;
+      return v;
+    }
+
+    return score(b).compareTo(score(a));
+  });
+  return cands.first;
+}
+
 /// Hanime / HentaiHaven list parser (old HT_SITES rule): a link is a
 /// video only when its path has the site's video-page shape. The card
 /// area is the HTML between the neighbouring cards, so the poster and
@@ -11707,8 +11820,11 @@ List<JavItem> parseHentaiListing(String html, AdultSite site, String pageUrl,
     'hentaimama' => RegExp(r'^/(?:episodes|tvshows)/[^/?#]+/?$'),
     'hentaitv' => RegExp(r'^/hentai/[^/?#]+/?$'),
     'animeidhentai' => RegExp(r'^/series/[^/?#]+/?$'),
-    'hentaicity' =>
-      RegExp(r'^/(?:video|videos)/[^/?#]+(?:/[^/?#]+)?/?$'),
+    // HentaiCity real video: /video/<slug>-<id>.html only.
+    // Category lists live at /videos/<cat>/popular.html and
+    // seated as a bogus "Mature Popular.html" card with no
+    // poster/stream (phone 2026-12-30) — never a card.
+    'hentaicity' => RegExp(r'^/video/[^/?#]*-[^/?#]+$'),
     'hstream' || 'henvids' => RegExp(r'^/hentai/[^/?#]+/?$'),
     'hentaish' => RegExp(r'^/video/[^/?#]+/?$'),
     'hentaistream' ||
@@ -11797,8 +11913,26 @@ List<JavItem> parseHentaiListing(String html, AdultSite site, String pageUrl,
               w.isEmpty ? w : w[0].toUpperCase() + w.substring(1))
           .join(' ');
     }
+    if (site.id == 'hentaicity') {
+      // Slug-fallback / alt titles can carry the .html tail.
+      title = title.replaceAll(RegExp(r'\.html$', caseSensitive: false), '').trim();
+    }
     if (title.isEmpty) continue;
-    final String poster = _posterFromHtml(region, pageUrl);
+    String poster = _posterFromHtml(region, pageUrl);
+    if (poster.isEmpty &&
+        (site.id == 'hentaicity' ||
+        site.id == 'muchohentai' ||
+        site.id == 'ohentai' ||
+        site.id == 'hentaiworld' ||
+        site.id == 'hentaifreak' ||
+        site.id == 'miohentai' ||
+        site.id == 'freehentaistream')) {
+      // MuchoHentai/HentaiWorld/HentaiFreak/MioHentai (phone
+      // 2026-12-30):
+      // poster blank on real cards — same region rescue,
+      // card's own image only, never a guessed poster.
+      poster = _hentaiCityPoster(region, pageUrl);
+    }
     out.add(JavItem(
       code: '',
       site: site.id,
@@ -12098,7 +12232,34 @@ Future<List<JavItem>> _mioSearch(AdultSite site, String query,
       final dynamic media =
           emb is Map ? emb['wp:featuredmedia'] : null;
       if (media is List && media.isNotEmpty && media.first is Map) {
-        poster = '${(media.first as Map)['source_url'] ?? ''}';
+        final Map<dynamic, dynamic> fm = media.first as Map;
+        poster = '${fm['source_url'] ?? ''}';
+        if (!isRealPosterUrl(poster)) {
+          // Featured media may carry the poster only in a
+          // size variant / guid (phone 2026-12-30: blank).
+          final dynamic details = fm['media_details'];
+          final dynamic sizes =
+              details is Map ? details['sizes'] : null;
+          if (sizes is Map) {
+            for (final String k in <String>[
+              'full', 'large', 'medium_large', 'medium',
+              'thumbnail'
+            ]) {
+              final dynamic sz = sizes[k];
+              final String u =
+                  sz is Map ? '${sz['source_url'] ?? ''}' : '';
+              if (isRealPosterUrl(u)) {
+                poster = u;
+                break;
+              }
+            }
+          }
+          if (!isRealPosterUrl(poster)) {
+            final dynamic guid = fm['guid'];
+            poster =
+                guid is Map ? '${guid['rendered'] ?? ''}' : '';
+          }
+        }
       }
       if (!isRealPosterUrl(poster)) poster = '';
       out.add(JavItem(
@@ -12269,6 +12430,9 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
       '/watch/',
     'hentaiworld' => '/videos/',
     'tiohentai' => '/ver/',
+    'muchohentai' => 'muchohentai',
+    'ohentai' => 'ohentai',
+    'hentaifreak' => 'hentaifreak',
     _ => 'episode',
   };
   AdultFetchResult r = (hentai && _needsBrowser.contains(site.id))
@@ -12488,6 +12652,47 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
   }
   // HQPorner only: removed videos never seat as cards.
   if (site.id == 'hqporner') items = await _hqFilterDead(items);
+  // HentaiCity belt (phone 2026-12-30): whichever scrape path
+  // seated the cards, only a real /video/<slug>-<id> page is
+  // a card — category/html list pages never seat, and a
+  // posterless real card keeps its place (detail og:image
+  // rescue downstream), never a fake poster.
+  if (site.id == 'hentaicity') {
+    items = items
+        .where((JavItem it) => RegExp(r'^/video/[^/?#]*-[^/?#]+$')
+            .hasMatch(Uri.tryParse(it.url)?.path ?? ''))
+        .toList();
+  }
+  // MuchoHentai belt (phone 2026-12-30): whichever scrape
+  // path seated the cards, nav/chrome pages (Genre List
+  // bogus card, no poster/stream of its own) never seat.
+  if (site.id == 'muchohentai') {
+    items = items
+        .where((JavItem it) =>
+            !_hentaiChromePath(Uri.tryParse(it.url)?.path ?? '') &&
+            it.title.trim().toLowerCase() != 'genre list')
+        .toList();
+  }
+  // Ohentai belt (phone 2026-12-30): the category page
+  // /3d-hentai-videos/ seated as a bogus "3D Hentai
+  // Videos" card with no stream of its own; nav/chrome
+  // and that category slug/title never seat, whichever
+  // scrape path found them.
+  if (site.id == 'ohentai') {
+    items = items
+        .where((JavItem it) => !_ohentaiChromeCard(it.url, it.title))
+        .toList();
+  }
+  // HentaiFreak belt (phone 2026-12-30): the footer page
+  // "Safety & Compliance" seated as a bogus card with no
+  // poster/stream of its own; nav/legal chrome never
+  // seats, whichever scrape path found it.
+  if (site.id == 'hentaifreak') {
+    items = items
+        .where((JavItem it) =>
+            !_hentaifreakChromeCard(it.url, it.title))
+        .toList();
+  }
   return items;
 }
 
@@ -13467,6 +13672,17 @@ List<AdultServer> _hanimeStreamsFromJson(JavSource source,
 // {en,iv,...}; POST player-logic/api.php
 // action=zarat_get_data_player_ajax&a={en}&b={iv} ->
 // {status:true,data:{sources:[{src:"...m3u8"}]}}.
+// Phone 2026-12-30 (Majime Na Kimi, Where 1 Failed /
+// "Stream not found"): the old walk took only the FIRST
+// iframe src, read the token from the raw (escaped) body,
+// required en/iv at the JSON top level and sources[].src
+// exactly, and any single miss returned empty. Now every
+// player.php frame (data-src/lazy/JS string) is tried in
+// parallel, token/en/iv/source shapes are read loosely,
+// and a hidden render rescues a JS-built/lazy player.
+// Origin-only unchanged; green only on probe proof; a
+// true wall renders no player and stays honest empty
+// (Verify decides upstream, never a fake row).
 
 String _rot13(String s) => s.replaceAllMapped(
     RegExp(r'[a-zA-Z]'), (Match m) {
@@ -13477,11 +13693,12 @@ String _rot13(String s) => s.replaceAllMapped(
 
 /// Decoded secure-token JSON text, or null. Public for tests.
 String? hentaiHavenTokenDecode(String token) {
-  String t = token.trim();
+  String t = token.trim().replaceAll(RegExp(r'\s+'), '');
   if (t.startsWith('sha512-')) t = t.substring(7);
   for (int i = 0; i < 3; i++) {
     try {
-      t = utf8.decode(_b64UrlDecode(_rot13(t)));
+      t = utf8.decode(_b64UrlDecode(_rot13(t)))
+          .replaceAll(RegExp(r'\s+'), '');
     } catch (_) {
       return null;
     }
@@ -13489,40 +13706,182 @@ String? hentaiHavenTokenDecode(String token) {
   return t;
 }
 
-Future<List<AdultServer>> _hentaiHavenEpisode(
-    JavSource source, String episodeUrl, int episode) async {
-  final AdultFetchResult page =
-      await adultGet(episodeUrl, timeoutSec: 8);
-  if (!page.ok || page.blocked) return <AdultServer>[];
-  final String html = _unescape(page.body);
-  final RegExpMatch? im = RegExp(
-          r'''<iframe[^>]*src=["']([^"']*player\.php[^"']*)["']''',
+/// Every player-logic frame on the page (iframe src /
+/// data-src / lazy, or a bare player.php URL in a JS
+/// string), own host only, deduped, max 3.
+List<String> _havenPlayerUrls(String html, String base) {
+  final List<String> out = <String>[];
+  void add(String raw) {
+    final String u = _abs(base, raw.trim());
+    final String h = _hostOf(u);
+    if (u.isEmpty ||
+        !(h == 'hentaihaven.xxx' ||
+            h.endsWith('.hentaihaven.xxx')) ||
+        !u.contains('player.php') ||
+        out.contains(u) ||
+        out.length >= 3) {
+      return;
+    }
+    out.add(u);
+  }
+
+  for (final RegExpMatch m in RegExp(
+          r'''<iframe[^>]*(?:data-src|data-lazy-src|src)=["']([^"']*player\.php[^"']*)["']''',
           caseSensitive: false)
-      .firstMatch(html);
-  if (im == null) return <AdultServer>[];
-  final String playerUrl = _abs(episodeUrl, im.group(1) ?? '');
-  if (playerUrl.isEmpty) return <AdultServer>[];
+      .allMatches(html)) {
+    add(m.group(1) ?? '');
+  }
+  for (final RegExpMatch m in RegExp(
+          r'''(?:https?:)?//[^\s"'<>\\]+player\.php\?[^\s"'<>\\]+|/wp-content/plugins/player-logic/player\.php\?[^\s"'<>\\]+''',
+          caseSensitive: false)
+      .allMatches(html)) {
+    add(m.group(0) ?? '');
+  }
+  return out;
+}
+
+String _havenToken(String html) {
+  for (final RegExp re in <RegExp>[
+    RegExp(
+        r'''name=["']x-secure-token["'][^>]*content=["']([^"']+)["']''',
+        caseSensitive: false),
+    RegExp(
+        r'''content=["']([^"']+)["'][^>]*name=["']x-secure-token["']''',
+        caseSensitive: false),
+    RegExp(r'''data-token=["']([^"']+)["']''',
+        caseSensitive: false),
+    RegExp(r'''x-secure-token["']?\s*[:=]\s*["']([^"']+)["']''',
+        caseSensitive: false),
+  ]) {
+    final String v = (re.firstMatch(html)?.group(1) ?? '').trim();
+    if (v.length > 20) return v;
+  }
+  return '';
+}
+
+/// (en, iv) from the decoded token JSON, nested or flat;
+/// regex fallback when the JSON carries trailing junk.
+(String, String) _havenEnIv(String decoded) {
+  (String, String) walk(dynamic node) {
+    if (node is Map) {
+      final String en = '${node['en'] ?? ''}'.trim();
+      final String iv = '${node['iv'] ?? ''}'.trim();
+      if (en.isNotEmpty && iv.isNotEmpty) return (en, iv);
+      for (final dynamic v in node.values) {
+        final (String, String) r = walk(v);
+        if (r.$1.isNotEmpty) return r;
+      }
+    } else if (node is List) {
+      for (final dynamic v in node) {
+        final (String, String) r = walk(v);
+        if (r.$1.isNotEmpty) return r;
+      }
+    }
+    return ('', '');
+  }
+
+  try {
+    final (String, String) r = walk(jsonDecode(decoded));
+    if (r.$1.isNotEmpty) return r;
+  } catch (_) {}
+  final String en = RegExp(r'''"en"\s*:\s*"([^"]+)"''')
+          .firstMatch(decoded)
+          ?.group(1) ??
+      '';
+  final String iv = RegExp(r'''"iv"\s*:\s*"([^"]+)"''')
+          .firstMatch(decoded)
+          ?.group(1) ??
+      '';
+  return (en, iv);
+}
+
+/// Stream URLs from an api.php answer (or a player page):
+/// sources[].src / file / url / hls at any depth, plus a
+/// plain m3u8/mp4 scan. Junk/preview never seats.
+List<String> _havenSources(String body, String base) {
+  final List<String> out = <String>[];
+  void add(String raw) {
+    String u = _abs(base, raw.trim());
+    if (u.startsWith('//')) u = 'https:$u';
+    if (!u.startsWith('http') ||
+        !(u.contains('.m3u8') || u.contains('.mp4')) ||
+        _isJunkStreamUrl(u) ||
+        u.toLowerCase().contains('preview') ||
+        out.contains(u)) {
+      return;
+    }
+    out.add(u);
+  }
+
+  void walk(dynamic node) {
+    if (node is Map) {
+      for (final String k in <String>[
+        'src',
+        'file',
+        'url',
+        'hls',
+        'stream',
+      ]) {
+        final dynamic v = node[k];
+        if (v is String) add(v);
+      }
+      node.values.forEach(walk);
+    } else if (node is List) {
+      node.forEach(walk);
+    }
+  }
+
+  try {
+    walk(jsonDecode(body));
+  } catch (_) {}
+  for (final RegExpMatch m in _streamRe.allMatches(body)) {
+    add(m.group(0) ?? '');
+  }
+  return out;
+}
+
+Future<List<AdultServer>> _havenRows(JavSource source,
+    String episodeUrl, int episode, List<String> srcs,
+    String referer) async {
+  final String label =
+      episode > 1 ? 'HentaiHaven Episode $episode' : 'HentaiHaven';
+  final List<AdultServer> out = <AdultServer>[];
+  for (final String u in srcs.take(2)) {
+    if (u.contains('.m3u8')) {
+      out.addAll(await _hlsVariantServers(
+          source, episodeUrl, label, u, referer,
+          episode: episode));
+    } else {
+      out.add(_hServer(source, episodeUrl, label, u,
+          _qualityOf(u), referer,
+          episode: episode));
+    }
+  }
+  final Set<String> seen = <String>{};
+  out.retainWhere((AdultServer a) => seen.add(a.streamUrl));
+  return out;
+}
+
+/// One player.php frame -> actual stream rows: a direct
+/// file plainly in the player page first, else the
+/// token + api.php walk. Empty = this frame yielded
+/// nothing (wall/drift), never a fake row.
+Future<List<AdultServer>> _havenTryPlayer(JavSource source,
+    String episodeUrl, int episode, String playerUrl) async {
   final AdultFetchResult player =
-      await adultGet(playerUrl, timeoutSec: 8, referer: episodeUrl);
+      await adultGet(playerUrl, timeoutSec: 6, referer: episodeUrl);
   if (!player.ok || player.blocked) return <AdultServer>[];
-  final RegExpMatch? tm = RegExp(
-          r'''name=["']x-secure-token["'][^>]*content=["']([^"']+)["']'''
-          r'''|content=["']([^"']+)["'][^>]*name=["']x-secure-token["']''',
-          caseSensitive: false)
-      .firstMatch(player.body);
-  final String token = tm?.group(1) ?? tm?.group(2) ?? '';
+  final String body = _unescape(player.body);
+  final List<String> direct = _havenSources(body, playerUrl);
+  if (direct.isNotEmpty) {
+    return _havenRows(
+        source, episodeUrl, episode, direct, playerUrl);
+  }
+  final String token = _havenToken(body);
   if (token.isEmpty) return <AdultServer>[];
   final String? decoded = hentaiHavenTokenDecode(token);
   if (decoded == null) return <AdultServer>[];
-  String en = '';
-  String iv = '';
-  try {
-    final dynamic j = jsonDecode(decoded);
-    if (j is Map) {
-      en = '${j['en'] ?? ''}';
-      iv = '${j['iv'] ?? ''}';
-    }
-  } catch (_) {}
+  final (String en, String iv) = _havenEnIv(decoded);
   if (en.isEmpty || iv.isEmpty) return <AdultServer>[];
   final String apiUrl =
       '${Uri.parse(playerUrl).origin}'
@@ -13534,39 +13893,80 @@ Future<List<AdultServer>> _hentaiHavenEpisode(
         'a': en,
         'b': iv,
       },
-      referer: playerUrl);
+      referer: playerUrl,
+      timeoutSec: 6);
   if (!api.ok) return <AdultServer>[];
-  final List<String> srcs = <String>[];
+  final List<String> srcs =
+      _havenSources(_unescape(api.body), episodeUrl);
+  if (srcs.isEmpty) return <AdultServer>[];
+  return _havenRows(source, episodeUrl, episode, srcs,
+      'https://hentaihaven.xxx/');
+}
+
+Future<List<AdultServer>> _hentaiHavenEpisode(
+    JavSource source, String episodeUrl, int episode,
+    {String pageHtml = ''}) async {
+  final Stopwatch clock = Stopwatch()..start();
+  String html = pageHtml;
+  if (html.isEmpty) {
+    final AdultFetchResult page =
+        await adultGet(episodeUrl, timeoutSec: 7);
+    if (page.ok && !page.blocked) html = _unescape(page.body);
+  }
+  final List<String> tried = _havenPlayerUrls(html, episodeUrl);
+  if (tried.isNotEmpty) {
+    // Parallel: a dead first frame must not serially burn
+    // the 30 s race cap before a working second frame.
+    final List<List<AdultServer>> rows =
+        await Future.wait(<Future<List<AdultServer>>>[
+      for (final String u in tried)
+        _havenTryPlayer(source, episodeUrl, episode, u),
+    ]);
+    for (final List<AdultServer> r in rows) {
+      if (r.isNotEmpty) return r;
+    }
+  }
+  // No frame / every frame empty (JS-built or lazy player,
+  // or a wall the Verify cookies clear): hidden render
+  // once and parse the built player, same rescue class as
+  // HentaiMama/nhplayer. True wall renders no player =
+  // honest empty, Verify decides upstream.
+  if (clock.elapsed.inSeconds >= 14) return <AdultServer>[];
   try {
-    final dynamic j = jsonDecode(api.body);
-    final dynamic data = j is Map ? j['data'] : null;
-    final dynamic sources = data is Map ? data['sources'] : null;
-    if (sources is List) {
-      for (final dynamic s in sources) {
-        final String raw =
-            s is Map ? '${s['src'] ?? ''}'.trim() : '$s'.trim();
-        final String u = _abs(episodeUrl, raw);
-        if (u.startsWith('http') && !_isJunkStreamUrl(u)) {
-          srcs.add(u);
-        }
+    final String? rendered = await nativeHiddenPage(episodeUrl,
+            waitFor: 'player.php', timeoutSec: 10)
+        .timeout(const Duration(seconds: 12),
+            onTimeout: () => null);
+    if (rendered == null || rendered.isEmpty) {
+      return <AdultServer>[];
+    }
+    final String dom = _unescape(rendered);
+    final List<String> fresh = _havenPlayerUrls(dom, episodeUrl)
+        .where((String u) => !tried.contains(u))
+        .toList();
+    if (fresh.isNotEmpty && clock.elapsed.inSeconds < 20) {
+      final List<List<AdultServer>> rows =
+          await Future.wait(<Future<List<AdultServer>>>[
+        for (final String u in fresh)
+          _havenTryPlayer(source, episodeUrl, episode, u),
+      ]);
+      for (final List<AdultServer> r in rows) {
+        if (r.isNotEmpty) return r;
       }
     }
-  } catch (_) {}
-  if (srcs.isEmpty) {
-    // Shape drift: any m3u8 in the answer is still evidence.
-    for (final RegExpMatch m in _streamRe.allMatches(api.body)) {
-      final String u = m.group(0) ?? '';
-      if (u.contains('.m3u8') && !_isJunkStreamUrl(u)) srcs.add(u);
+    // Rendered DOM may carry the file itself; only the
+    // page-order player file (extractDirectStream), never
+    // a related-card mp4 scraped off the episode page.
+    final String? direct = extractDirectStream(dom, episodeUrl);
+    if (direct != null &&
+        direct.isNotEmpty &&
+        !_isJunkStreamUrl(direct) &&
+        !direct.toLowerCase().contains('preview')) {
+      return _havenRows(source, episodeUrl, episode,
+          <String>[direct], episodeUrl);
     }
-  }
-  final List<AdultServer> out = <AdultServer>[];
-  for (final String u in srcs.take(2)) {
-    out.addAll(await _hlsVariantServers(source, episodeUrl,
-        episode > 1 ? 'HentaiHaven Episode $episode' : 'HentaiHaven',
-        u, 'https://hentaihaven.xxx/',
-        episode: episode));
-  }
-  return out;
+  } catch (_) {}
+  return <AdultServer>[];
 }
 
 Future<List<AdultServer>> _hentaiHavenServers(
@@ -13581,28 +13981,50 @@ Future<List<AdultServer>> _hentaiHavenServers(
   // Episode 1 heads, Episode 2 fallback row (labelled);
   // resolving every episode would burn the race budget.
   final AdultFetchResult page =
-      await adultGet(pageUrl, timeoutSec: 8);
-  if (!page.ok || page.blocked) return <AdultServer>[];
+      await adultGet(pageUrl, timeoutSec: 7);
+  final String html =
+      page.ok && !page.blocked ? _unescape(page.body) : '';
+  final List<String> segs = (Uri.tryParse(pageUrl)?.pathSegments ??
+          const <String>[])
+      .where((String e) => e.isNotEmpty)
+      .toList();
+  final String slug = segs.isEmpty ? '' : segs.last;
   final Map<int, String> eps = <int, String>{};
+  final Map<int, String> anyEps = <int, String>{};
   for (final RegExpMatch m in RegExp(
-          r'''href=["']([^"']*/watch/[^"']*/episode-(\d+)/?)["']''',
+          r'''href=["']([^"']*/episode-(\d+)(?:[/?#][^"']*)?)["']''',
           caseSensitive: false)
-      .allMatches(_unescape(page.body))) {
+      .allMatches(html)) {
     final int n = int.tryParse(m.group(2) ?? '') ?? 0;
     final String u = _abs(pageUrl, m.group(1) ?? '');
-    if (n > 0 && u.isNotEmpty) eps[n] = u;
+    if (n <= 0 || u.isEmpty) continue;
+    // Own series only: related-series episode links on the
+    // same page must never seat a neighbour's video.
+    if (slug.isNotEmpty && u.contains('/$slug/')) {
+      eps[n] = u;
+    } else if (u.contains('/watch/')) {
+      anyEps[n] = u;
+    }
   }
-  if (eps.isEmpty) {
-    // Single-episode series may iframe the player directly.
-    return _hentaiHavenEpisode(source, pageUrl, 1);
+  final Map<int, String> use = eps.isNotEmpty ? eps : anyEps;
+  if (use.isEmpty) {
+    // Single-episode series may iframe the player directly;
+    // reuse the fetched page instead of fetching it twice.
+    return _hentaiHavenEpisode(source, pageUrl, 1,
+        pageHtml: html);
   }
-  final List<int> nums = eps.keys.toList()..sort();
+  final List<int> nums = use.keys.toList()..sort();
   final List<List<AdultServer>> rows =
       await Future.wait(<Future<List<AdultServer>>>[
     for (final int n in nums.take(2))
-      _hentaiHavenEpisode(source, eps[n]!, n),
+      _hentaiHavenEpisode(source, use[n]!, n),
   ]);
-  return rows.expand((List<AdultServer> r) => r).toList();
+  final List<AdultServer> out =
+      rows.expand((List<AdultServer> r) => r).toList();
+  final Set<String> seen = <String>{};
+  out.retainWhere((AdultServer a) =>
+      a.streamUrl.isEmpty || seen.add(a.streamUrl));
+  return out;
 }
 
 // --- HentaiMama ---
@@ -13622,17 +14044,22 @@ Future<List<AdultServer>> _hentaiMamaEpisode(
     if (!page.ok || page.blocked) return <AdultServer>[];
     html = _unescape(page.body);
   }
-  final RegExpMatch? pm = RegExp(
-          r'''(?:id=["']post-(\d+)["']|postid-(\d+)|data-post=["'](\d+)["']|[?&]p=(\d+))''')
-      .firstMatch(html);
+  // Post id priority (phone 2026-12-30 Ep2 Failed): the
+  // player's own data-post first, then the WP shortlink,
+  // then body postid-, last any id="post-N" (related-post
+  // cards carry those too and firstMatch could seat a
+  // neighbour episode's player).
   String postId = '';
-  if (pm != null) {
-    for (int g = 1; g <= 4; g++) {
-      final String v = pm.group(g) ?? '';
-      if (v.isNotEmpty) {
-        postId = v;
-        break;
-      }
+  for (final RegExp re in <RegExp>[
+    RegExp(r'''data-post=["'](\d+)["']'''),
+    RegExp(r'''rel=["']shortlink["'][^>]*[?&]p=(\d+)'''),
+    RegExp(r'postid-(\d+)'),
+    RegExp(r'''id=["']post-(\d+)["']'''),
+  ]) {
+    final String v = re.firstMatch(html)?.group(1) ?? '';
+    if (v.isNotEmpty) {
+      postId = v;
+      break;
     }
   }
   final List<String> iframes = <String>[];
@@ -13650,28 +14077,73 @@ Future<List<AdultServer>> _hentaiMamaEpisode(
       final String body = _unescape(r.body);
       final List<String> found = <String>[
         for (final RegExpMatch m in RegExp(
-                r'''<iframe[^>]*src=["']([^"']+)["']''',
+                r'''<iframe[^>]*(?:data-src|src)=["']([^"']+)["']''',
                 caseSensitive: false)
             .allMatches(body))
           _abs(episodeUrl, m.group(1) ?? ''),
       ].where((String u) => u.isNotEmpty).toList();
-      if (found.isNotEmpty) {
-        iframes.addAll(found);
-        break;
+      // Every populated slot seats (Server 1 rtmp + Server 2
+      // cu mirror): breaking on the first left one row, and
+      // that row Failed with no backup (phone Ep2).
+      for (final String u in found) {
+        if (!iframes.contains(u)) iframes.add(u);
       }
+      if (iframes.length >= 3) break;
       // "Coming soon" placeholder series answer [] on every
       // slot: honest empty, generic path decides Verify.
       if (body.trim() == '[]' && slot == 3) break;
     }
   }
+  void collectFrames(String h) {
+    for (final RegExpMatch m in RegExp(
+            r'''<iframe[^>]*(?:data-src|src)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(h)) {
+      final String u = _abs(episodeUrl, m.group(1) ?? '');
+      if (u.isEmpty || iframes.contains(u)) continue;
+      // Player frames only: dt_embed / new2.php / jwplayer
+      // shells; ad/social iframes never seat.
+      if (u.contains('dt_embed') ||
+          u.contains('new2.php') ||
+          _hostOf(u) == 'hentaimama.io') {
+        iframes.add(u);
+      }
+    }
+  }
+
+  if (iframes.isEmpty) collectFrames(html);
   if (iframes.isEmpty) {
-    iframes.addAll(<String>[
-      for (final RegExpMatch m in RegExp(
-              r'''<iframe[^>]*src=["']([^"']*dt_embed[^"']*)["']''',
-              caseSensitive: false)
-          .allMatches(html))
-        _abs(episodeUrl, m.group(1) ?? ''),
-    ].where((String u) => u.isNotEmpty));
+    // Ajax + raw page yielded no player (native POST wall /
+    // JS-built player): hidden render the episode page once
+    // and parse the built player, same rescue class as
+    // nhplayer. True wall renders nothing = honest empty,
+    // Verify decides upstream; never a fake row.
+    try {
+      final String? rendered = await nativeHiddenPage(episodeUrl,
+              waitFor: 'dt_embed', timeoutSec: 12)
+          .timeout(const Duration(seconds: 14),
+              onTimeout: () => null);
+      if (rendered != null && rendered.isNotEmpty) {
+        collectFrames(_unescape(rendered));
+        // Rendered DOM may also carry the direct file.
+        if (iframes.isEmpty) {
+          final String? direct =
+              extractDirectStream(_unescape(rendered), episodeUrl);
+          if (direct != null &&
+              direct.isNotEmpty &&
+              !_isJunkStreamUrl(direct)) {
+            return <AdultServer>[
+              _hServer(source, episodeUrl,
+                  episode > 1
+                      ? 'HentaiMama Episode $episode'
+                      : 'HentaiMama',
+                  direct, _qualityOf(direct), episodeUrl,
+                  episode: episode),
+            ];
+          }
+        }
+      }
+    } catch (_) {}
   }
   final List<AdultServer> out = <AdultServer>[];
   final String label =
@@ -13679,7 +14151,20 @@ Future<List<AdultServer>> _hentaiMamaEpisode(
   for (final String frame in iframes) {
     final Uri? fu = Uri.tryParse(frame);
     final String kind = fu?.queryParameters['dt_embed'] ?? '';
-    final String p = fu?.queryParameters['p'] ?? '';
+    // Raw p=, NOT queryParameters: that decodes '+' to a
+    // space, corrupting the base64 storage path whenever it
+    // contains '+' (decode threw, row fell to embed/Failed).
+    String p = '';
+    final RegExpMatch? pm2 =
+        RegExp(r'[?&]p=([^&#]+)').firstMatch(frame);
+    if (pm2 != null) {
+      try {
+        p = Uri.decodeComponent(pm2.group(1) ?? '');
+      } catch (_) {
+        p = pm2.group(1) ?? '';
+      }
+    }
+    p = p.replaceAll(RegExp(r'\s+'), '');
     if (kind == 'rtmp' && p.isNotEmpty) {
       try {
         final String path = utf8.decode(_b64UrlDecode(p)).trim();
@@ -13722,6 +14207,9 @@ Future<List<AdultServer>> _hentaiMamaEpisode(
     out.add(_hServer(source, episodeUrl, label, '', 0, episodeUrl,
         episode: episode, embedUrl: frame));
   }
+  final Set<String> seenRows = <String>{};
+  out.retainWhere((AdultServer a) => seenRows.add(
+      a.streamUrl.isNotEmpty ? a.streamUrl : a.embedUrl));
   out.sort((AdultServer a, AdultServer b) {
     final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
     final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
@@ -14017,8 +14505,13 @@ Future<List<AdultServer>> _nhplayerPageServers(
   return _nhplayerEmbedServers(source, pageUrl, label, embed);
 }
 
-/// Iku.gg: detail iframes /embed/{slug}; the embed page
-/// carries the direct mp4 (live-probed hgasm2 file).
+/// Iku.gg (phone Hamehara 2026-12-30 Stream not found):
+/// constructed /embed/{last-segment} can miss the real
+/// player (detail slug/id differs), and the embed file may
+/// be JS-built. Read the detail page's own iframe first,
+/// scan detail+embed with extractDirectStream + stream
+/// regex, else seat the real embed row for the generic
+/// hidden-render resolve. Origin-only, green probe-only.
 Future<List<AdultServer>> _ikuServers(
     JavSource source, String pageUrl) async {
   final List<String> segs = (Uri.tryParse(pageUrl)?.pathSegments ??
@@ -14026,57 +14519,184 @@ Future<List<AdultServer>> _ikuServers(
       .where((String e) => e.isNotEmpty)
       .toList();
   final String slug = segs.isEmpty ? '' : segs.last;
-  if (slug.isEmpty) return <AdultServer>[];
-  final String embed = 'https://iku.gg/embed/$slug';
-  final AdultFetchResult r =
-      await adultGet(embed, timeoutSec: 8, referer: pageUrl);
+  String embed = slug.isEmpty ? '' : 'https://iku.gg/embed/$slug';
   final List<AdultServer> out = <AdultServer>[];
-  if (r.ok && !r.blocked) {
-    final Set<String> seen = <String>{};
-    for (final RegExpMatch m
-        in _streamRe.allMatches(_unescape(r.body))) {
-      String u = m.group(0) ?? '';
+  final Set<String> seen = <String>{};
+  void scan(String body, String base, String ref) {
+    final String flat = _unescape(body).replaceAll(r'\/', '/');
+    final String? direct = extractDirectStream(flat, base);
+    final List<String> urls = <String>[
+      if (direct != null) direct,
+      for (final RegExpMatch m in _streamRe.allMatches(flat))
+        m.group(0) ?? '',
+    ];
+    for (String u in urls) {
       if (u.startsWith('//')) u = 'https:$u';
-      if (_isJunkStreamUrl(u) || u.contains('preview')) continue;
-      if (!seen.add(u)) continue;
+      if (!u.startsWith('http') ||
+          _isJunkStreamUrl(u) ||
+          isAdStreamUrl(u) ||
+          u.toLowerCase().contains('preview') ||
+          !seen.add(u)) {
+        continue;
+      }
       out.add(_hServer(
-          source, pageUrl, 'Iku.gg', u, _qualityOf(u), embed));
+          source, pageUrl, 'Iku.gg', u, _qualityOf(u), ref));
     }
-    out.sort((AdultServer a, AdultServer b) =>
-        b.quality.compareTo(a.quality));
   }
+
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (page.ok && !page.blocked) {
+    final String flat =
+        _unescape(page.body).replaceAll(r'\/', '/');
+    for (final RegExpMatch m in RegExp(
+            r"""<iframe[^>]+(?:src|data-src|data-lazy-src)=["']([^"'\s<>]+)["']""",
+            caseSensitive: false)
+        .allMatches(flat)) {
+      final String u = _abs(pageUrl, m.group(1) ?? '');
+      if (u.startsWith('http') &&
+          !isAdStreamUrl(u) &&
+          (_hostOf(u) == 'iku.gg' || u.contains('/embed'))) {
+        embed = u;
+        break;
+      }
+    }
+    scan(page.body, pageUrl, pageUrl);
+  }
+  if (out.isEmpty && embed.isNotEmpty) {
+    final AdultFetchResult r =
+        await adultGet(embed, timeoutSec: 8, referer: pageUrl);
+    if (r.ok && !r.blocked) scan(r.body, embed, embed);
+  }
+  out.sort((AdultServer a, AdultServer b) =>
+      b.quality.compareTo(a.quality));
   if (out.isNotEmpty) return out;
+  if (embed.isEmpty) return <AdultServer>[];
   return <AdultServer>[
     _hServer(source, pageUrl, 'Iku.gg', '', 0, pageUrl,
         embedUrl: embed),
   ];
 }
 
-/// MioHentai: the player carries data-video-src (CDN
-/// endpoint, live-probed on the detail page).
+/// MioHentai (phone 2026-12-30, poster + video both
+/// missing, "&emsp; 198 063" title junk): the old extractor
+/// read only data-video-src on an unblocked plain page and
+/// seated any http value, so a walled/JS player seated
+/// nothing and a non-file value would die in the player.
+/// Same strict shape as HentaiFreak: episode page
+/// (data-video-* + relative src/file config + <source>/
+/// <video>, preview/related rows rejected), then player
+/// iframe(s), then one hidden render — the render also
+/// runs when the plain page is walled. Real file only,
+/// image/html asset never a server, proven iframe seats
+/// as embed row yellow, green = probe only. Origin-only.
 Future<List<AdultServer>> _mioServers(
     JavSource source, String pageUrl) async {
+  final List<String> streams = <String>[];
+  final List<String> embeds = <String>[];
+  final Set<String> seen = <String>{};
+  void parseMio(String body, String base) {
+    _whParse(body, base, streams, embeds, seen);
+    for (final RegExpMatch m in RegExp(
+            r'''(?:src|file|hls|stream|url)\s*:\s*["']([^"']+)["']|<(?:source|video)\b[^>]*(?:src|data-src)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(_unescape(body))) {
+      String u = _abs(base, m.group(1) ?? m.group(2) ?? '');
+      if (u.startsWith('//')) u = 'https:$u';
+      if (u.startsWith('http') &&
+          !_whAssetUrl(u) &&
+          !_isJunkStreamUrl(u) &&
+          !u.toLowerCase().contains('preview') &&
+          _streamRe.hasMatch(u) &&
+          seen.add(u)) {
+        streams.add(u);
+      }
+    }
+  }
+
   final AdultFetchResult page =
       await adultGet(pageUrl, timeoutSec: 9);
-  if (!page.ok || page.blocked) return <AdultServer>[];
-  final List<AdultServer> out = <AdultServer>[];
-  final Set<String> seen = <String>{};
-  for (final RegExpMatch m in RegExp(
-          r"""data-video-(?:src|url)=["']([^"']+)["']""",
-          caseSensitive: false)
-      .allMatches(_unescape(page.body))) {
-    final String u = _abs(pageUrl, m.group(1) ?? '');
-    if (!u.startsWith('http') || !seen.add(u)) continue;
-    out.add(_hServer(
-        source, pageUrl, 'MioHentai', u, _qualityOf(u), pageUrl));
+  if (page.ok && !page.blocked) parseMio(page.body, pageUrl);
+  if (streams.isEmpty && embeds.isNotEmpty) {
+    final List<AdultFetchResult> legs = await Future.wait(
+        embeds.take(3).map((String e) =>
+            adultGet(e, timeoutSec: 8, referer: pageUrl)));
+    for (final AdultFetchResult leg in legs) {
+      if (!leg.ok || leg.blocked) continue;
+      parseMio(leg.body, leg.url);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(leg.body, leg.url);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            !direct.toLowerCase().contains('preview') &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
   }
-  return out;
+  if (streams.isEmpty) {
+    final String? rendered = await nativeHiddenPage(pageUrl,
+        waitFor: 'video', timeoutSec: 12);
+    if (rendered != null && rendered.isNotEmpty) {
+      parseMio(rendered, pageUrl);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(rendered, pageUrl);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            !direct.toLowerCase().contains('preview') &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  streams.sort((String a, String b) =>
+      _qualityOf(b).compareTo(_qualityOf(a)));
+  final List<AdultServer> out = <AdultServer>[];
+  for (final String u in streams.take(4)) {
+    if (u.toLowerCase().contains('.m3u8')) {
+      out.addAll(await _hlsVariantServers(
+          source, pageUrl, 'MioHentai', u, pageUrl));
+    } else {
+      out.add(_hServer(source, pageUrl, 'MioHentai', u,
+          _qualityOf(u), pageUrl));
+    }
+  }
+  if (out.isNotEmpty) return out;
+  if (embeds.isNotEmpty) {
+    return <AdultServer>[
+      _hServer(source, pageUrl, 'MioHentai', '', 0, pageUrl,
+          embedUrl: embeds.first),
+    ];
+  }
+  return <AdultServer>[];
 }
 
-/// HentaiOcean: detail JSON mirrors[] carries the mirror
-/// player page (play?vid=...mp4 is a player, not a file —
-/// live-probed), so it seats as an embed row beside the
-/// site's own /embed/{slug}.
+/// HentaiOcean (phone 2026-12-30, Majime na Kimi ni
+/// Hamaru Karada 1 Failed): the old extractor never read a
+/// file at all — it seated the mirror player page
+/// (play?vid=...mp4 is a player, not a file — live-probed)
+/// plus a constructed /embed/{slug} as two embed rows, and
+/// both died in the player. Same strict shape as MioHentai:
+/// detail page (real file only; the mirror/embed player
+/// page itself is never a stream, its .mp4 query included),
+/// then every mirrors[] mirrorurl + the own /embed/{slug}
+/// fetched and parsed for the file inside, then one hidden
+/// render of the player page. Image/html asset never a
+/// server, proven player page seats as one embed row
+/// yellow, green = probe only. Origin-only.
+bool _oceanPlayerPage(String u) {
+  final String l = u.toLowerCase();
+  return l.contains('play?vid=') ||
+      l.contains('/embed/') ||
+      l.contains('mirrorurl');
+}
+
 Future<List<AdultServer>> _oceanServers(
     JavSource source, String pageUrl) async {
   final List<String> segs = (Uri.tryParse(pageUrl)?.pathSegments ??
@@ -14084,32 +14704,543 @@ Future<List<AdultServer>> _oceanServers(
       .where((String e) => e.isNotEmpty)
       .toList();
   final String slug = segs.isEmpty ? '' : segs.last;
-  final List<AdultServer> out = <AdultServer>[];
+  final List<String> streams = <String>[];
+  final List<String> embeds = <String>[];
+  final Map<String, String> refererOf = <String, String>{};
+  final Set<String> seen = <String>{};
+  void addStream(String raw, String ref) {
+    String u = raw.trim();
+    if (u.startsWith('//')) u = 'https:$u';
+    if (!u.startsWith('http') ||
+        _oceanPlayerPage(u) ||
+        _whAssetUrl(u) ||
+        _isJunkStreamUrl(u) ||
+        _isJunkServerHost(u) ||
+        isAdStreamUrl(u) ||
+        u.toLowerCase().contains('preview') ||
+        !_streamRe.hasMatch(u) ||
+        !seen.add(u)) {
+      return;
+    }
+    streams.add(u);
+    refererOf[u] = ref;
+  }
+
+  void parseOcean(String body, String base, String ref) {
+    final List<String> tmpStreams = <String>[];
+    final List<String> tmpEmbeds = <String>[];
+    _whParse(body, base, tmpStreams, tmpEmbeds, seen);
+    for (final String u in tmpStreams) {
+      // _whParse already marked seen; re-check the player-
+      // page shape it cannot know (play?vid=x.mp4).
+      if (_oceanPlayerPage(u)) continue;
+      streams.add(u);
+      refererOf[u] = ref;
+    }
+    for (final String e in tmpEmbeds) {
+      if (!embeds.contains(e)) embeds.add(e);
+    }
+    for (final RegExpMatch m in RegExp(
+            r'''(?:src|file|hls|stream|url)\s*:\s*["']([^"']+)["']|<(?:source|video)\b[^>]*(?:src|data-src)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(_unescape(body))) {
+      addStream(_abs(base, m.group(1) ?? m.group(2) ?? ''), ref);
+    }
+    if (streams.isEmpty) {
+      final String? direct = extractDirectStream(body, base);
+      if (direct != null) addStream(direct, ref);
+    }
+  }
+
+  final List<String> mirrors = <String>[];
   final AdultFetchResult page =
       await adultGet(pageUrl, timeoutSec: 9);
   if (page.ok && !page.blocked) {
-    final RegExpMatch? m = RegExp(
-            r'"mirrorurl"\s*:\s*"([^"]+)"', caseSensitive: false)
-        .firstMatch(page.body);
-    if (m != null) {
+    parseOcean(page.body, pageUrl, pageUrl);
+    for (final RegExpMatch m in RegExp(
+            r'"mirror_?url"\s*:\s*"([^"]+)"',
+            caseSensitive: false)
+        .allMatches(_unescape(page.body))) {
       final String mirror = (m.group(1) ?? '')
-          .replaceAll(r'\/', '/')
           .replaceAll(' ', '%20')
           .replaceAll('[', '%5B')
           .replaceAll(']', '%5D');
-      if (mirror.startsWith('http')) {
-        out.add(_hServer(source, pageUrl, 'HentaiOcean', '', 0,
-            pageUrl,
-            embedUrl: mirror));
+      final String abs = _abs(pageUrl, mirror);
+      if (abs.startsWith('http') && !mirrors.contains(abs)) {
+        mirrors.add(abs);
       }
     }
   }
-  if (slug.isNotEmpty) {
-    out.add(_hServer(source, pageUrl, 'HentaiOcean', '', 0,
-        pageUrl,
-        embedUrl: 'https://hentaiocean.com/embed/$slug'));
+  // Player pages to open for the file inside: every mirror
+  // first, then the site's own embed, then any iframe the
+  // detail page itself carried. Deduped, max 3 fetches.
+  final List<String> players = <String>[];
+  for (final String u in <String>[
+    ...mirrors,
+    if (slug.isNotEmpty) 'https://hentaiocean.com/embed/$slug',
+    ...embeds,
+  ]) {
+    if (!players.contains(u)) players.add(u);
   }
-  return out;
+  if (streams.isEmpty && players.isNotEmpty) {
+    final List<AdultFetchResult> legs = await Future.wait(
+        players.take(3).map((String e) =>
+            adultGet(e, timeoutSec: 8, referer: pageUrl)));
+    for (int i = 0; i < legs.length; i++) {
+      final AdultFetchResult leg = legs[i];
+      if (!leg.ok || leg.blocked) continue;
+      parseOcean(leg.body, leg.url, players[i]);
+    }
+  }
+  // JS-built player: one hidden render of the player page
+  // (the detail render only repeats the iframe), parsed the
+  // same strict way. Walled plain page still gets this leg.
+  if (streams.isEmpty) {
+    final String renderUrl =
+        players.isNotEmpty ? players.first : pageUrl;
+    final String? rendered = await nativeHiddenPage(renderUrl,
+        waitFor: 'video', timeoutSec: 12);
+    if (rendered != null && rendered.isNotEmpty) {
+      parseOcean(rendered, renderUrl, renderUrl);
+    }
+  }
+  streams.sort((String a, String b) =>
+      _qualityOf(b).compareTo(_qualityOf(a)));
+  final List<AdultServer> out = <AdultServer>[];
+  for (final String u in streams.take(4)) {
+    final String ref = refererOf[u] ?? pageUrl;
+    if (u.toLowerCase().contains('.m3u8')) {
+      out.addAll(await _hlsVariantServers(
+          source, pageUrl, 'HentaiOcean', u, ref));
+    } else {
+      out.add(_hServer(
+          source, pageUrl, 'HentaiOcean', u, _qualityOf(u), ref));
+    }
+  }
+  if (out.isNotEmpty) return out;
+  // Proven player page, file unreadable from here: ONE
+  // embed row yellow for the in-app resolver — never the
+  // old two dead rows, never green without probe proof.
+  if (players.isNotEmpty) {
+    return <AdultServer>[
+      _hServer(source, pageUrl, 'HentaiOcean', '', 0, pageUrl,
+          embedUrl: players.first),
+    ];
+  }
+  return <AdultServer>[];
+}
+
+/// TioHentai (phone 2026-12-30, Seikon no Aria "Stream
+/// not found"): no dedicated extractor existed, so the
+/// dispatch fell through to an empty list. Cards are series
+/// pages (/hentai/{slug}); the player lives on the episode
+/// page (/ver/{slug}). Same strict shape as MioHentai:
+/// real file only (m3u8/mp4), image/html asset never a
+/// server, player iframes fetched for the file inside,
+/// one hidden render last. Series page with no file of its
+/// own resolves its episode link (episode number if
+/// the card URL names one, else the lowest numbered episode)
+/// and parses that page the same way. Proven embed seats
+/// as one embed row yellow, green = probe only.
+/// Origin-only.
+Future<List<AdultServer>> _tioServers(
+    JavSource source, String pageUrl) async {
+  final List<String> streams = <String>[];
+  final List<String> embeds = <String>[];
+  final Set<String> seen = <String>{};
+  void parseTio(String body, String base) {
+    _whParse(body, base, streams, embeds, seen);
+    for (final RegExpMatch m in RegExp(
+            r'''(?:src|file|hls|stream|url)\s*:\s*["']([^"']+)["']|<(?:source|video)\b[^>]*(?:src|data-src)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(_unescape(body))) {
+      String u = _abs(base, m.group(1) ?? m.group(2) ?? '');
+      if (u.startsWith('//')) u = 'https:$u';
+      if (u.startsWith('http') &&
+          !_whAssetUrl(u) &&
+          !_isJunkStreamUrl(u) &&
+          !_isJunkServerHost(u) &&
+          !u.toLowerCase().contains('preview') &&
+          _streamRe.hasMatch(u) &&
+          seen.add(u)) {
+        streams.add(u);
+      }
+    }
+    if (streams.isEmpty) {
+      final String? direct = extractDirectStream(body, base);
+      if (direct != null &&
+          !_whAssetUrl(direct) &&
+          !direct.toLowerCase().contains('preview') &&
+          _streamRe.hasMatch(direct) &&
+          seen.add(direct)) {
+        streams.add(direct);
+      }
+    }
+  }
+
+  Future<void> parseEmbeds(String referer) async {
+    if (streams.isNotEmpty || embeds.isEmpty) return;
+    final List<String> legs0 = embeds.take(3).toList();
+    final List<AdultFetchResult> legs = await Future.wait(
+        legs0.map((String e) =>
+            adultGet(e, timeoutSec: 8, referer: referer)));
+    for (final AdultFetchResult leg in legs) {
+      if (!leg.ok || leg.blocked) continue;
+      parseTio(leg.body, leg.url);
+    }
+  }
+
+  String episodeUrl = pageUrl;
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (page.ok && !page.blocked) {
+    parseTio(page.body, pageUrl);
+    await parseEmbeds(pageUrl);
+    if (streams.isEmpty &&
+        (Uri.tryParse(pageUrl)?.path ?? '').contains('/hentai/')) {
+      // Series card: pick its episode page. URL episode
+      // number wins; else the lowest numbered /ver/ link
+      // (episode 1), never a related-series link.
+      final int wantEp = int.tryParse(RegExp(
+                  r'(?:episode|episodio|ep)\.?\s*(\d+)',
+                  caseSensitive: false)
+              .firstMatch(pageUrl)
+              ?.group(1) ??
+          '') ??
+          1;
+      String? best;
+      int bestDiff = 1 << 30;
+      for (final RegExpMatch m in RegExp(
+              r'''href=["']([^"']*/ver/[^"']+)["']''',
+              caseSensitive: false)
+          .allMatches(_unescape(page.body))) {
+        final String u = _abs(pageUrl, m.group(1) ?? '');
+        if (_hostOf(u) != 'tiohentai.com') continue;
+        final int ep = int.tryParse(
+                RegExp(r'-(\d+)(?:[/?#]|$)').firstMatch(u)?.group(1) ??
+                    '') ??
+            1;
+        final int diff = (ep - wantEp).abs();
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          best = u;
+        }
+      }
+      if (best != null) {
+        episodeUrl = best;
+        final AdultFetchResult epPage =
+            await adultGet(best, timeoutSec: 9, referer: pageUrl);
+        if (epPage.ok && !epPage.blocked) {
+          parseTio(epPage.body, best);
+          await parseEmbeds(best);
+        }
+      }
+    }
+  }
+  if (streams.isEmpty) {
+    final String? rendered = await nativeHiddenPage(episodeUrl,
+        waitFor: 'video', timeoutSec: 12);
+    if (rendered != null && rendered.isNotEmpty) {
+      parseTio(rendered, episodeUrl);
+      await parseEmbeds(episodeUrl);
+    }
+  }
+  streams.sort((String a, String b) =>
+      _qualityOf(b).compareTo(_qualityOf(a)));
+  final List<AdultServer> out = <AdultServer>[];
+  for (final String u in streams.take(4)) {
+    if (u.toLowerCase().contains('.m3u8')) {
+      out.addAll(await _hlsVariantServers(
+          source, pageUrl, 'TioHentai', u, episodeUrl));
+    } else {
+      out.add(_hServer(source, pageUrl, 'TioHentai', u,
+          _qualityOf(u), episodeUrl));
+    }
+  }
+  if (out.isNotEmpty) return out;
+  if (embeds.isNotEmpty) {
+    return <AdultServer>[
+      _hServer(source, pageUrl, 'TioHentai', '', 0, episodeUrl,
+          embedUrl: embeds.first),
+    ];
+  }
+  return <AdultServer>[];
+}
+
+
+/// XAnimePorn (phone 2026-12-30, Sare Tsuma wa Ubawaretai
+/// Episode 2 "Stream not found"): no dedicated extractor
+/// existed, so the dispatch fell through to an empty list.
+/// WP root-slug episode page; player is an iframe / server-tab
+/// embed (data-embed/data-player/data-src) or a config file.
+/// Same strict shape as MioHentai/TioHentai: real file only
+/// (m3u8/mp4), image/html asset never a server, player embeds
+/// fetched for the file inside (max 3), one hidden render
+/// last (also when the plain page is walled). Proven embed
+/// seats as one embed row yellow, green = probe only.
+/// Origin-only.
+Future<List<AdultServer>> _xanimeServers(
+    JavSource source, String pageUrl) async {
+  final List<String> streams = <String>[];
+  final List<String> embeds = <String>[];
+  final Set<String> seen = <String>{};
+  void addEmbed(String raw, String base) {
+    String u = _abs(base, raw.trim());
+    if (u.startsWith('//')) u = 'https:$u';
+    if (!u.startsWith('http') ||
+        _whAssetUrl(u) ||
+        isAdStreamUrl(u) ||
+        _isJunkServerHost(u) ||
+        RegExp(
+                r'ads|doubleclick|googlesyndication|facebook|twitter|/widgets/|popunder',
+                caseSensitive: false)
+            .hasMatch(u) ||
+        !seen.add('embed:$u')) {
+      return;
+    }
+    embeds.add(u);
+  }
+
+  void parseXanime(String body, String base) {
+    _whParse(body, base, streams, embeds, seen);
+    final String html = _unescape(body);
+    for (final RegExpMatch m in RegExp(
+            r'''(?:src|file|hls|stream|url)\s*:\s*["']([^"']+)["']|<(?:source|video)\b[^>]*(?:src|data-src)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      String u = _abs(base, m.group(1) ?? m.group(2) ?? '');
+      if (u.startsWith('//')) u = 'https:$u';
+      if (u.startsWith('http') &&
+          !_whAssetUrl(u) &&
+          !_isJunkStreamUrl(u) &&
+          !_isJunkServerHost(u) &&
+          !u.toLowerCase().contains('preview') &&
+          _streamRe.hasMatch(u) &&
+          seen.add(u)) {
+        streams.add(u);
+      }
+    }
+    // WP server tabs carry the player in data-* attrs, not
+    // always an iframe src.
+    for (final RegExpMatch m in RegExp(
+            r'''data-(?:embed|player|server|link|url)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      final String v = (m.group(1) ?? '').trim();
+      if (_streamRe.hasMatch(v)) {
+        String u = _abs(base, v);
+        if (u.startsWith('//')) u = 'https:$u';
+        if (!_whAssetUrl(u) &&
+            !_isJunkStreamUrl(u) &&
+            !u.toLowerCase().contains('preview') &&
+            seen.add(u)) {
+          streams.add(u);
+        }
+      } else if (v.startsWith('http') || v.startsWith('//')) {
+        addEmbed(v, base);
+      }
+    }
+    if (streams.isEmpty) {
+      final String? direct = extractDirectStream(body, base);
+      if (direct != null &&
+          !_whAssetUrl(direct) &&
+          !direct.toLowerCase().contains('preview') &&
+          _streamRe.hasMatch(direct) &&
+          seen.add(direct)) {
+        streams.add(direct);
+      }
+    }
+  }
+
+  Future<void> parseEmbeds(String referer) async {
+    if (streams.isNotEmpty || embeds.isEmpty) return;
+    final List<AdultFetchResult> legs = await Future.wait(
+        embeds.take(3).map((String e) =>
+            adultGet(e, timeoutSec: 8, referer: referer)));
+    for (final AdultFetchResult leg in legs) {
+      if (!leg.ok || leg.blocked) continue;
+      parseXanime(leg.body, leg.url);
+    }
+  }
+
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (page.ok && !page.blocked) {
+    parseXanime(page.body, pageUrl);
+    await parseEmbeds(pageUrl);
+  }
+  if (streams.isEmpty) {
+    final String? rendered = await nativeHiddenPage(pageUrl,
+        waitFor: 'video', timeoutSec: 12);
+    if (rendered != null && rendered.isNotEmpty) {
+      parseXanime(rendered, pageUrl);
+      await parseEmbeds(pageUrl);
+    }
+  }
+  streams.sort((String a, String b) =>
+      _qualityOf(b).compareTo(_qualityOf(a)));
+  final List<AdultServer> out = <AdultServer>[];
+  for (final String u in streams.take(4)) {
+    if (u.toLowerCase().contains('.m3u8')) {
+      out.addAll(await _hlsVariantServers(
+          source, pageUrl, 'XAnimePorn', u, pageUrl));
+    } else {
+      out.add(_hServer(source, pageUrl, 'XAnimePorn', u,
+          _qualityOf(u), pageUrl));
+    }
+  }
+  if (out.isNotEmpty) return out;
+  if (embeds.isNotEmpty) {
+    return <AdultServer>[
+      _hServer(source, pageUrl, 'XAnimePorn', '', 0, pageUrl,
+          embedUrl: embeds.first),
+    ];
+  }
+  return <AdultServer>[];
+}
+
+
+/// FreeHentaiStream (phone 2026-12-30, Upcoming Hentai
+/// January 2027): no dedicated extractor, generic scrape
+/// seated watch.freehentaistream.com/content/macontent
+/// player HTML as the stream -> PARSING_CONTAINER_
+/// UNSUPPORTED, and card poster blank. Strict shape like
+/// XAnimePorn: real file only (m3u8/mp4); /content/ player
+/// page is an embed to fetch/render, never a stream.
+/// Origin-only, green = probe only.
+Future<List<AdultServer>> _freeServers(
+    JavSource source, String pageUrl) async {
+  final List<String> streams = <String>[];
+  final List<String> embeds = <String>[];
+  final Set<String> seen = <String>{};
+  bool isContentPage(String u) =>
+      u.toLowerCase().contains('/content/');
+  void addEmbed(String raw, String base) {
+    String u = _abs(base, raw.trim());
+    if (u.startsWith('//')) u = 'https:$u';
+    if (!u.startsWith('http') ||
+        _whAssetUrl(u) ||
+        isAdStreamUrl(u) ||
+        _isJunkServerHost(u) ||
+        RegExp(
+                r'ads|doubleclick|googlesyndication|facebook|twitter|/widgets/|popunder',
+                caseSensitive: false)
+            .hasMatch(u) ||
+        !seen.add('embed:$u')) {
+      return;
+    }
+    embeds.add(u);
+  }
+
+  void parseFree(String body, String base) {
+    _whParse(body, base, streams, embeds, seen);
+    streams.removeWhere(isContentPage);
+    final String html = _unescape(body);
+    for (final RegExpMatch m in RegExp(
+            r'''(?:src|file|hls|stream|url)\s*:\s*["']([^"']+)["']|<(?:source|video)\b[^>]*(?:src|data-src)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      String u = _abs(base, m.group(1) ?? m.group(2) ?? '');
+      if (u.startsWith('//')) u = 'https:$u';
+      if (isContentPage(u)) {
+        addEmbed(u, base);
+        continue;
+      }
+      if (u.startsWith('http') &&
+          !_whAssetUrl(u) &&
+          !_isJunkStreamUrl(u) &&
+          !_isJunkServerHost(u) &&
+          !u.toLowerCase().contains('preview') &&
+          _streamRe.hasMatch(u) &&
+          seen.add(u)) {
+        streams.add(u);
+      }
+    }
+    for (final RegExpMatch m in RegExp(
+            r'''data-(?:embed|player|server|link|url)=["']([^"']+)["']|["']((?:https?:)?//[^"']*/content/[^"']*)["']''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      final String v = (m.group(1) ?? m.group(2) ?? '').trim();
+      if (v.isEmpty) continue;
+      if (_streamRe.hasMatch(v) && !isContentPage(v)) {
+        String u = _abs(base, v);
+        if (u.startsWith('//')) u = 'https:$u';
+        if (!_whAssetUrl(u) &&
+            !_isJunkStreamUrl(u) &&
+            !u.toLowerCase().contains('preview') &&
+            seen.add(u)) {
+          streams.add(u);
+        }
+      } else if (v.startsWith('http') || v.startsWith('//')) {
+        addEmbed(v, base);
+      }
+    }
+    if (streams.isEmpty) {
+      final String? direct = extractDirectStream(body, base);
+      if (direct != null &&
+          !isContentPage(direct) &&
+          !_whAssetUrl(direct) &&
+          !direct.toLowerCase().contains('preview') &&
+          _streamRe.hasMatch(direct) &&
+          seen.add(direct)) {
+        streams.add(direct);
+      }
+    }
+  }
+
+  Future<void> parseEmbeds(String referer) async {
+    if (streams.isNotEmpty || embeds.isEmpty) return;
+    final List<AdultFetchResult> legs = await Future.wait(
+        embeds.take(3).map((String e) =>
+            adultGet(e, timeoutSec: 8, referer: referer)));
+    for (final AdultFetchResult leg in legs) {
+      if (!leg.ok || leg.blocked) continue;
+      parseFree(leg.body, leg.url);
+    }
+    if (streams.isEmpty && embeds.isNotEmpty) {
+      final String? rendered = await nativeHiddenPage(embeds.first,
+          waitFor: 'video', timeoutSec: 12);
+      if (rendered != null && rendered.isNotEmpty) {
+        parseFree(rendered, embeds.first);
+      }
+    }
+  }
+
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (page.ok && !page.blocked) {
+    parseFree(page.body, pageUrl);
+    await parseEmbeds(pageUrl);
+  }
+  if (streams.isEmpty) {
+    final String? rendered = await nativeHiddenPage(pageUrl,
+        waitFor: 'video', timeoutSec: 12);
+    if (rendered != null && rendered.isNotEmpty) {
+      parseFree(rendered, pageUrl);
+      await parseEmbeds(pageUrl);
+    }
+  }
+  streams.removeWhere(isContentPage);
+  streams.sort((String a, String b) =>
+      _qualityOf(b).compareTo(_qualityOf(a)));
+  final List<AdultServer> out = <AdultServer>[];
+  for (final String u in streams.take(4)) {
+    if (u.toLowerCase().contains('.m3u8')) {
+      out.addAll(await _hlsVariantServers(
+          source, pageUrl, 'FreeHentaiStream', u, pageUrl));
+    } else {
+      out.add(_hServer(source, pageUrl, 'FreeHentaiStream', u,
+          _qualityOf(u), pageUrl));
+    }
+  }
+  if (out.isNotEmpty) return out;
+  if (embeds.isNotEmpty) {
+    return <AdultServer>[
+      _hServer(source, pageUrl, 'FreeHentaiStream', '', 0, pageUrl,
+          embedUrl: embeds.first),
+    ];
+  }
+  return <AdultServer>[];
 }
 
 /// Direct-stream detail pages (HenVids playlist.m3u8,
@@ -14158,6 +15289,828 @@ Future<List<AdultServer>> _hentaiDirectServers(JavSource source,
   ];
 }
 
+
+/// WatchHentai (phone 2026-12-30, Sakura Saku Chiru
+/// Hanabira Ep2): no dedicated extractor, so the generic
+/// data-src button scrape seated the theme's close-icon
+/// .../assets/img/x.svg as the only "stream" and the player
+/// died PARSING_CONTAINER_UNSUPPORTED. An image/svg/html
+/// asset is never a server here: parse the episode page
+/// (then its player iframe, then one hidden render) for a
+/// real file only; a proven player iframe with no readable
+/// file seats as an embed row for the in-app resolver,
+/// never as a stream. Origin-only, green = probe only.
+bool _whAssetUrl(String u) => RegExp(
+        r'\.(?:png|jpe?g|gif|webp|svg|ico|css|js|html?|php)(?:[/?#]|$)',
+        caseSensitive: false)
+    .hasMatch(u);
+
+void _whParse(String body, String pageUrl, List<String> streams,
+    List<String> embeds, Set<String> seen) {
+  final String html = _unescape(body);
+  void addStream(String raw) {
+    String u = raw.trim();
+    if (u.startsWith('//')) u = 'https:$u';
+    u = _abs(pageUrl, u);
+    if (!u.startsWith('http') ||
+        _whAssetUrl(u) ||
+        _isJunkStreamUrl(u) ||
+        _isJunkServerHost(u) ||
+        u.toLowerCase().contains('preview') ||
+        !_streamRe.hasMatch(u) ||
+        !seen.add(u)) {
+      return;
+    }
+    streams.add(u);
+  }
+
+  for (final RegExpMatch m in _streamRe.allMatches(html)) {
+    // .mp4 inside an image name (preview_480m.mp4.jpg).
+    final String after =
+        html.substring(m.end, (m.end + 5).clamp(0, html.length));
+    if (RegExp(r'^\.(?:jpg|jpeg|png|webp|gif|svg)',
+            caseSensitive: false)
+        .hasMatch(after)) {
+      continue;
+    }
+    addStream(m.group(0) ?? '');
+  }
+  // Player config shapes: "file"/"src"/"url": "..." and
+  // data-video-src style attrs.
+  for (final RegExpMatch m in RegExp(
+          r'''"(?:file|src|url|hls|stream)"\s*:\s*"([^"]+)"|data-(?:video-)?(?:src|url|file)=["']([^"']+)["']''',
+          caseSensitive: false)
+      .allMatches(html)) {
+    final String u = _abs(pageUrl, m.group(1) ?? m.group(2) ?? '');
+    if (_streamRe.hasMatch(u)) addStream(u);
+  }
+  // Base64-wrapped file URL (provider catalogue reports an
+  // obfuscated/XOR URL shape for this site; plain base64 of
+  // an http file is the readable half — decode, never guess).
+  for (final RegExpMatch m
+      in RegExp(r'[A-Za-z0-9+/=_-]{40,}').allMatches(html)) {
+    final String tok = m.group(0) ?? '';
+    try {
+      String norm = tok.replaceAll('-', '+').replaceAll('_', '/');
+      while (norm.length % 4 != 0) {
+        norm += '=';
+      }
+      final String dec =
+          utf8.decode(base64Decode(norm), allowMalformed: true);
+      if (dec.startsWith('http') && _streamRe.hasMatch(dec)) {
+        addStream(dec);
+      }
+    } catch (_) {
+      // Not base64 of a URL: chrome/hash, ignore.
+    }
+    if (streams.length >= 6) break;
+  }
+  for (final RegExpMatch m in _embedRe.allMatches(html)) {
+    final String u = _abs(pageUrl, m.group(1) ?? '');
+    if (!u.startsWith('http') ||
+        _whAssetUrl(u) ||
+        isAdStreamUrl(u) ||
+        _isJunkServerHost(u) ||
+        RegExp(
+                r'ads|doubleclick|googlesyndication|facebook|twitter|/widgets/|popunder',
+                caseSensitive: false)
+            .hasMatch(u) ||
+        !seen.add('embed:$u')) {
+      continue;
+    }
+    embeds.add(u);
+  }
+}
+
+Future<List<AdultServer>> _watchHentaiServers(
+    JavSource source, String pageUrl) async {
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (!page.ok || page.blocked) return <AdultServer>[];
+  final List<String> streams = <String>[];
+  final List<String> embeds = <String>[];
+  final Set<String> seen = <String>{};
+  _whParse(page.body, pageUrl, streams, embeds, seen);
+  // Player iframe(s): fetch the embed page itself for the
+  // file (max 3, parallel); landing HTML never seats.
+  if (streams.isEmpty && embeds.isNotEmpty) {
+    final List<AdultFetchResult> legs = await Future.wait(
+        embeds.take(3).map((String e) =>
+            adultGet(e, timeoutSec: 8, referer: pageUrl)));
+    for (final AdultFetchResult leg in legs) {
+      if (!leg.ok || leg.blocked) continue;
+      _whParse(leg.body, leg.url, streams, <String>[], seen);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(leg.body, leg.url);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  // JS-built player: one hidden render, parse that the same
+  // strict way. True wall renders nothing = honest empty,
+  // Verify stays upstream, no fake row.
+  if (streams.isEmpty) {
+    final String? rendered = await nativeHiddenPage(pageUrl,
+        waitFor: 'video', timeoutSec: 12);
+    if (rendered != null && rendered.isNotEmpty) {
+      _whParse(rendered, pageUrl, streams, embeds, seen);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(rendered, pageUrl);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  streams.sort((String a, String b) =>
+      _qualityOf(b).compareTo(_qualityOf(a)));
+  final List<AdultServer> out = <AdultServer>[];
+  for (final String u in streams.take(4)) {
+    if (u.toLowerCase().contains('.m3u8')) {
+      out.addAll(await _hlsVariantServers(
+          source, pageUrl, 'WatchHentai', u, pageUrl));
+    } else {
+      out.add(_hServer(source, pageUrl, 'WatchHentai', u,
+          _qualityOf(u), pageUrl));
+    }
+  }
+  if (out.isNotEmpty) return out;
+  // Proven player iframe, file unreadable from here: one
+  // embed row so the in-app resolver (hidden browser) gets
+  // its turn; yellow until probe proves it, never green.
+  if (embeds.isNotEmpty) {
+    return <AdultServer>[
+      _hServer(source, pageUrl, 'WatchHentai', '', 0, pageUrl,
+          embedUrl: embeds.first),
+    ];
+  }
+  return <AdultServer>[];
+}
+
+
+/// Oppai.stream (phone 2026-12-30, Boku dake no Hentai
+/// Kanojo Motto Ep1): no dedicated extractor, generic scrape
+/// found no stream ("Stream not found — Failed"). Same
+/// strict shape as WatchHentai: episode page, then player
+/// iframe(s), then one hidden render; real file only,
+/// image/html asset never a server, proven iframe seats as
+/// embed row yellow, green = probe only. Origin-only.
+Future<List<AdultServer>> _oppaiServers(
+    JavSource source, String pageUrl) async {
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (!page.ok || page.blocked) return <AdultServer>[];
+  final List<String> streams = <String>[];
+  final List<String> embeds = <String>[];
+  final Set<String> seen = <String>{};
+  _whParse(page.body, pageUrl, streams, embeds, seen);
+  if (streams.isEmpty && embeds.isNotEmpty) {
+    final List<AdultFetchResult> legs = await Future.wait(
+        embeds.take(3).map((String e) =>
+            adultGet(e, timeoutSec: 8, referer: pageUrl)));
+    for (final AdultFetchResult leg in legs) {
+      if (!leg.ok || leg.blocked) continue;
+      _whParse(leg.body, leg.url, streams, <String>[], seen);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(leg.body, leg.url);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  if (streams.isEmpty) {
+    final String? rendered = await nativeHiddenPage(pageUrl,
+        waitFor: 'video', timeoutSec: 12);
+    if (rendered != null && rendered.isNotEmpty) {
+      _whParse(rendered, pageUrl, streams, embeds, seen);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(rendered, pageUrl);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  streams.sort((String a, String b) =>
+      _qualityOf(b).compareTo(_qualityOf(a)));
+  final List<AdultServer> out = <AdultServer>[];
+  for (final String u in streams.take(4)) {
+    if (u.toLowerCase().contains('.m3u8')) {
+      out.addAll(await _hlsVariantServers(
+          source, pageUrl, 'Oppai.stream', u, pageUrl));
+    } else {
+      out.add(_hServer(source, pageUrl, 'Oppai.stream', u,
+          _qualityOf(u), pageUrl));
+    }
+  }
+  if (out.isNotEmpty) return out;
+  if (embeds.isNotEmpty) {
+    return <AdultServer>[
+      _hServer(source, pageUrl, 'Oppai.stream', '', 0, pageUrl,
+          embedUrl: embeds.first),
+    ];
+  }
+  return <AdultServer>[];
+}
+
+/// HentaiCity (phone 2026-12-30, bogus "Mature
+/// Popular.html" card, poster blank, Stream not found): no
+/// dedicated extractor, and the category page it opened has
+/// no player of its own. Real video pages
+/// (/video/<slug>-<id>.html, Fluid Player) carry the file in
+/// the player config (src/file, single-quoted JS) or a
+/// <source> tag; parse that strict (real file only,
+/// image/html asset never a server), then player iframe,
+/// then one hidden render. A non-video page (category/list)
+/// returns honest empty here and in _resolveServersPage —
+/// related-list streams are another video, never this one.
+/// Proven iframe seats embed row yellow, green = probe only.
+/// Origin-only.
+Future<List<AdultServer>> _hentaiCityServers(
+    JavSource source, String pageUrl) async {
+  final String path = Uri.tryParse(pageUrl)?.path ?? '';
+  if (!RegExp(r'^/video/[^/?#]*-[^/?#]+$').hasMatch(path)) {
+    return <AdultServer>[];
+  }
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (!page.ok || page.blocked) return <AdultServer>[];
+  final List<String> streams = <String>[];
+  final List<String> embeds = <String>[];
+  final Set<String> seen = <String>{};
+  void parseCity(String body, String base) {
+    _whParse(body, base, streams, embeds, seen);
+    // Fluid Player config: src: '...mp4' / file: "...m3u8"
+    // (unquoted key, either quote) and <source src=...>.
+    for (final RegExpMatch m in RegExp(
+            r'''(?:src|file|hls|stream)\s*:\s*["']([^"']+)["']|<source\b[^>]*(?:src|data-src)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(_unescape(body))) {
+      String u = _abs(base, m.group(1) ?? m.group(2) ?? '');
+      if (u.startsWith('//')) u = 'https:$u';
+      if (u.startsWith('http') &&
+          !_whAssetUrl(u) &&
+          !u.toLowerCase().contains('preview') &&
+          _streamRe.hasMatch(u) &&
+          seen.add(u)) {
+        streams.add(u);
+      }
+    }
+  }
+
+  parseCity(page.body, pageUrl);
+  if (streams.isEmpty && embeds.isNotEmpty) {
+    final List<AdultFetchResult> legs = await Future.wait(
+        embeds.take(3).map((String e) =>
+            adultGet(e, timeoutSec: 8, referer: pageUrl)));
+    for (final AdultFetchResult leg in legs) {
+      if (!leg.ok || leg.blocked) continue;
+      parseCity(leg.body, leg.url);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(leg.body, leg.url);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  if (streams.isEmpty) {
+    final String? rendered = await nativeHiddenPage(pageUrl,
+        waitFor: 'video', timeoutSec: 12);
+    if (rendered != null && rendered.isNotEmpty) {
+      parseCity(rendered, pageUrl);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(rendered, pageUrl);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  streams.sort((String a, String b) =>
+      _qualityOf(b).compareTo(_qualityOf(a)));
+  final List<AdultServer> out = <AdultServer>[];
+  for (final String u in streams.take(4)) {
+    if (u.toLowerCase().contains('.m3u8')) {
+      out.addAll(await _hlsVariantServers(
+          source, pageUrl, 'HentaiCity', u, pageUrl));
+    } else {
+      out.add(_hServer(source, pageUrl, 'HentaiCity', u,
+          _qualityOf(u), pageUrl));
+    }
+  }
+  if (out.isNotEmpty) return out;
+  if (embeds.isNotEmpty) {
+    return <AdultServer>[
+      _hServer(source, pageUrl, 'HentaiCity', '', 0, pageUrl,
+          embedUrl: embeds.first),
+    ];
+  }
+  return <AdultServer>[];
+}
+
+
+/// MuchoHentai (phone 2026-12-30, poster + video both
+/// missing, bogus "Genre List" card): no dedicated
+/// extractor, generic scrape found no stream. Same strict
+/// shape as Oppai/WatchHentai: episode page, then player
+/// iframe(s), then one hidden render; real file only,
+/// image/html asset never a server, proven iframe seats
+/// as embed row yellow, green = probe only. A chrome page
+/// (genre/category list) returns honest empty — related
+/// streams are another video, never this one. Origin-only.
+Future<List<AdultServer>> _muchoServers(
+    JavSource source, String pageUrl) async {
+  if (_hentaiChromePath(Uri.tryParse(pageUrl)?.path ?? '')) {
+    return <AdultServer>[];
+  }
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (!page.ok || page.blocked) return <AdultServer>[];
+  final List<String> streams = <String>[];
+  final List<String> embeds = <String>[];
+  final Set<String> seen = <String>{};
+  void parseMucho(String body, String base) {
+    _whParse(body, base, streams, embeds, seen);
+    // Player config (unquoted key, either quote) + <source>.
+    for (final RegExpMatch m in RegExp(
+            r'''(?:src|file|hls|stream)\s*:\s*["']([^"']+)["']|<source\b[^>]*(?:src|data-src)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(_unescape(body))) {
+      String u = _abs(base, m.group(1) ?? m.group(2) ?? '');
+      if (u.startsWith('//')) u = 'https:$u';
+      if (u.startsWith('http') &&
+          !_whAssetUrl(u) &&
+          !u.toLowerCase().contains('preview') &&
+          _streamRe.hasMatch(u) &&
+          seen.add(u)) {
+        streams.add(u);
+      }
+    }
+  }
+
+  parseMucho(page.body, pageUrl);
+  if (streams.isEmpty && embeds.isNotEmpty) {
+    final List<AdultFetchResult> legs = await Future.wait(
+        embeds.take(3).map((String e) =>
+            adultGet(e, timeoutSec: 8, referer: pageUrl)));
+    for (final AdultFetchResult leg in legs) {
+      if (!leg.ok || leg.blocked) continue;
+      parseMucho(leg.body, leg.url);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(leg.body, leg.url);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  if (streams.isEmpty) {
+    final String? rendered = await nativeHiddenPage(pageUrl,
+        waitFor: 'video', timeoutSec: 12);
+    if (rendered != null && rendered.isNotEmpty) {
+      parseMucho(rendered, pageUrl);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(rendered, pageUrl);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  streams.sort((String a, String b) =>
+      _qualityOf(b).compareTo(_qualityOf(a)));
+  final List<AdultServer> out = <AdultServer>[];
+  for (final String u in streams.take(4)) {
+    if (u.toLowerCase().contains('.m3u8')) {
+      out.addAll(await _hlsVariantServers(
+          source, pageUrl, 'MuchoHentai', u, pageUrl));
+    } else {
+      out.add(_hServer(source, pageUrl, 'MuchoHentai', u,
+          _qualityOf(u), pageUrl));
+    }
+  }
+  if (out.isNotEmpty) return out;
+  if (embeds.isNotEmpty) {
+    return <AdultServer>[
+      _hServer(source, pageUrl, 'MuchoHentai', '', 0, pageUrl,
+          embedUrl: embeds.first),
+    ];
+  }
+  return <AdultServer>[];
+}
+
+
+/// Ohentai chrome card (phone 2026-12-30): category/nav
+/// page seated as a video card ("3D Hentai Videos",
+/// /3d-hentai-videos/) — no player of its own, so poster
+/// was a category image and stream was not found.
+bool _ohentaiChromeCard(String url, String title) {
+  final String path =
+      (Uri.tryParse(url)?.path ?? '').toLowerCase();
+  if (_hentaiChromePath(path)) return true;
+  final List<String> segs =
+      path.split('/').where((String e) => e.isNotEmpty).toList();
+  final String last = segs.isEmpty ? '' : segs.last;
+  if (last == '3d-hentai-videos' ||
+      last == 'hentai-videos' ||
+      last == '3d-hentai') {
+    return true;
+  }
+  final String t = title.trim().toLowerCase();
+  return t == '3d hentai videos' || t == 'hentai videos';
+}
+
+/// Ohentai (phone 2026-12-30, stream not found): no
+/// dedicated extractor, generic scrape found no stream.
+/// Same strict shape as MuchoHentai/Oppai: episode page,
+/// then player iframe(s), then one hidden render; real
+/// file only, image/html asset never a server, proven
+/// iframe seats as embed row yellow, green = probe only.
+/// A chrome/category page returns honest empty — related
+/// streams are another video, never this one. Origin-only.
+Future<List<AdultServer>> _ohentaiServers(
+    JavSource source, String pageUrl) async {
+  if (_ohentaiChromeCard(pageUrl, '')) {
+    return <AdultServer>[];
+  }
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (!page.ok || page.blocked) return <AdultServer>[];
+  final List<String> streams = <String>[];
+  final List<String> embeds = <String>[];
+  final Set<String> seen = <String>{};
+  void parseOhentai(String body, String base) {
+    _whParse(body, base, streams, embeds, seen);
+    for (final RegExpMatch m in RegExp(
+            r'''(?:src|file|hls|stream)\s*:\s*["']([^"']+)["']|<source\b[^>]*(?:src|data-src)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(_unescape(body))) {
+      String u = _abs(base, m.group(1) ?? m.group(2) ?? '');
+      if (u.startsWith('//')) u = 'https:$u';
+      if (u.startsWith('http') &&
+          !_whAssetUrl(u) &&
+          !u.toLowerCase().contains('preview') &&
+          _streamRe.hasMatch(u) &&
+          seen.add(u)) {
+        streams.add(u);
+      }
+    }
+  }
+
+  parseOhentai(page.body, pageUrl);
+  if (streams.isEmpty && embeds.isNotEmpty) {
+    final List<AdultFetchResult> legs = await Future.wait(
+        embeds.take(3).map((String e) =>
+            adultGet(e, timeoutSec: 8, referer: pageUrl)));
+    for (final AdultFetchResult leg in legs) {
+      if (!leg.ok || leg.blocked) continue;
+      parseOhentai(leg.body, leg.url);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(leg.body, leg.url);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  if (streams.isEmpty) {
+    final String? rendered = await nativeHiddenPage(pageUrl,
+        waitFor: 'video', timeoutSec: 12);
+    if (rendered != null && rendered.isNotEmpty) {
+      parseOhentai(rendered, pageUrl);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(rendered, pageUrl);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  streams.sort((String a, String b) =>
+      _qualityOf(b).compareTo(_qualityOf(a)));
+  final List<AdultServer> out = <AdultServer>[];
+  for (final String u in streams.take(4)) {
+    if (u.toLowerCase().contains('.m3u8')) {
+      out.addAll(await _hlsVariantServers(
+          source, pageUrl, 'Ohentai', u, pageUrl));
+    } else {
+      out.add(_hServer(source, pageUrl, 'Ohentai', u,
+          _qualityOf(u), pageUrl));
+    }
+  }
+  if (out.isNotEmpty) return out;
+  if (embeds.isNotEmpty) {
+    return <AdultServer>[
+      _hServer(source, pageUrl, 'Ohentai', '', 0, pageUrl,
+          embedUrl: embeds.first),
+    ];
+  }
+  return <AdultServer>[];
+}
+
+
+/// HentaiFreak chrome card (phone 2026-12-30): footer/legal
+/// page seated as a video card ("Safety & Compliance") —
+/// no player of its own, so poster was blank and stream
+/// was not found. Legal/nav slugs and titles never seat.
+bool _hentaifreakChromeCard(String url, String title) {
+  final String path =
+      (Uri.tryParse(url)?.path ?? '').toLowerCase();
+  if (_hentaiChromePath(path)) return true;
+  final List<String> segs =
+      path.split('/').where((String e) => e.isNotEmpty).toList();
+  final String last = segs.isEmpty ? '' : segs.last;
+  const Set<String> legal = <String>{
+    'safety', 'compliance', 'safety-compliance',
+    'safety-and-compliance', 'privacy', 'privacy-policy',
+    'terms', 'terms-of-service', 'terms-and-conditions',
+    'disclaimer', 'cookie-policy', 'cookies', '2257',
+    'usc-2257', 'record-keeping', 'content-removal',
+    'removal', 'report', 'abuse', 'rules', 'guidelines',
+  };
+  if (legal.contains(last)) return true;
+  final String t = title
+      .trim()
+      .toLowerCase()
+      .replaceAll('&amp;', '&')
+      .replaceAll(RegExp(r'\s+'), ' ');
+  return t == 'safety & compliance' ||
+      t == 'safety and compliance' ||
+      t == 'privacy policy' ||
+      t == 'terms of service' ||
+      t == 'terms and conditions' ||
+      t == 'disclaimer' ||
+      t == 'cookie policy';
+}
+
+/// HentaiFreak (phone 2026-12-30, poster + video both
+/// missing, bogus "Safety & Compliance" card): no
+/// dedicated extractor, generic scrape found no stream,
+/// and the site is Cloudflare-walled from the VM
+/// (Verify-only seat). Same strict shape as
+/// HentaiWorld: episode page (relative src/file config
+/// + <source>/<video> included, preview/related rows
+/// rejected), then player iframe(s), then one hidden
+/// render — the render also runs when the plain page
+/// is walled. Real file only, image/html asset never
+/// a server, proven iframe seats as embed row yellow,
+/// green = probe only. A legal/chrome page returns
+/// honest empty — related streams are another video,
+/// never this one. Origin-only.
+Future<List<AdultServer>> _hentaifreakServers(
+    JavSource source, String pageUrl) async {
+  if (_hentaifreakChromeCard(pageUrl, '')) {
+    return <AdultServer>[];
+  }
+  final List<String> streams = <String>[];
+  final List<String> embeds = <String>[];
+  final Set<String> seen = <String>{};
+  void parseFreak(String body, String base) {
+    _whParse(body, base, streams, embeds, seen);
+    for (final RegExpMatch m in RegExp(
+            r'''(?:src|file|hls|stream|url)\s*:\s*["']([^"']+)["']|<(?:source|video)\b[^>]*(?:src|data-src)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(_unescape(body))) {
+      String u = _abs(base, m.group(1) ?? m.group(2) ?? '');
+      if (u.startsWith('//')) u = 'https:$u';
+      if (u.startsWith('http') &&
+          !_whAssetUrl(u) &&
+          !_isJunkStreamUrl(u) &&
+          !u.toLowerCase().contains('preview') &&
+          _streamRe.hasMatch(u) &&
+          seen.add(u)) {
+        streams.add(u);
+      }
+    }
+  }
+
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (page.ok && !page.blocked) parseFreak(page.body, pageUrl);
+  if (streams.isEmpty && embeds.isNotEmpty) {
+    final List<AdultFetchResult> legs = await Future.wait(
+        embeds.take(3).map((String e) =>
+            adultGet(e, timeoutSec: 8, referer: pageUrl)));
+    for (final AdultFetchResult leg in legs) {
+      if (!leg.ok || leg.blocked) continue;
+      parseFreak(leg.body, leg.url);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(leg.body, leg.url);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            !direct.toLowerCase().contains('preview') &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  if (streams.isEmpty) {
+    final String? rendered = await nativeHiddenPage(pageUrl,
+        waitFor: 'video', timeoutSec: 12);
+    if (rendered != null && rendered.isNotEmpty) {
+      parseFreak(rendered, pageUrl);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(rendered, pageUrl);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            !direct.toLowerCase().contains('preview') &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  streams.sort((String a, String b) =>
+      _qualityOf(b).compareTo(_qualityOf(a)));
+  final List<AdultServer> out = <AdultServer>[];
+  for (final String u in streams.take(4)) {
+    if (u.toLowerCase().contains('.m3u8')) {
+      out.addAll(await _hlsVariantServers(
+          source, pageUrl, 'HentaiFreak', u, pageUrl));
+    } else {
+      out.add(_hServer(source, pageUrl, 'HentaiFreak', u,
+          _qualityOf(u), pageUrl));
+    }
+  }
+  if (out.isNotEmpty) return out;
+  if (embeds.isNotEmpty) {
+    return <AdultServer>[
+      _hServer(source, pageUrl, 'HentaiFreak', '', 0, pageUrl,
+          embedUrl: embeds.first),
+    ];
+  }
+  return <AdultServer>[];
+}
+
+/// HentaiWorld.tv (phone 2026-12-30: poster + video
+/// আসেনি): the shared direct extractor only read an
+/// unblocked plain page and only absolute stream URLs,
+/// so a walled/JS player, a relative config file or a
+/// player iframe all seated nothing. Own file only:
+/// episode page (relative src/file config + <source>
+/// included, preview.mp4 related rows rejected,
+/// slug-carrying / video.mp4 player file preferred),
+/// then player iframe(s), then one hidden render —
+/// the render also runs when the plain page is walled.
+/// Image/html asset never a server; proven iframe with
+/// no readable file seats embed row yellow, green =
+/// probe only. Origin-only.
+Future<List<AdultServer>> _hentaiWorldServers(
+    JavSource source, String pageUrl) async {
+  final List<String> segs = (Uri.tryParse(pageUrl)?.pathSegments ??
+          const <String>[])
+      .where((String e) => e.isNotEmpty)
+      .toList();
+  final String slug = segs.isEmpty ? '' : segs.last.toLowerCase();
+  final List<String> streams = <String>[];
+  final List<String> embeds = <String>[];
+  final Set<String> seen = <String>{};
+  void parseWorld(String body, String base) {
+    _whParse(body, base, streams, embeds, seen);
+    for (final RegExpMatch m in RegExp(
+            r'''(?:src|file|hls|stream|url)\s*:\s*["']([^"']+)["']|<(?:source|video)\b[^>]*(?:src|data-src)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(_unescape(body))) {
+      String u = _abs(base, m.group(1) ?? m.group(2) ?? '');
+      if (u.startsWith('//')) u = 'https:$u';
+      if (u.startsWith('http') &&
+          !_whAssetUrl(u) &&
+          !_isJunkStreamUrl(u) &&
+          !u.toLowerCase().contains('preview') &&
+          _streamRe.hasMatch(u) &&
+          seen.add(u)) {
+        streams.add(u);
+      }
+    }
+  }
+
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (page.ok && !page.blocked) parseWorld(page.body, pageUrl);
+  if (streams.isEmpty && embeds.isNotEmpty) {
+    final List<AdultFetchResult> legs = await Future.wait(
+        embeds.take(3).map((String e) =>
+            adultGet(e, timeoutSec: 8, referer: pageUrl)));
+    for (final AdultFetchResult leg in legs) {
+      if (!leg.ok || leg.blocked) continue;
+      parseWorld(leg.body, leg.url);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(leg.body, leg.url);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            !direct.toLowerCase().contains('preview') &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  if (streams.isEmpty) {
+    final String? rendered = await nativeHiddenPage(pageUrl,
+        waitFor: 'video', timeoutSec: 12);
+    if (rendered != null && rendered.isNotEmpty) {
+      parseWorld(rendered, pageUrl);
+      if (streams.isEmpty) {
+        final String? direct =
+            extractDirectStream(rendered, pageUrl);
+        if (direct != null &&
+            !_whAssetUrl(direct) &&
+            !direct.toLowerCase().contains('preview') &&
+            _streamRe.hasMatch(direct) &&
+            seen.add(direct)) {
+          streams.add(direct);
+        }
+      }
+    }
+  }
+  // Own player file first: slug-carrying stream, then a
+  // plain video.mp4/master file, then quality. Related
+  // preview rows were already rejected in parse.
+  int score(String u) {
+    final String low = u.toLowerCase();
+    int v = _qualityOf(u);
+    if (slug.isNotEmpty && low.contains(slug)) v += 100000;
+    if (low.contains('/video.mp4') ||
+        low.contains('master.m3u8') ||
+        low.contains('playlist.m3u8')) {
+      v += 10000;
+    }
+    return v;
+  }
+
+  streams.sort((String a, String b) => score(b).compareTo(score(a)));
+  final List<AdultServer> out = <AdultServer>[];
+  for (final String u in streams.take(4)) {
+    if (u.toLowerCase().contains('.m3u8')) {
+      out.addAll(await _hlsVariantServers(
+          source, pageUrl, 'HentaiWorld', u, pageUrl));
+    } else {
+      out.add(_hServer(source, pageUrl, 'HentaiWorld', u,
+          _qualityOf(u), pageUrl));
+    }
+  }
+  if (out.isNotEmpty) return out;
+  if (embeds.isNotEmpty) {
+    return <AdultServer>[
+      _hServer(source, pageUrl, 'HentaiWorld', '', 0, pageUrl,
+          embedUrl: embeds.first),
+    ];
+  }
+  return <AdultServer>[];
+}
+
+
 /// Site-specific hentai extraction; empty = generic scrape +
 /// hidden render in _resolveServersPage decides.
 Future<List<AdultServer>> _hentaiServers(
@@ -14180,6 +16133,17 @@ Future<List<AdultServer>> _hentaiServers(
         host == 'animeidhentai.com') {
       return await _nhplayerSiteServers(source, pageUrl);
     }
+    if (source.site == 'watchhentai' ||
+        host == 'watchhentai.net') {
+      return await _watchHentaiServers(source, pageUrl);
+    }
+    if (source.site == 'oppaistream' || host == 'oppai.stream') {
+      return await _oppaiServers(source, pageUrl);
+    }
+    if (source.site == 'hentaicity' ||
+        host == 'hentaicity.com') {
+      return await _hentaiCityServers(source, pageUrl);
+    }
     if (source.site == 'hstream' || host == 'hstream.moe') {
       return await _hstreamServers(source, pageUrl);
     }
@@ -14196,12 +16160,34 @@ Future<List<AdultServer>> _hentaiServers(
     if (source.site == 'iku' || host == 'iku.gg') {
       return await _ikuServers(source, pageUrl);
     }
+    if (source.site == 'muchohentai' ||
+        host == 'muchohentai.com') {
+      return await _muchoServers(source, pageUrl);
+    }
+    if (source.site == 'ohentai' || host == 'ohentai.org') {
+      return await _ohentaiServers(source, pageUrl);
+    }
+    if (source.site == 'hentaifreak' ||
+        host == 'hentaifreak.org') {
+      return await _hentaifreakServers(source, pageUrl);
+    }
     if (source.site == 'miohentai' || host == 'miohentai.com') {
       return await _mioServers(source, pageUrl);
     }
     if (source.site == 'hentaiocean' ||
         host == 'hentaiocean.com') {
       return await _oceanServers(source, pageUrl);
+    }
+    if (source.site == 'tiohentai' || host == 'tiohentai.com') {
+      return await _tioServers(source, pageUrl);
+    }
+    if (source.site == 'xanimeporn' || host == 'xanimeporn.com') {
+      return await _xanimeServers(source, pageUrl);
+    }
+    if (source.site == 'freehentaistream' ||
+        host == 'watch.freehentaistream.com' ||
+        host == 'freehentaistream.com') {
+      return await _freeServers(source, pageUrl);
     }
     if (source.site == 'henvids' || host == 'henvids.com') {
       return await _hentaiDirectServers(source, pageUrl, 'HenVids');
@@ -14212,8 +16198,7 @@ Future<List<AdultServer>> _hentaiServers(
     }
     if (source.site == 'hentaiworld' ||
         host == 'hentaiworld.tv') {
-      return await _hentaiDirectServers(
-          source, pageUrl, 'HentaiWorld');
+      return await _hentaiWorldServers(source, pageUrl);
     }
   } catch (e) {
     if (kDebugMode) debugPrint('hentai extractor failed: $e');
@@ -14312,6 +16297,50 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
           // small.jpg) must never reach Source/queue from any
           // scrape path, not only the button loop fixed below.
           !(s.site == 'sxyprn' &&
+              RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
+                      caseSensitive: false)
+                  .hasMatch(s.playUrl)) &&
+          // WatchHentai belt (phone 2026-12-30): theme
+          // x.svg seated as the only stream; an image row
+          // from this site is chrome, never a server, on
+          // any scrape path incl. generic fallback.
+          !(s.site == 'oppaistream' &&
+              RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
+                      caseSensitive: false)
+                  .hasMatch(s.playUrl)) &&
+          !(s.site == 'watchhentai' &&
+              RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
+                      caseSensitive: false)
+                  .hasMatch(s.playUrl)) &&
+          !(s.site == 'hentaicity' &&
+              RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
+                      caseSensitive: false)
+                  .hasMatch(s.playUrl)) &&
+          !(s.site == 'muchohentai' &&
+              RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
+                      caseSensitive: false)
+                  .hasMatch(s.playUrl)) &&
+          !(s.site == 'ohentai' &&
+              RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
+                      caseSensitive: false)
+                  .hasMatch(s.playUrl)) &&
+          !(s.site == 'hentaiworld' &&
+              RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
+                      caseSensitive: false)
+                  .hasMatch(s.playUrl)) &&
+          !(s.site == 'xanimeporn' &&
+              RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
+                      caseSensitive: false)
+                  .hasMatch(s.playUrl)) &&
+          // FreeHentaiStream belt (phone 2026-12-30):
+          // /content/macontent player HTML seated as stream
+          // -> PARSING_CONTAINER_UNSUPPORTED; image/html/
+          // content page is never a server on any path.
+          !(s.site == 'freehentaistream' &&
+              RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico|html?)(?:[/?#]|$)|/content/',
+                      caseSensitive: false)
+                  .hasMatch(s.playUrl)) &&
+          !(s.site == 'hentaifreak' &&
               RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
                       caseSensitive: false)
                   .hasMatch(s.playUrl)) &&
@@ -15948,6 +17977,37 @@ Future<List<AdultServer>> _resolveServersPage(
     final List<AdultServer> hs =
         await _hentaiServers(source, pageUrl);
     if (hs.isNotEmpty) return hs;
+  }
+  // HentaiCity category/list page (bogus card seated before
+  // the shape fix, phone 2026-12-30): generic scrape would
+  // seat a related video's stream as this card's — honest
+  // empty instead. Real /video/ pages keep generic fallback.
+  if (source.site == 'hentaicity' &&
+      !RegExp(r'^/video/[^/?#]*-[^/?#]+$')
+          .hasMatch(Uri.tryParse(pageUrl)?.path ?? '')) {
+    return out;
+  }
+  // MuchoHentai chrome page (Genre List bogus card seated
+  // before the belt, phone 2026-12-30): generic scrape
+  // would seat a related video's stream — honest empty.
+  if (source.site == 'muchohentai' &&
+      _hentaiChromePath(Uri.tryParse(pageUrl)?.path ?? '')) {
+    return out;
+  }
+  // Ohentai category page (bogus "3D Hentai Videos" card
+  // seated before the belt, phone 2026-12-30): generic
+  // scrape would seat a related video's stream — honest
+  // empty instead.
+  if (source.site == 'ohentai' && _ohentaiChromeCard(pageUrl, '')) {
+    return out;
+  }
+  // HentaiFreak legal page (bogus "Safety & Compliance"
+  // card seated before the belt, phone 2026-12-30):
+  // generic scrape would seat a related video's stream
+  // as this card's — honest empty instead.
+  if (source.site == 'hentaifreak' &&
+      _hentaifreakChromeCard(pageUrl, '')) {
+    return out;
   }
   // 7 s: raceResolve caps each source at 9 s, a 14 s page fetch
   // was always abandoned mid-flight and its mirror never tried.
@@ -19643,7 +21703,22 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   // shell and give the render the slot instead.
   final bool bjpVideplay = server.site == 'bestjavporn' &&
       _hostOf(embed).contains('videplay');
-  String? direct = (ggVidaraSlowFail || bjpVideplay)
+  // AnimeIDHentai + Hentai.tv + HentaiStream + UncensoredHentai only (phone
+  // Gals Fiction / Futanari Jinja Ep2 2026-12-30): nhplayer /v/{id}/
+  // embed is a JS proof-of-work player shell.
+  // isLandingEmbedUrl does not know /v/ (not /e|embed|player|
+  // watch), so the hidden render below never ran, the row stayed
+  // embed-only, and the mini queue seated the embed HTML itself
+  // -> ExoPlayer PARSING_CONTAINER_UNSUPPORTED. Plain fetch of
+  // the shell carries no file either; skip it and give the
+  // render (real WebView, solves the PoW like the website) the
+  // probe slot. Other nhplayer sites untouched this round.
+  final bool animeIdNh = (server.site == 'animeidhentai' ||
+          server.site == 'hentaitv' ||
+          server.site == 'hentaistream' ||
+          server.site == 'uncensoredhentai') &&
+      _hostOf(embed) == 'nhplayer.com';
+  String? direct = (ggVidaraSlowFail || bjpVideplay || animeIdNh)
       ? null
       : await fromPage(embed, ref, 0);
   // JS-built embed players (xMovies dood/mixdrop/streamtape played
@@ -19654,7 +21729,9 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   // stayed yellow forever and the queue seated its HTML.
   if (direct == null &&
       !embedDead &&
-      (isLandingEmbedUrl(embed) || embed.contains('/searcho/'))) {
+      (isLandingEmbedUrl(embed) ||
+          embed.contains('/searcho/') ||
+          animeIdNh)) {
     // BJP videplay (live HOMA-147 embed 2026-12-26): raw
     // HTML already contains #sp-player (empty, display:none)
     // and every server name, so waitFor 'sp-player' matched
@@ -19748,11 +21825,16 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
         // Non-BJP only here (BJP went through bjpGatedRender
         // above with the same waitFor/initJs): GIGA/JavMost/
         // western timing unchanged, 10 s, no initJs.
+        // AnimeID/Hentai.tv/HentaiStream/UncensoredHentai nhplayer: shell has 'video' before
+        // the PoW finishes; wait for the file itself, longer
+        // cap (plain fetch was skipped, 16 s fits the 25 s slot).
         waitFor: (server.site == 'javgiga' &&
                 _hostOf(embed) == 'javplayers.com')
             ? 'master.txt'
-            : 'video',
-        timeoutSec: 10);
+            : animeIdNh
+                ? '.mp4'
+                : 'video',
+        timeoutSec: animeIdNh ? 16 : 10);
     if (rendered != null && rendered.isNotEmpty) {
       direct = server.site == 'xmovies' &&
               _hostOf(embed).contains('streamtape')
@@ -19762,6 +21844,24 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
       if (direct != null &&
           (isLandingEmbedUrl(direct) || _isJunkStreamUrl(direct))) {
         direct = null;
+      }
+      // AnimeID/Hentai.tv/HentaiStream/UncensoredHentai nhplayer DOM: PoW-built <video>
+      // file may sit in a JS string extractDirectStream does
+      // not key on; scan plain stream URLs, preview/junk out,
+      // green still probe-only.
+      if (direct == null && animeIdNh) {
+        for (final RegExpMatch m
+            in _streamRe.allMatches(rendered.replaceAll(r'\/', '/'))) {
+          String u = m.group(0) ?? '';
+          if (u.startsWith('//')) u = 'https:$u';
+          if (_isJunkStreamUrl(u) ||
+              isAdStreamUrl(u) ||
+              u.toLowerCase().contains('preview')) {
+            continue;
+          }
+          direct = u;
+          break;
+        }
       }
       // GIGA only: rendered javplayers DOM carries the HLS
       // playlist as <video src=".../cdn/hls/.../master.txt">
@@ -20385,7 +22485,11 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
           (s.site == 'javgiga' ||
               s.site == 'bestjavporn' ||
               s.site == 'javmost' ||
-              s.site == 'javgg')) {
+              s.site == 'javgg' ||
+              s.site == 'animeidhentai' ||
+              s.site == 'hentaitv' ||
+              s.site == 'hentaistream' ||
+              s.site == 'uncensoredhentai')) {
         unawaited(resolving.then((_) async {
           if (s.streamUrl.isEmpty || onServer == null) return;
           if (s.status < 0) s.status = 1;
