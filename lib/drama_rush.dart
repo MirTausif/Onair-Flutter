@@ -428,12 +428,12 @@ class _DramaRushSectionState extends State<DramaRushSection> {
         if (_tag.isEmpty || items[i].tags.contains(_tag)) i,
     ];
     final cols = (MediaQuery.sizeOf(context).width / 115).round().clamp(3, 8);
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      const SizedBox(height: 12),
-      SingleChildScrollView(
+    return SliverMainAxisGroup(slivers: [
+      const SliverToBoxAdapter(child: SizedBox(height: 12)),
+      SliverToBoxAdapter(
+          child: SingleChildScrollView(
         controller: _chipScroll,
         scrollDirection: Axis.horizontal,
-        clipBehavior: Clip.none,
         child: Row(children: [
           for (var i = 0; i < dramaChips.length; i++)
             Padding(
@@ -441,19 +441,17 @@ class _DramaRushSectionState extends State<DramaRushSection> {
               child: _chip(i, items),
             ),
         ]),
-      ),
-      const SizedBox(height: 6),
+      )),
+      const SliverToBoxAdapter(child: SizedBox(height: 6)),
       if (shown.isEmpty)
-        Padding(
+        SliverToBoxAdapter(
+            child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 40),
           child: Center(child: Text(tr('Nothing found'))),
-        )
+        ))
       else
-        GridView.builder(
+        SliverGrid.builder(
           addAutomaticKeepAlives: false,
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          padding: EdgeInsets.zero,
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: cols,
             crossAxisSpacing: 10,
@@ -652,7 +650,6 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                         child: ListView.separated(
                           addAutomaticKeepAlives: false,
                           scrollDirection: Axis.horizontal,
-                          clipBehavior: Clip.none,
                           itemCount: math.min(12, related.length),
                           separatorBuilder: (_, __) =>
                               const SizedBox(width: 10),

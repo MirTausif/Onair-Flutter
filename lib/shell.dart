@@ -372,7 +372,7 @@ class _ShellState extends State<Shell>
       setState(() {
         tab = target;
         _navIndex = target;
-        visited.add(target);
+        _keepAlive(target);
       });
     }).catchError((Object e) { if (kDebugMode) debugPrint('Tab pref: $e'); return null; });
     // FPS meter pref must apply at startup, not only after Settings
@@ -532,9 +532,25 @@ class _ShellState extends State<Shell>
         setState(() {
           tab = land;
           _navIndex = land;
-          visited.add(land);
+          _keepAlive(land);
         });
       }
+    }
+  }
+
+  // Only the few most recently used tabs stay in memory (Claude lag
+  // fix 2026-12-30). Keeping all 13 alive grew the app past 1 GB
+  // (lag, hangs, crashes). Current/pending tabs are never evicted.
+  static const int _maxAliveTabs = 4;
+  void _keepAlive(int i) {
+    visited.remove(i); // re-add so the set is ordered oldest -> newest
+    visited.add(i);
+    while (visited.length > _maxAliveTabs) {
+      final int? oldest = visited
+          .where((int t) => t != tab && t != _navIndex && t != _pendingTab)
+          .firstOrNull;
+      if (oldest == null) break;
+      visited.remove(oldest);
     }
   }
 
@@ -553,7 +569,7 @@ class _ShellState extends State<Shell>
     // transitions on from there — never a stuck half-faded page.
     if (_pendingTab != null) {
       tab = _pendingTab!;
-      visited.add(tab);
+      _keepAlive(tab);
       _pendingTab = null;
       _tabAnim.stop();
       _tabAnim.value = 0;
@@ -570,7 +586,7 @@ class _ShellState extends State<Shell>
     _pendingTab = i;
     setState(() {
       _navIndex = i;
-      visited.add(i); // build target during fade-out, no pop-in
+      _keepAlive(i); // build target during fade-out, no pop-in
     });
     _tabAnim.forward(from: 0);
   }
@@ -977,18 +993,22 @@ class _DramaRushPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final pad = MediaQuery.paddingOf(context);
-    return SingleChildScrollView(
+    // Slivers: only the posters on screen are built (lazy).
+    return CustomScrollView(
       physics: const BouncingScrollPhysics(),
-      padding: EdgeInsets.fromLTRB(14, pad.top + 14, 14, pad.bottom + 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(tr('DramaRush'),
-              style:
-                  const TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
-          const DramaRushSection(),
-        ],
-      ),
+      slivers: [
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(14, pad.top + 14, 14, pad.bottom + 16),
+          sliver: SliverMainAxisGroup(slivers: [
+            SliverToBoxAdapter(
+              child: Text(tr('DramaRush'),
+                  style: const TextStyle(
+                      fontSize: 30, fontWeight: FontWeight.w800)),
+            ),
+            const DramaRushSection(),
+          ]),
+        ),
+      ],
     );
   }
 }
