@@ -1493,17 +1493,8 @@ class _NavBarState extends State<_NavBar>
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
         child: DecoratedBox(
-          decoration: BoxDecoration(borderRadius: r, boxShadow: [
-            BoxShadow(
-                color: Colors.black.withValues(alpha: dark ? .5 : .14),
-                blurRadius: 18,
-                blurStyle: BlurStyle.outer),
-            BoxShadow(
-                color: const Color(0xFFFFFFFF).withValues(alpha: dark ? .14 : .10),
-                blurRadius: 26,
-                offset: const Offset(0, 6),
-                blurStyle: BlurStyle.outer),
-          ]),
+          // No outer shadow: black/white streak line under nav (Ruposh 2026-12-31).
+          decoration: BoxDecoration(borderRadius: r),
           child: ClipRRect(
             borderRadius: r,
             child: LiquidGlass(radius: 22, sigma: 12,
@@ -1684,12 +1675,6 @@ class _Capsule extends StatelessWidget {
               color: dark
                   ? Colors.white.withValues(alpha: .38)
                   : Colors.black.withValues(alpha: .10)),
-          boxShadow: [
-            BoxShadow(
-                color: Colors.black.withValues(alpha: dark ? .28 : .12),
-                blurRadius: 8,
-                offset: const Offset(0, 2)),
-          ],
           gradient: LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,

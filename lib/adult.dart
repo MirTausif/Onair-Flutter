@@ -10794,17 +10794,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           // Compact bar also pulls in from the edges.
           padding: EdgeInsets.symmetric(horizontal: compact ? 18 : 0),
           child: DecoratedBox(
-            decoration: BoxDecoration(borderRadius: r, boxShadow: <BoxShadow>[
-              BoxShadow(
-                  color: Colors.black
-                      .withValues(alpha: dark ? 0.28 : 0.12),
-                  blurRadius: 22,
-                  offset: const Offset(0, 8),
-                  blurStyle: BlurStyle.outer),
-              // No white outer glow: it painted a pale streak
-              // line under the pill over photos (Ruposh
-              // 2026-12-31).
-            ]),
+            decoration: BoxDecoration(borderRadius: r),
             child: ClipRRect(
               borderRadius: r,
               child: LiquidGlass(radius: 999, sigma: 14, saturate: true,
@@ -19305,12 +19295,6 @@ class _PhotoViewerState extends State<_PhotoViewer>
                   borderRadius: BorderRadius.circular(24),
                   border: Border.all(
                       color: Colors.white.withValues(alpha: 0.30)),
-                  boxShadow: <BoxShadow>[
-                    BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.18),
-                        blurRadius: 18,
-                        offset: const Offset(0, 6)),
-                  ],
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -24551,12 +24535,6 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
     return Container(
       decoration: BoxDecoration(
         borderRadius: radius,
-        boxShadow: <BoxShadow>[
-          BoxShadow(
-              color: Colors.black.withValues(alpha: dark ? 0.35 : 0.14),
-              blurRadius: 22,
-              offset: const Offset(0, 8)),
-        ],
       ),
       child: ClipRRect(
         borderRadius: radius,
@@ -28846,20 +28824,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
         child: DecoratedBox(
-          decoration: BoxDecoration(borderRadius: r, boxShadow: <BoxShadow>[
-            BoxShadow(
-                color:
-                    Colors.black.withValues(alpha: dark ? 0.28 : 0.12),
-                blurRadius: 22,
-                offset: const Offset(0, 8),
-                blurStyle: BlurStyle.outer),
-            BoxShadow(
-                color:
-                    Colors.white.withValues(alpha: dark ? 0.10 : 0.16),
-                blurRadius: 26,
-                offset: const Offset(0, 4),
-                blurStyle: BlurStyle.outer),
-          ]),
+          decoration: BoxDecoration(borderRadius: r),
           child: ClipRRect(
             borderRadius: r,
             child: LiquidGlass(radius: 999, sigma: 14, saturate: true,

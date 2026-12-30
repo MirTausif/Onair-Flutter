@@ -6146,17 +6146,6 @@ class _MangaState extends State<MangaScreen> {
                                           ? Colors.white
                                               .withOpacity(0.22)
                                           : Colors.transparent),
-                                  boxShadow: _searchOpen
-                                      ? <BoxShadow>[
-                                          BoxShadow(
-                                            color: Colors.black
-                                                .withOpacity(0.35),
-                                            blurRadius: 18,
-                                            offset:
-                                                const Offset(0, 6),
-                                          ),
-                                        ]
-                                      : null,
                                 ),
                                 child: ClipRRect(
                                   borderRadius:

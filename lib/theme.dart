@@ -155,11 +155,8 @@ class OnairGlass {
     return _glowShadows.putIfAbsent((dark, h, gfx, strong), () {
       final blur = (strong ? 34.0 : 22.0) / (gfx == 'balanced' ? 2 : 1);
       return [
-        BoxShadow(
-            color: Colors.black.withValues(alpha: dark ? .48 : .16),
-            blurRadius: blur,
-            offset: const Offset(0, 10),
-            blurStyle: BlurStyle.outer),
+        // No black outer shadow: it read as a black line/streak
+        // under every glass surface (Ruposh 2026-12-31).
         BoxShadow(
             color: h.withValues(alpha: dark ? (strong ? .16 : .09) : .10),
             blurRadius: blur + 8,
@@ -948,8 +945,9 @@ class _LiquidGlassState extends State<LiquidGlass> {
     // Light frost, perf-scaled: High 7, Balanced 5, Lite 4 —
     // enough that underlying text cannot be read through the
     // nav/search glass, one compose pass, no per-card cost.
+    // Blur at 50% of previous (Ruposh 2026-12-31: too much).
     final double frost =
-        widget.blur > 0 ? widget.blur : (lite ? 4 : (gfx == 'balanced' ? 5 : 7));
+        (widget.blur > 0 ? widget.blur : (lite ? 4 : (gfx == 'balanced' ? 5 : 7))) * 0.5;
     if (shader == null || rect == null || lite) {
       // Fallback is NOT the old full fog: a small blur only, so
       // the backdrop still reads through, plus the directional
@@ -985,7 +983,7 @@ class _LiquidGlassState extends State<LiquidGlass> {
       ..setFloat(7, bezel * dpr)
       // Displacement: strong lens bend at the rim, scaled with
       // thickness (shader caps it under the fold limit).
-      ..setFloat(8, bezel * 0.62 * dpr)
+      ..setFloat(8, bezel * 0.32 * dpr) // gentler bend: strong displacement drew a black/blue line under the bottom rim (Ruposh 2026-12-31)
       ..setFloat(9, widget.saturate ? 1.08 : 1.02);
     // Light frost underneath, shader rim bend on top: centre
     // softly blurred (underlying text unreadable), not fog.
@@ -1064,7 +1062,7 @@ Future<T?> showGlassDialog<T>(
         // Light backdrop softening only — the old sigma-14 fog
         // behind every dialog is gone.
         return BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+          filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
           child: Builder(builder: builder),
         );
       },
