@@ -2340,7 +2340,10 @@ class _ChainImageState extends State<_ChainImage> {
     // a 16:9 box on the phone (Ruposh 2026-12-30). Unwrap first.
     Widget w = child;
     while (w is Semantics || w is ExcludeSemantics) {
-      w = w is Semantics ? w.child! : (w as ExcludeSemantics).child;
+      final Widget? inner =
+          w is Semantics ? w.child : (w as ExcludeSemantics).child;
+      if (inner == null) break;
+      w = inner;
     }
     if (w is RawImage && w.image != null) {
       final ui.Image img = w.image!;
