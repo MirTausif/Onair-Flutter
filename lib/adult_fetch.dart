@@ -2820,11 +2820,15 @@ class JavTrailer {
       {required this.streamUrl,
       required this.pageUrl,
       required this.siteName,
-      this.referer = ''});
+      this.referer = '',
+      this.status = 1});
   final String streamUrl;
   final String pageUrl;
   final String siteName;
   final String referer;
+  // 2 = probe-proven playable, 1 = unknown fallback.
+  // A dead/unproven trailer never outranks a proven one.
+  final int status;
 }
 
 /// Player/probe referer for a trailer stream: DMM CDN wants a
@@ -3534,15 +3538,42 @@ Future<JavTrailer?> _trailerFromSite(
           if (await _trailerTooLong(stream, detail)) {
             continue; // proven full-length: never a trailer
           }
-          final String tRef = trailerRefererFor(stream, detail);
-          final int probe = await probeStreamUrl(stream,
-              referer: tRef, allowPreview: true);
+          // TYOD-120: JavTrailers mp4 seated probe-unknown
+          // then 403 in player. Probe EVERY referer shape
+          // (detail page, site origin, www origin) and seat
+          // only the referer that actually proves playable;
+          // headers the player sends must match the probe.
+          String tRef = trailerRefererFor(stream, detail);
+          int probe = 0;
+          final Uri? dUri = Uri.tryParse(detail);
+          final List<String> refTries = <String>[
+            tRef,
+            if (dUri != null) '${dUri.origin}/',
+            'https://www.$host/',
+            'https://$host/',
+          ];
+          final Set<String> refSeen = <String>{};
+          for (final String r in refTries) {
+            if (!refSeen.add(r)) continue;
+            final int pr = await probeStreamUrl(stream,
+                referer: r, allowPreview: true);
+            if (pr == 2) {
+              probe = 2;
+              tRef = r;
+              break;
+            }
+            if (pr == 1 && probe == 0) {
+              probe = 1;
+              tRef = r;
+            }
+          }
           if (probe == 2) {
             return JavTrailer(
                 streamUrl: stream,
                 pageUrl: detail,
                 siteName: siteName,
-                referer: tRef);
+                referer: tRef,
+                status: 2);
           }
           // DMM CDN geo-blocks outside Japan (live 2026-12-28:
           // cc3001.dmm.co.jp 403 with no/dmm/javtrailers referer
@@ -3755,7 +3786,8 @@ Future<List<JavTrailer>> fetchJavTrailers(String code) async {
   final List<JavTrailer> out = <JavTrailer>[
     for (final JavTrailer? t in both)
       if (t != null) t,
-  ];
+  ]..sort((JavTrailer a, JavTrailer b) =>
+      b.status.compareTo(a.status));
   // Never cache a JavTrailers-only pair while JavFilms is
   // Cloudflare-walled: after Verify that stale pair hid the
   // JavFilms row for 30 minutes (phone 2026-12-30).
@@ -4045,8 +4077,19 @@ bool isRealPosterUrl(String url) {
 /// the owning site's origin when known, else the image origin.
 Map<String, String> imageHeadersFor(String url, {String siteId = ''}) {
   String referer = '';
-  for (final AdultSite s in allAdultSites) {
-    if (s.id == siteId) referer = '${s.base}/';
+  // SupJav poster CDN (img.supjav.com) hotlink-guards on the
+  // site Referer. When a SupJav poster folds onto a catalogue
+  // card as posterAlt, siteId is no longer 'supjav' and the
+  // generic CDN-origin Referer 403'd into blank placeholders
+  // (Ruposh 2026-12-31 screenshot). Host decides, always.
+  final String host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+  if (host == 'img.supjav.com' || host.endsWith('.supjav.com')) {
+    referer = 'https://supjav.com/';
+  }
+  if (referer.isEmpty) {
+    for (final AdultSite s in allAdultSites) {
+      if (s.id == siteId) referer = '${s.base}/';
+    }
   }
   if (referer.isEmpty) {
     final Uri? u = Uri.tryParse(url);
@@ -4902,7 +4945,10 @@ String _posterFromHtml(String inner, String pageUrl) {
     final int w = int.tryParse(attr('width')) ?? 0;
     final int h = int.tryParse(attr('height')) ?? 0;
     if (w > 0 && w <= 100 && h > 0 && h <= 100) continue;
-    String cand = attr('data-src');
+    // SupJav lazy-loads via data-wpsrc; its src is a blank/
+    // placeholder shell, so wpsrc wins over every other attr.
+    String cand = attr('data-wpsrc');
+    if (cand.isEmpty) cand = attr('data-src');
     if (cand.isEmpty) cand = attr('data-original');
     if (cand.isEmpty) cand = attr('data-lazy-src');
     if (cand.isEmpty) cand = attr('data-webp');
@@ -6740,6 +6786,21 @@ List<JavItem> _supjavCards(String html, AdultSite site,
     if (end > body.length) end = body.length;
     final String seg = body.substring(start, end);
     String poster = _posterFromHtml(seg, site.base);
+    // Prefer the site's own CDN thumb when the segment carries
+    // one (a neighbour/ad img can win _posterFromHtml first);
+    // keep the other as posterAlt rescue via the merge below.
+    String posterAlt = '';
+    final RegExpMatch? cdn = RegExp(
+            'https?://img\\.supjav\\.com/[^"\'\\s<>]+',
+            caseSensitive: false)
+        .firstMatch(seg.replaceAll(r'\/', '/'));
+    if (cdn != null) {
+      final String cdnUrl = cdn.group(0)!;
+      if (isRealPosterUrl(cdnUrl) && cdnUrl != poster) {
+        posterAlt = poster;
+        poster = cdnUrl;
+      }
+    }
     if (poster.isEmpty) {
       final String? wpsrc = RegExp(
               'data-wpsrc=["\']([^"\']+)["\']',
@@ -6766,7 +6827,7 @@ List<JavItem> _supjavCards(String html, AdultSite site,
         ],
         durationSec: _durationOf(seg),
         uploadedAtMs: _uploadedAtMsOf(seg),
-      );
+      )..posterAlt = posterAlt;
     } else {
       if (title.length <= old.title.length) title = old.title;
       byHref[href] = JavItem(
@@ -6788,7 +6849,13 @@ List<JavItem> _supjavCards(String html, AdultSite site,
         uploadedAtMs: _uploadedAtMsOf(seg) > old.uploadedAtMs
             ? _uploadedAtMsOf(seg)
             : old.uploadedAtMs,
-      );
+      )..posterAlt = old.posterAlt.isNotEmpty
+          ? old.posterAlt
+          : (posterAlt.isNotEmpty
+              ? posterAlt
+              : (old.poster.isNotEmpty && poster != old.poster
+                  ? poster
+                  : ''));
     }
   }
   final List<JavItem> out = <JavItem>[];
@@ -6827,7 +6894,7 @@ List<JavItem> _supjavCards(String html, AdultSite site,
         durationSec: it.durationSec,
         views: it.views,
         uploadedAtMs: it.uploadedAtMs,
-      ));
+      )..posterAlt = it.posterAlt);
     } else {
       if (it.title.isEmpty || it.poster.isEmpty) continue;
       out.add(it);
@@ -22760,8 +22827,12 @@ void _siteServers(JavSource source, String html, Set<String> seen,
 
   // SupJav: btn-server data-link hex, reversed (old javServers).
   if (source.site == 'supjav' || _hostOf(source.url).contains('supjav')) {
+    // TYOD-120: rendered DOM may drop/reorder the
+    // btn-server class; any element carrying data-link hex
+    // in the SERVER row is a server button. Download
+    // labels (RG/K2S) still skip below.
     final RegExp btn = RegExp(
-        r'''<[^>]*class=["'][^"']*btn-server[^"']*["'][^>]*>''',
+        r'''<[^>]*data-link=["'][0-9a-fA-F]{16,}["'][^>]*>''',
         caseSensitive: false);
     for (final RegExpMatch m in btn.allMatches(html)) {
       final String tag = m.group(0) ?? '';
@@ -22821,7 +22892,11 @@ void _siteServers(JavSource source, String html, Set<String> seen,
         final dynamic arr = jsonDecode(dec);
         if (arr is List) {
           for (final dynamic e in arr) {
-            add(e is Map ? '${e['url'] ?? ''}' : '$e', text);
+            add(
+                e is Map ? '${e['url'] ?? e['src'] ?? ''}' : '$e',
+                e is Map
+                    ? '${e['name'] ?? e['label'] ?? text}'
+                    : text);
           }
           return;
         }
@@ -26008,6 +26083,8 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
               s.site == 'bestjavporn' ||
               s.site == 'javmost' ||
               s.site == 'javgg' ||
+              s.site == 'supjav' ||
+              s.site == 'javhd' ||
               s.site == 'animeidhentai' ||
               s.site == 'hentaitv' ||
               s.site == 'hentaistream' ||

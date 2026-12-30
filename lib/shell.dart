@@ -20,6 +20,8 @@ import 'home.dart';
 import 'icons.dart';
 import 'live.dart';
 import 'manga.dart' show MangaScreen;
+import 'music.dart' show MusicScreen, registerMusicMenuHooks;
+import 'music_player.dart' show MusicMiniPlayer;
 import 'nav_logos.dart' show animeNavLogoPng, dramaRushLogoPng;
 import 'playlists.dart' show chooseGuest, onairAccentGradient, onairAccentInk;
 import 'settings.dart';
@@ -266,14 +268,14 @@ class Shell extends StatefulWidget {
 /// their own tabs (Ruposh 2026-12-28); layout pass comes later.
 
 /// Floating nav footprint above the system bottom inset:
-/// 62 bar + 12 bottom margin (see _NavBar). extendBody lets
+/// 54 bar + 8 bottom margin (see _NavBar). extendBody lets
 /// pages scroll under the bar, so the shell adds this to the
 /// body's bottom MediaQuery padding: every page that pads by
 /// MediaQuery.padding.bottom (Show pad.bottom + 16) can then
 /// scroll its last row fully clear of the bar. Before this,
 /// Show's last section (Platforms logos) sat under the nav
 /// with no way to scroll it out (problems 3/37/87).
-const _navClearance = 74.0;
+const _navClearance = 62.0;
 
 class _ShellState extends State<Shell>
     with SingleTickerProviderStateMixin {
@@ -323,6 +325,7 @@ class _ShellState extends State<Shell>
     // Tab-root back arrows (Adult hub as the Adult tab) share the
     // system-Back step instead of a dead maybePop (problem 66).
     shellBackRequest = _backStep;
+    registerMusicMenuHooks(); // Part 7 song-menu navigation
     _maybeInitialize();
     // JAV hub gear exits to main Settings (old jvsetGo); adult.dart
     // cannot import settings.dart (circular), so inject the builder.
@@ -560,7 +563,7 @@ class _ShellState extends State<Shell>
   }
 
   void _go(int i, {bool record = true}) {
-    if (i < 0 || i > 12) return; // stale index from a removed tab
+    if (i < 0 || i > 13) return; // stale index from a removed tab
     // Adult unreachable while 18+ OFF / Family Mode ON (nav hides
     // it; back-history / stale taps must not reopen it either).
     if (i == 10 && (!AdultGate.enabled.value || AdultGate.familyMode.value)) {
@@ -709,6 +712,7 @@ class _ShellState extends State<Shell>
     6: const GamingScreen(),
     8: const CommunityScreen(),
     9: const CastScreen(),
+    13: const MusicScreen(),
     12: ValueListenableBuilder<bool>(
       valueListenable: AdultGate.familyMode,
       builder: (_, family, __) => family
@@ -797,6 +801,7 @@ class _ShellState extends State<Shell>
       widget.mangaPage?.call(context) ?? const MangaScreen(),
       // Ai Slop: no 18+ gate, always unblocked (Ruposh 2026-12-26).
       _fixedPages[12]!,
+      _fixedPages[13]!,
     ];
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
@@ -892,6 +897,14 @@ class _ShellState extends State<Shell>
                       ]),
                     ),
                   ),
+                  // Music mini player (Part 6): floats above the
+                  // nav on every tab, hidden when nothing plays.
+                  Positioned(
+                    left: 0, right: 0,
+                    bottom: MediaQuery.paddingOf(context).bottom +
+                        _navClearance,
+                    child: const MusicMiniPlayer(),
+                  ),
                 ]),
               ),
             ),
@@ -945,6 +958,7 @@ const _labels = [
   'Adult',
   'Manga',
   'Ai Slop',
+  'Music',
 ];
 /// Display order (Ruposh 2026-12-30): Home > Live TV > Show >
 /// Anime > Sports > DramaRush > Manga > Gaming Arena > Cast >
@@ -952,7 +966,7 @@ const _labels = [
 /// internal tab indices above (pages/history unchanged).
 /// Adult (10) is dropped from this list while 18+ is OFF or
 /// Family Mode is ON, so it never shows in the nav then.
-const _navOrder = [0, 1, 2, 3, 5, 4, 11, 6, 9, 12, 8, 10, 7];
+const _navOrder = [0, 1, 2, 3, 5, 4, 11, 13, 6, 9, 12, 8, 10, 7];
 // Path icons per tab; null where the tab uses a logo image
 // instead (_logoBytes, same index). Anime = white torii logo,
 // DramaRush = old-app logo; both are white glyphs on a
@@ -972,6 +986,7 @@ final _paths = <Path?>[
   adultIcon(),
   mangaIcon(),
   aiSlopIcon(),
+  _musicIcon(),
 ];
 // Logo PNG bytes embedded base64 in nav_logos.dart (push path is
 // UTF-8 only; the PNG files are excluded from the push).
@@ -989,7 +1004,19 @@ final _logoBytes = <Uint8List?>[
   null,
   null,
   null,
+  null,
 ];
+
+Path _musicIcon() {
+  // Simple music note, same stroke style as other nav paths.
+  return Path()
+    ..moveTo(9, 18)
+    ..lineTo(9, 5)
+    ..lineTo(19, 3)
+    ..lineTo(19, 16)
+    ..addOval(const Rect.fromLTWH(4, 15, 6, 5))
+    ..addOval(const Rect.fromLTWH(14, 13, 6, 5));
+}
 
 /// DramaRush tab: the section that used to sit under the Show
 /// 'Drama Rush' chip, in its own scroll page (Ruposh 2026-12-28).
@@ -1332,7 +1359,7 @@ class _NavBarState extends State<_NavBar>
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
     final dark = c.brightness == Brightness.dark;
-    final r = BorderRadius.circular(26);
+    final r = BorderRadius.circular(22);
     final gfx = gfxOf(context);
     // Hoisted: styleOf was re-run 5x per nav build.
     final style = styleOf(context);
@@ -1402,7 +1429,7 @@ class _NavBarState extends State<_NavBar>
     if (gfx != 'high' || style != 'liquid') {
       return SafeArea(
         top: false,
-        minimum: const EdgeInsets.only(bottom: 12),
+        minimum: const EdgeInsets.only(bottom: 8),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
           child: DecoratedBox(
@@ -1425,15 +1452,15 @@ class _NavBarState extends State<_NavBar>
               child: CustomPaint(
                 foregroundPainter:
                     style == 'liquid' && gfx != 'lite'
-                        ? GlassEdge(26, simple: true, dark: dark)
+                        ? GlassEdge(22, simple: true, dark: dark)
                         : null,
                 child: Container(
-              height: 62,
+              height: 54,
               // Vertical only: horizontal padding stacked with the
               // capsule's 6dp inset into an 11dp edge gap at the
               // first/last tab. Now the edge gap is 6dp, same as
               // top/bottom, and the capsule stays fully inside.
-              padding: const EdgeInsets.all(6),
+              padding: const EdgeInsets.all(4),
               decoration: style == 'liquid'
                   ? BoxDecoration(
                       borderRadius: r,
@@ -1450,7 +1477,7 @@ class _NavBarState extends State<_NavBar>
                                 Colors.white.withValues(alpha: .18),
                               ],
                       ))
-                  : styleBox(context, 26),
+                  : styleBox(context, 22),
                   child: items,
                 ),
               ),
@@ -1462,7 +1489,7 @@ class _NavBarState extends State<_NavBar>
     // High + Liquid Glass only: one real blur for the whole bar.
     return SafeArea(
       top: false,
-      minimum: const EdgeInsets.only(bottom: 12),
+      minimum: const EdgeInsets.only(bottom: 8),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
         child: DecoratedBox(
@@ -1479,11 +1506,11 @@ class _NavBarState extends State<_NavBar>
           ]),
           child: ClipRRect(
             borderRadius: r,
-            child: LiquidGlass(radius: 26, sigma: 12,
+            child: LiquidGlass(radius: 22, sigma: 12,
               child: CustomPaint(
-                foregroundPainter: GlassEdge(26, dark: dark),
+                foregroundPainter: GlassEdge(22, dark: dark),
                 child: Container(
-                  height: 62,
+                  height: 54,
                   decoration: BoxDecoration(
                     // Surface tint under the gloss: white .11/.05
                     // alone over bright posters was unreadable
@@ -1511,7 +1538,7 @@ class _NavBarState extends State<_NavBar>
                   // capsule's 6dp inset into an 11dp edge gap at the
                   // first/last tab. Now the edge gap is 6dp, same as
                   // top/bottom, and the capsule stays fully inside.
-                  padding: const EdgeInsets.all(6),
+                  padding: const EdgeInsets.all(4),
                   child: items,
                 ),
               ),
@@ -1645,14 +1672,14 @@ class _Capsule extends StatelessWidget {
     // existing spring slide; LiquidGlass re-measures while it
     // moves, so the bend travels with the bubble.
     return LiquidGlass(
-      radius: 20,
+      radius: 17,
       sigma: 8,
-      thickness: 16,
+      thickness: 14,
       child: CustomPaint(
-      foregroundPainter: GlassEdge(20, dark: dark),
+      foregroundPainter: GlassEdge(17, dark: dark),
       child: DecoratedBox(
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(17),
           border: Border.all(
               color: dark
                   ? Colors.white.withValues(alpha: .38)
@@ -1791,30 +1818,37 @@ class _NavButtonState extends State<_NavButton> {
                       offset: const Offset(0, 1),
                       child: widget.imageBytes != null
                           ? Image.memory(widget.imageBytes!,
-                              width: 23,
-                              height: 23,
+                              width: 20,
+                              height: 20,
                               fit: BoxFit.contain,
                               color: inkShadow,
                               colorBlendMode: BlendMode.srcIn)
-                          : NavIcon(widget.path!,
-                              color: inkShadow, filled: widget.filled),
+                          : SizedBox.square(
+                              dimension: 20,
+                              child: FittedBox(
+                                  child: NavIcon(widget.path!,
+                                      color: inkShadow,
+                                      filled: widget.filled))),
                     ),
                   if (widget.imageBytes != null)
-                    // Same 23dp box as NavIcon. White-on-transparent
+                    // Same 20dp box as the scaled NavIcon. White-on-transparent
                     // logo tinted to the nav colour so it follows
                     // active/inactive and light/dark like the
                     // Path icons around it.
                     Image.memory(widget.imageBytes!,
-                        width: 23,
-                        height: 23,
+                        width: 20,
+                        height: 20,
                         fit: BoxFit.contain,
                         color: color,
                         colorBlendMode: BlendMode.srcIn)
                   else
-                    NavIcon(widget.path!,
-                        color: color, filled: widget.filled),
+                    SizedBox.square(
+                        dimension: 20,
+                        child: FittedBox(
+                            child: NavIcon(widget.path!,
+                                color: color, filled: widget.filled))),
                 ]),
-                const SizedBox(height: 2),
+                const SizedBox(height: 1),
                 // No horizontal padding: it stole 4dp from the
                 // label, so 'Gaming Arena'/'Community' scaled
                 // down harder / read as cut at the bar edge
@@ -1831,8 +1865,8 @@ class _NavButtonState extends State<_NavButton> {
                             height: 1,
                             fontSize:
                                 MediaQuery.sizeOf(context).width < 340
-                                    ? 10
-                                    : 11,
+                                    ? 9.5
+                                    : 10.5,
                             letterSpacing: -0.2,
                             // Slightly bolder in liquid glass so
                             // the label survives bright posters;

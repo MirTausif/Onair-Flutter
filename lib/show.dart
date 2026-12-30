@@ -4173,11 +4173,14 @@ class _RowPageState extends State<_RowPage> {
     return Scaffold(
       appBar: AppBar(automaticallyImplyLeading: false, title: Text(widget.title)),
       body: Stack(children: [
-        Column(children: [
-        const SizedBox(height: 54),
-        Expanded(
+        // Content scrolls under the search overlay; no black
+        // band around the bar (Ruposh 2026-12-31). Clearance
+        // is top padding inside the grid.
+        Positioned.fill(
           child: shown.isEmpty
-              ? Center(child: Text(tr('Nothing found')))
+              ? Padding(
+                  padding: const EdgeInsets.only(top: 54),
+                  child: Center(child: Text(tr('Nothing found'))))
               : NotificationListener<ScrollNotification>(
                   onNotification: (ScrollNotification n) {
                     if (n.depth == 0 &&
@@ -4190,7 +4193,7 @@ class _RowPageState extends State<_RowPage> {
                   child: GridView.builder(
                   addAutomaticKeepAlives: false,
                   cacheExtent: 600,
-                  padding: const EdgeInsets.all(8),
+                  padding: const EdgeInsets.fromLTRB(8, 62, 8, 8),
                   gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                     crossAxisCount: cols,
                     mainAxisSpacing: 8,
@@ -4241,8 +4244,8 @@ class _RowPageState extends State<_RowPage> {
                   ),
                 ),
         ),
-        ]),
-        // Single minimal search overlay (Ruposh 2026-12-31).
+        // Single minimal search overlay (Ruposh 2026-12-31):
+        // transparent surroundings, light blur inside pill.
         Positioned(
           left: 14,
           right: 14,
@@ -4250,10 +4253,12 @@ class _RowPageState extends State<_RowPage> {
           child: LiquidGlass(
             radius: 999,
             sigma: 14,
+            blur: 8,
             child: Container(
               height: 38,
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(999),
+                color: Colors.white.withValues(alpha: 0.06),
                 border: Border.all(
                     color: Colors.white.withValues(alpha: 0.25)),
               ),
@@ -4622,18 +4627,9 @@ class _PlatformPageState extends State<_PlatformPage> {
             title: Text(widget.name,
                 maxLines: 1, overflow: TextOverflow.ellipsis)),
         body: Stack(children: [
-          Column(children: [
-          const SizedBox(height: 54),
-          if (loadingMore) const LinearProgressIndicator(),
-          // Local filter (26/27): a 1000+ title platform page (Ullu,
-          // Deepto live) had no way to find a title inside it.
-
-          if (note.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
-              child: Text(note, style: const TextStyle(fontSize: 12)),
-            ),
-          Expanded(
+          // Content scrolls under the search overlay; no black
+          // band around the bar (Ruposh 2026-12-31).
+          Positioned.fill(
             child: shown.isEmpty
                 ? Center(
                     child: Padding(
@@ -4663,7 +4659,8 @@ class _PlatformPageState extends State<_PlatformPage> {
                     controller: _scroll,
                     addAutomaticKeepAlives: false,
                     cacheExtent: 600,
-                    padding: const EdgeInsets.all(8),
+                    padding: EdgeInsets.fromLTRB(
+                        8, note.isNotEmpty ? 110 : 62, 8, 8),
                     // Aspect from real cell width (fixed 0.52 +
                     // 150dp poster overflowed 320dp cells).
                     gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -4726,8 +4723,23 @@ class _PlatformPageState extends State<_PlatformPage> {
                     },
                   ),
           ),
-          ]),
-          // Single minimal search overlay (Ruposh 2026-12-31).
+          if (loadingMore)
+            const Positioned(
+              left: 0,
+              right: 0,
+              top: 0,
+              child: LinearProgressIndicator(),
+            ),
+          if (note.isNotEmpty)
+            Positioned(
+              left: 14,
+              right: 14,
+              top: 56,
+              child:
+                  Text(note, style: const TextStyle(fontSize: 12)),
+            ),
+          // Single minimal search overlay (Ruposh 2026-12-31):
+          // transparent surroundings, light blur inside pill.
           Positioned(
             left: 14,
             right: 14,
@@ -4735,10 +4747,12 @@ class _PlatformPageState extends State<_PlatformPage> {
             child: LiquidGlass(
               radius: 999,
               sigma: 14,
+              blur: 8,
               child: Container(
                 height: 38,
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(999),
+                  color: Colors.white.withValues(alpha: 0.06),
                   border: Border.all(
                       color: Colors.white.withValues(alpha: 0.25)),
                 ),

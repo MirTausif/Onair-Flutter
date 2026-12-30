@@ -1,0 +1,421 @@
+import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/foundation.dart';
+import 'dart:io';
+import 'bridge.dart' show getPref, setPref;
+
+/// Music Part 1 foundation (Ruposh 2026-12-31).
+/// Source path: YouTube Music via Onair Worker only. No API key,
+/// token or Innertube key ever lives in the app; the Worker owns
+/// the upstream request and returns small normalised JSON:
+/// {songs:[],albums:[],artists:[],playlists:[],continuation}
+/// Later parts add home/search/detail/player on this contract.
+const musicWorkerBase = 'https://onair-ai.tausif01729.workers.dev/music';
+
+class MusicSong {
+  const MusicSong({required this.id, required this.title, this.artist = '',
+    this.album = '', this.cover = '', this.durationSec = 0, this.artistId = '',
+    this.albumId = ''});
+  final String id, title, artist, album, cover, artistId, albumId;
+  final int durationSec;
+  factory MusicSong.fromJson(Map j) => MusicSong(
+      id: '${j['id'] ?? j['videoId'] ?? ''}',
+      title: '${j['title'] ?? ''}',
+      artist: '${j['artist'] ?? ''}',
+      album: '${j['album'] ?? ''}',
+      cover: '${j['cover'] ?? j['thumbnail'] ?? ''}',
+      durationSec: (j['durationSec'] as num?)?.toInt() ?? 0,
+      artistId: '${j['artistId'] ?? ''}',
+      albumId: '${j['albumId'] ?? ''}');
+  Map<String, Object?> toJson() => {'id': id, 'title': title,
+      'artist': artist, 'album': album, 'cover': cover,
+      'durationSec': durationSec, 'artistId': artistId, 'albumId': albumId};
+}
+
+class MusicCollection {
+  const MusicCollection({required this.id, required this.title,
+    this.subtitle = '', this.cover = '', this.kind = 'playlist'});
+  final String id, title, subtitle, cover, kind; // album|playlist
+  factory MusicCollection.fromJson(Map j, String kind) => MusicCollection(
+      id: '${j['id'] ?? j['browseId'] ?? ''}',
+      title: '${j['title'] ?? ''}',
+      subtitle: '${j['subtitle'] ?? j['artist'] ?? ''}',
+      cover: '${j['cover'] ?? j['thumbnail'] ?? ''}',
+      kind: '${j['kind'] ?? kind}');
+  Map<String, Object?> toJson() => {'id': id, 'title': title,
+      'subtitle': subtitle, 'cover': cover, 'kind': kind};
+}
+
+class MusicArtist {
+  const MusicArtist({required this.id, required this.name, this.cover = ''});
+  final String id, name, cover;
+  factory MusicArtist.fromJson(Map j) => MusicArtist(
+      id: '${j['id'] ?? j['browseId'] ?? ''}',
+      name: '${j['name'] ?? j['title'] ?? ''}',
+      cover: '${j['cover'] ?? j['thumbnail'] ?? ''}');
+  Map<String, Object?> toJson() => {'id': id, 'name': name, 'cover': cover};
+}
+
+/// One home rail (Part 2): Made for you, Indian Music, mixes…
+class MusicSection {
+  const MusicSection({required this.title, this.items = const []});
+  final String title;
+  final List<MusicCollection> items;
+}
+
+/// Search top result (Part 3): one big card, any kind.
+class MusicTop {
+  const MusicTop({required this.kind, required this.id,
+    required this.title, this.subtitle = '', this.cover = ''});
+  final String kind, id, title, subtitle, cover;
+  factory MusicTop.fromJson(Map j) => MusicTop(
+      kind: '${j['kind'] ?? 'song'}', id: '${j['id'] ?? ''}',
+      title: '${j['title'] ?? ''}',
+      subtitle: '${j['subtitle'] ?? j['artist'] ?? ''}',
+      cover: '${j['cover'] ?? j['thumbnail'] ?? ''}');
+}
+
+/// Playlist/Album/Single detail (Part 4).
+class MusicDetail {
+  const MusicDetail({required this.id, required this.title,
+    this.kind = 'playlist', this.subtitle = '', this.cover = '',
+    this.description = '', this.songs = const [],
+    this.sections = const [], this.continuation,
+    this.artistId = '', this.artistName = ''});
+  final String id, title, kind, subtitle, cover, description;
+  final List<MusicSong> songs;
+  final List<MusicSection> sections; // Featured on / Fans might also like
+  final String? continuation;
+  final String artistId, artistName;
+  bool get isEmpty => title.isEmpty && songs.isEmpty;
+}
+
+/// Mood/genre category (Part 10 Browse).
+class MusicCategory {
+  const MusicCategory({required this.id, required this.title,
+    this.params = ''});
+  final String id, title, params;
+  factory MusicCategory.fromJson(Map j) => MusicCategory(
+      id: '${j['id'] ?? ''}', title: '${j['title'] ?? ''}',
+      params: '${j['params'] ?? ''}');
+}
+
+class MusicPage {
+  const MusicPage({this.songs = const [], this.albums = const [],
+    this.artists = const [], this.playlists = const [],
+    this.videos = const [], this.sections = const [],
+    this.categories = const [], this.top, this.continuation});
+  final List<MusicSong> songs, videos;
+  final List<MusicCollection> albums, playlists;
+  final List<MusicArtist> artists;
+  final List<MusicSection> sections;
+  final List<MusicCategory> categories;
+  final MusicTop? top;
+  final String? continuation;
+  bool get isEmpty => songs.isEmpty && albums.isEmpty &&
+      artists.isEmpty && playlists.isEmpty && videos.isEmpty &&
+      sections.isEmpty && categories.isEmpty && top == null;
+}
+
+/// One prioritised queue: a newer request cancels the older token,
+/// so fast tab/search changes never stack stale network work.
+class MusicFetch {
+  static int _seq = 0;
+  static final _mem = <String, (DateTime, MusicPage)>{};
+  static const _ttl = Duration(minutes: 20);
+
+  static Future<MusicPage> get(String path,
+      {Map<String, String> query = const {}, bool cache = true}) async {
+    final uri = Uri.parse('$musicWorkerBase$path')
+        .replace(queryParameters: query.isEmpty ? null : query);
+    final key = uri.toString();
+    if (cache) {
+      final hit = _mem[key];
+      if (hit != null && DateTime.now().difference(hit.$1) < _ttl) {
+        return hit.$2;
+      }
+      final raw = await getPref('musicCache:$key');
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final j = jsonDecode(raw) as Map;
+          final at = DateTime.fromMillisecondsSinceEpoch(
+              (j['at'] as num?)?.toInt() ?? 0);
+          if (DateTime.now().difference(at) < _ttl) {
+            final page = await compute(_parsePage, '${j['body']}');
+            _mem[key] = (at, page);
+            return page;
+          }
+        } catch (_) {/* stale cache never blocks fresh fetch */}
+      }
+    }
+    final my = ++_seq;
+    final body = await _httpGet(key);
+    if (my != _seq) throw const _Cancelled();
+    // Heavy JSON parse off the UI thread: no frame drop.
+    final page = await compute(_parsePage, body);
+    if (cache && !page.isEmpty) {
+      _mem[key] = (DateTime.now(), page);
+      unawaited(setPref('musicCache:$key', jsonEncode(
+          {'at': DateTime.now().millisecondsSinceEpoch, 'body': body})));
+    }
+    return page;
+  }
+
+  /// Typing suggestions (Part 3), small payload, never cached
+  /// to disk. Failure is silent: search itself still works.
+  static Future<List<String>> suggest(String q) async {
+    if (q.trim().isEmpty) return const [];
+    try {
+      final uri = Uri.parse('$musicWorkerBase/suggest')
+          .replace(queryParameters: {'q': q.trim()});
+      final body = await _httpGet(uri.toString());
+      final j = jsonDecode(body);
+      if (j is! Map) return const [];
+      return [for (final e in (j['suggestions'] as List? ?? const []))
+        if ('$e'.isNotEmpty) '$e'];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Future<MusicDetail> collection(String id, String kind,
+      {String? continuation}) async {
+    final uri = Uri.parse('$musicWorkerBase/collection').replace(
+        queryParameters: {'id': id, 'kind': kind,
+          if (continuation != null) 'continuation': continuation});
+    final body = await _httpGet(uri.toString());
+    return compute(_parseDetail, body);
+  }
+
+  static Future<MusicArtistDetail> artist(String id) async {
+    final uri = Uri.parse('$musicWorkerBase/artist')
+        .replace(queryParameters: {'id': id});
+    final body = await _httpGet(uri.toString());
+    return compute(_parseArtist, body);
+  }
+
+  /// Part 6 playback + Part 11 fallback: Worker resolves the
+  /// audio URL (YouTube Music -> YouTube -> Deezer preview;
+  /// no key/innertube in app). [preview] true means a 30s
+  /// Deezer clip — labelled in UI, never the full song.
+  /// Throws when no source gives a direct stream.
+  static Future<MusicStream> stream(MusicSong song) async {
+    final uri = Uri.parse('$musicWorkerBase/stream').replace(
+        queryParameters: {'id': song.id,
+          if (song.title.isNotEmpty) 'title': song.title,
+          if (song.artist.isNotEmpty) 'artist': song.artist,
+          if (song.durationSec > 0)
+            'duration': '${song.durationSec}'});
+    final body = await _httpGet(uri.toString());
+    final j = jsonDecode(body);
+    if (j is! Map || '${j['url'] ?? ''}'.isEmpty) {
+      throw const HttpException('no stream');
+    }
+    return MusicStream(
+      url: '${j['url']}',
+      source: '${j['source'] ?? 'youtube-music'}',
+      preview: j['preview'] == true,
+      mimeType: '${j['mimeType'] ?? ''}',
+      headers: {
+        for (final e in ((j['headers'] as Map?) ?? const {}).entries)
+          '${e.key}': '${e.value}',
+      },
+    );
+  }
+
+  /// Part 7 Autoplay/radio seed: related songs for [id] from
+  /// the Worker /music/next route. Empty on any failure.
+  static Future<List<MusicSong>> related(String id) async {
+    final uri = Uri.parse('$musicWorkerBase/next')
+        .replace(queryParameters: {'id': id});
+    final body = await _httpGet(uri.toString());
+    final page = await compute(_parsePage, body);
+    return page.songs;
+  }
+
+  /// Part 8 lyrics (LRCLIB via Worker): synced lines + plain
+  /// fallback, cached per song on device.
+  static Future<MusicLyrics> lyrics(MusicSong s) async {
+    final key = 'musicLyrics:${s.id}';
+    try {
+      final raw = await getPref(key);
+      if (raw != null && raw.isNotEmpty) {
+        return MusicLyrics.fromJson(jsonDecode(raw) as Map);
+      }
+    } catch (_) {}
+    final uri = Uri.parse('$musicWorkerBase/lyrics').replace(
+        queryParameters: {'title': s.title, 'artist': s.artist,
+          if (s.album.isNotEmpty) 'album': s.album,
+          if (s.durationSec > 0) 'duration': '${s.durationSec}'});
+    final body = await _httpGet(uri.toString());
+    final lyrics = MusicLyrics.fromJson(jsonDecode(body) as Map);
+    if (!lyrics.isEmpty) unawaited(setPref(key, body));
+    return lyrics;
+  }
+
+  /// Part 8 radio station seeded by a song.
+  static Future<({String title, List<MusicSong> songs})>
+      radio(String id) async {
+    final uri = Uri.parse('$musicWorkerBase/radio')
+        .replace(queryParameters: {'id': id});
+    final body = await _httpGet(uri.toString());
+    final j = jsonDecode(body) as Map;
+    final page = await compute(_parsePage, body);
+    return (title: '${j['title'] ?? 'Radio'}', songs: page.songs);
+  }
+
+  static Future<bool> health() async {
+    try {
+      final p = await get('/home', cache: false)
+          .timeout(const Duration(seconds: 12));
+      return !p.isEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+}
+
+class _Cancelled implements Exception { const _Cancelled(); }
+
+MusicPage _parsePage(String body) {
+  final j = jsonDecode(body);
+  if (j is! Map) return const MusicPage();
+  List<Map> rows(String k) => [
+        for (final e in (j[k] as List? ?? const []))
+          if (e is Map) e
+      ];
+  return MusicPage(
+    songs: [for (final e in rows('songs')) MusicSong.fromJson(e)],
+    albums: [for (final e in rows('albums'))
+      MusicCollection.fromJson(e, 'album')],
+    playlists: [for (final e in rows('playlists'))
+      MusicCollection.fromJson(e, 'playlist')],
+    artists: [for (final e in rows('artists')) MusicArtist.fromJson(e)],
+    videos: [for (final e in rows('videos')) MusicSong.fromJson(e)],
+    top: j['top'] is Map ? MusicTop.fromJson(j['top'] as Map) : null,
+    sections: [
+      for (final s in rows('sections'))
+        if ('${s['title'] ?? ''}'.isNotEmpty)
+          MusicSection(title: '${s['title']}', items: [
+            for (final e in (s['items'] as List? ?? const []))
+              if (e is Map) MusicCollection.fromJson(e, 'playlist'),
+          ]),
+    ],
+    categories: [for (final e in rows('categories'))
+      if ('${e['title'] ?? ''}'.isNotEmpty)
+        MusicCategory.fromJson(e)],
+    continuation: j['continuation']?.toString(),
+  );
+}
+
+Future<String> _httpGet(String url) async {
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+  try {
+    final req = await client.getUrl(Uri.parse(url))
+        .timeout(const Duration(seconds: 12));
+    final res = await req.close().timeout(const Duration(seconds: 15));
+    if (res.statusCode != 200) throw HttpException('${res.statusCode}');
+    return await res.transform(utf8.decoder).join()
+        .timeout(const Duration(seconds: 15));
+  } finally {
+    client.close(force: true);
+  }
+}
+
+MusicDetail _parseDetail(String body) {
+  final j = jsonDecode(body);
+  if (j is! Map) return const MusicDetail(id: '', title: '');
+  List<Map> rows(String k) => [
+        for (final e in (j[k] as List? ?? const []))
+          if (e is Map) e
+      ];
+  return MusicDetail(
+    id: '${j['id'] ?? ''}', title: '${j['title'] ?? ''}',
+    kind: '${j['kind'] ?? 'playlist'}',
+    subtitle: '${j['subtitle'] ?? ''}',
+    cover: '${j['cover'] ?? ''}',
+    description: '${j['description'] ?? ''}',
+    songs: [for (final e in rows('songs')) MusicSong.fromJson(e)],
+    sections: [
+      for (final s in rows('sections'))
+        if ('${s['title'] ?? ''}'.isNotEmpty)
+          MusicSection(title: '${s['title']}', items: [
+            for (final e in (s['items'] as List? ?? const []))
+              if (e is Map) MusicCollection.fromJson(e, 'playlist'),
+          ]),
+    ],
+    continuation: j['continuation']?.toString(),
+    artistId: '${j['artistId'] ?? ''}',
+    artistName: '${j['artistName'] ?? ''}',
+  );
+}
+
+
+/// Artist detail (Part 5).
+class MusicArtistDetail {
+  const MusicArtistDetail({required this.id, required this.name,
+    this.cover = '', this.subtitle = '', this.description = '',
+    this.popular = const [], this.sections = const [],
+    this.allSongsId = ''});
+  final String id, name, cover, subtitle, description, allSongsId;
+  final List<MusicSong> popular;
+  final List<MusicSection> sections; // Releases/Videos/Playlists/Fans
+  bool get isEmpty => name.isEmpty && popular.isEmpty && sections.isEmpty;
+}
+
+MusicArtistDetail _parseArtist(String body) {
+  final j = jsonDecode(body);
+  if (j is! Map) return const MusicArtistDetail(id: '', name: '');
+  List<Map> rows(String k) => [
+        for (final e in (j[k] as List? ?? const []))
+          if (e is Map) e
+      ];
+  return MusicArtistDetail(
+    id: '${j['id'] ?? ''}', name: '${j['name'] ?? ''}',
+    cover: '${j['cover'] ?? ''}',
+    subtitle: '${j['subtitle'] ?? ''}',
+    description: '${j['description'] ?? ''}',
+    allSongsId: '${j['allSongsId'] ?? ''}',
+    popular: [for (final e in rows('popular')) MusicSong.fromJson(e)],
+    sections: [
+      for (final s in rows('sections'))
+        if ('${s['title'] ?? ''}'.isNotEmpty)
+          MusicSection(title: '${s['title']}', items: [
+            for (final e in (s['items'] as List? ?? const []))
+              if (e is Map) MusicCollection.fromJson(e, 'playlist'),
+          ]),
+    ],
+  );
+}
+
+
+/// Synced/plain lyrics (Part 8, LRCLIB).
+class MusicLyrics {
+  const MusicLyrics({this.synced = const [], this.plain = '',
+    this.instrumental = false});
+  final List<({double t, String text})> synced;
+  final String plain;
+  final bool instrumental;
+  bool get isEmpty => synced.isEmpty && plain.trim().isEmpty;
+  factory MusicLyrics.fromJson(Map j) => MusicLyrics(
+      synced: [for (final e in (j['synced'] as List? ?? const []))
+        if (e is Map)
+          (t: (e['t'] as num?)?.toDouble() ?? 0,
+           text: '${e['text'] ?? ''}')],
+      plain: '${j['plain'] ?? ''}',
+      instrumental: j['instrumental'] == true);
+}
+
+
+/// Resolved audio (Part 11): which fallback source won and
+/// whether it is only a 30-second preview.
+class MusicStream {
+  const MusicStream({required this.url, this.source = '',
+    this.preview = false, this.mimeType = '',
+    this.headers = const {}});
+  final String url, source, mimeType;
+  final bool preview;
+  final Map<String, String> headers;
+  String get ext => mimeType.contains('mpeg') || preview ? 'mp3'
+      : mimeType.contains('webm') ? 'webm' : 'm4a';
+}

@@ -2589,10 +2589,21 @@ List<(String, Map<String, String>)> _posterCandidates(JavItem item) {
   final Set<String> seen = <String>{};
   void add(String url, Map<String, String> headers) {
     if (url.isEmpty || !seen.add(url)) return;
-    directs.add((url, headers));
     final String proxy = workerImgProxy(url);
-    if (seen.add(proxy)) {
-      proxies.add((proxy, const <String, String>{}));
+    final String host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+    if (host == 'img.supjav.com' || host.endsWith('.supjav.com')) {
+      // Old app proof (2026-12-20): img.supjav.com direct
+      // hangs/403s on the phone; proxy-first with SupJav
+      // referer fixed it, direct stays as fallback.
+      if (seen.add(proxy)) {
+        directs.add((proxy, const <String, String>{}));
+      }
+      directs.add((url, headers));
+    } else {
+      directs.add((url, headers));
+      if (seen.add(proxy)) {
+        proxies.add((proxy, const <String, String>{}));
+      }
     }
   }
 
@@ -2654,6 +2665,12 @@ Widget _itemPoster(JavItem item,
       // now reaches the same state via didUpdateWidget.
       key: ValueKey<String>('poster:${item.code}:${item.url}'),
       candidates: _posterCandidates(item),
+      // SupJav posters: proxy hedge 700ms, not 3s — direct
+      // CDN hangs were the blank-grid wait (2026-12-31).
+      hedge: (item.poster.contains('supjav.com') ||
+              item.posterAlt.contains('supjav.com'))
+          ? const Duration(milliseconds: 700)
+          : const Duration(milliseconds: 3000),
       cacheWidth: cacheWidth,
       // Part2/19: card poster always fills its tile edge-to-edge
       // (cover, never contain/letterbox). A portrait poster in a
@@ -2741,16 +2758,15 @@ _FreshKind? _freshKindOf(JavItem item) {
   return _FreshKind.newBadge;
 }
 
-/// Hub serial order (Ruposh 2026-12-31): JUST IN (<=6h) all
-/// first, then NEW (12-24h), then LATEST (6-12h) — his exact
-/// tier order, even though NEW is older than LATEST — then
-/// every non-badge poster. Badge posters never interleave
-/// with non-badge ones further down, whatever page they
-/// arrived on. Lower tier sorts first.
+/// Hub serial order (Ruposh corrected 2026-12-31): 1 JUST IN
+/// (<=6h), 2 LATEST (6-12h), 3 NEW (12-24h), then every
+/// non-badge poster. Badge posters never interleave with
+/// non-badge ones further down, whatever page they arrived
+/// on. Lower tier sorts first.
 int _freshTierOf(JavItem item) => switch (_freshKindOf(item)) {
       _FreshKind.justIn => 0,
-      _FreshKind.newBadge => 1,
-      _FreshKind.latest => 2,
+      _FreshKind.latest => 1,
+      _FreshKind.newBadge => 2,
       null => 3,
     };
 
@@ -3393,10 +3409,20 @@ void _prefetchGridPosters(List<JavItem> items, int from) {
       <(String, Map<String, String>)>[];
   for (int i = from + 4; i < items.length && entries.length < 6; i++) {
     final JavItem it = items[i];
-    if (!isRealPosterUrl(it.poster)) continue;
-    if (_gridPrefetched.add(it.poster)) {
-      entries.add(
-          (it.poster, imageHeadersFor(it.poster, siteId: it.site)));
+    // Warm alt too when primary is missing/SupJav-CDN: the
+    // card chain falls to alt/proxy, and an unwarmed alt was
+    // the slow blank (Ruposh 2026-12-31).
+    final String warm = isRealPosterUrl(it.poster) &&
+            !it.poster.contains('img.supjav.com')
+        ? it.poster
+        : (isRealPosterUrl(it.posterAlt) ? it.posterAlt : it.poster);
+    if (!isRealPosterUrl(warm)) continue;
+    if (_gridPrefetched.add(warm)) {
+      entries.add((warm, imageHeadersFor(warm, siteId: it.site)));
+    }
+    if (warm.contains('img.supjav.com') &&
+        _gridPrefetched.add(workerImgProxy(warm))) {
+      entries.add((workerImgProxy(warm), const <String, String>{}));
     }
   }
   if (entries.isEmpty) return;
@@ -3488,20 +3514,81 @@ Widget _morePlaceholder(BuildContext context, {bool portrait = false}) =>
 /// (16:9 landscape, portrait poster tall) and each COLUMN
 /// flows at its own height — the old equal-height row left a
 /// big blank under a landscape card beside a portrait one.
-/// Built in lazy blocks of 24 so scroll stays smooth (no
-/// whole-list build, no frame-drop regression); inside a
-/// block the left column takes even items, right odd, so
-/// reading order is preserved as closely as masonry allows.
-/// Only the block tail can leave a small gap, never a
-/// per-row one. Hentai portrait keeps its 3/4 poster.
-const int _masonryBlock = 24;
+/// Hentai portrait keeps its 3/4 poster.
+/// Truly independent columns, no row/block gap (Ruposh
+/// 2026-12-31 screenshot: huge black gap under SQTE-748).
+/// Even/odd assignment let one column run a full card taller
+/// than the other, and the block boundary froze that diff as
+/// blank space. Now each card, in serial order (badge order
+/// JUST IN > LATEST > NEW is the list order, untouched), goes
+/// to whichever column is currently SHORTER by estimated card
+/// height, so column tops stay monotonic with list order and
+/// heights never drift more than one card apart. Lazy blocks
+/// are cut only where the two columns have balanced to within
+/// a few dp, so a block boundary leaves no visible gap; the
+/// next block starts both columns level again.
+typedef _MasonryBlock = (List<int>, List<int>);
+final Map<String, List<_MasonryBlock>> _masonryPlans =
+    <String, List<_MasonryBlock>>{};
+
+double _estCardHeight(JavItem? it, bool portrait) {
+  if (portrait) return 4 / 3 + 0.15;
+  if (it == null) return 9 / 16 + 0.25;
+  double a = _posterAspectCache[it.poster] ??
+      _posterAspectCache[it.posterAlt] ??
+      _JavCardState._urlAspect(it.poster) ??
+      _JavCardState._urlAspect(it.posterAlt) ??
+      16 / 9;
+  a = a.clamp(0.55, 2.2).toDouble();
+  // Code row + title (1 or 2 lines) + gaps, in column widths.
+  final double text = it.title.length > 30 ? 0.25 : 0.19;
+  return 1 / a + text + 0.03;
+}
+
+List<_MasonryBlock> _masonryPlan(
+    List<JavItem> shown, bool loadingMore, bool portrait) {
+  final int total = shown.length + (loadingMore ? 2 : 0);
+  if (total <= 0) return const <_MasonryBlock>[];
+  final String key =
+      '${shown.length}|$loadingMore|$portrait|${shown.first.url}|${shown.last.url}';
+  final List<_MasonryBlock>? hit = _masonryPlans[key];
+  if (hit != null) return hit;
+  final List<_MasonryBlock> blocks = <_MasonryBlock>[];
+  List<int> left = <int>[], right = <int>[];
+  double lh = 0, rh = 0;
+  for (int i = 0; i < total; i++) {
+    final double h =
+        _estCardHeight(i < shown.length ? shown[i] : null, portrait);
+    if (lh <= rh) {
+      left.add(i);
+      lh += h;
+    } else {
+      right.add(i);
+      rh += h;
+    }
+    final int n = left.length + right.length;
+    // Cut a lazy block only near a balance point (diff under
+    // 0.22 column widths) so no big gap shows; force a cut at
+    // 36 so laziness survives a pathological run.
+    if ((n >= 6 && (lh - rh).abs() < 0.22) || n >= 36) {
+      blocks.add((left, right));
+      left = <int>[];
+      right = <int>[];
+      lh = 0;
+      rh = 0;
+    }
+  }
+  if (left.isNotEmpty || right.isNotEmpty) blocks.add((left, right));
+  if (_masonryPlans.length > 24) _masonryPlans.clear();
+  _masonryPlans[key] = blocks;
+  return blocks;
+}
 
 Widget _cardBlock(List<JavItem> shown, int block,
     {bool portrait = false, bool loadingMore = false}) {
-  final int total = shown.length + (loadingMore ? 2 : 0);
-  final int start = block * _masonryBlock;
-  final int end =
-      start + _masonryBlock > total ? total : start + _masonryBlock;
+  final List<_MasonryBlock> plan =
+      _masonryPlan(shown, loadingMore, portrait);
+  if (block >= plan.length) return const SizedBox.shrink();
   Widget cell(int i) {
     if (i >= shown.length) {
       return _morePlaceholderCell(portrait: portrait);
@@ -3512,10 +3599,10 @@ Widget _cardBlock(List<JavItem> shown, int block,
         child: JavCard(item: shown[i], wide: true, portrait: portrait));
   }
 
-  Widget column(int parity) => Column(
+  Widget column(List<int> idx) => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          for (int i = start + parity; i < end; i += 2)
+          for (final int i in idx)
             Padding(
               padding: const EdgeInsets.only(bottom: 4),
               child: cell(i),
@@ -3525,9 +3612,9 @@ Widget _cardBlock(List<JavItem> shown, int block,
   return Row(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: <Widget>[
-      Expanded(child: column(0)),
+      Expanded(child: column(plan[block].$1)),
       const SizedBox(width: 6),
-      Expanded(child: column(1)),
+      Expanded(child: column(plan[block].$2)),
     ],
   );
 }
@@ -3535,10 +3622,9 @@ Widget _cardBlock(List<JavItem> shown, int block,
 Widget _morePlaceholderCell({bool portrait = false}) => Builder(
     builder: (BuildContext c) => _morePlaceholder(c, portrait: portrait));
 
-int _blockCount(int items, bool loadingMore) {
-  final int total = items + (loadingMore ? 2 : 0);
-  return total <= 0 ? 0 : (total + _masonryBlock - 1) ~/ _masonryBlock;
-}
+int _blockCount(List<JavItem> shown, bool loadingMore,
+        {bool portrait = false}) =>
+    _masonryPlan(shown, loadingMore, portrait).length;
 
 Widget _grid(BuildContext context, List<JavItem> items,
     {bool shrink = false,
@@ -3574,7 +3660,7 @@ Widget _grid(BuildContext context, List<JavItem> items,
         bottomPad && shown.length <= 10
             ? MediaQuery.sizeOf(context).height * 0.8
             : 6),
-    itemCount: _blockCount(shown.length, loadingMore),
+    itemCount: _blockCount(shown, loadingMore, portrait: portrait),
     addRepaintBoundaries: false,
     addAutomaticKeepAlives: false,
     itemBuilder: (BuildContext context, int block) => _cardBlock(
@@ -3598,7 +3684,7 @@ Widget _gridSliver(BuildContext context, List<JavItem> items,
   return SliverPadding(
     padding: const EdgeInsets.all(6),
     sliver: SliverList.builder(
-      itemCount: _blockCount(shown.length, false),
+      itemCount: _blockCount(shown, false),
       addRepaintBoundaries: false,
       addAutomaticKeepAlives: false,
       itemBuilder: (BuildContext context, int block) =>
@@ -6726,7 +6812,8 @@ class AdultHubScreen extends StatefulWidget {
   State<AdultHubScreen> createState() => _AdultHubState();
 }
 
-class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
+class _AdultHubState extends State<AdultHubScreen>
+    with _GateLoad, SingleTickerProviderStateMixin {
   // Session cache (Ruposh 2026-12-30): leaving to another tab
   // and coming back must NOT re-search / re-fetch the feed.
   // Even if this State is recreated, the last feed/search,
@@ -6767,6 +6854,13 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
   AdultSearchFilter get _filter => _sharedFilter;
   bool _savedOnly = false;
   bool _filterOpen = false;
+  // Filter dropdown smooth open/close (Ruposh 2026-12-31):
+  // one controller drives search collapse, panel expand and
+  // pinned-header height together (t 0 closed -> 1 open).
+  late final AnimationController _filterAnim = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 300));
+  late final Animation<double> _filterCurve = CurvedAnimation(
+      parent: _filterAnim, curve: Curves.easeOutCubic);
   List<JavItem> _items = <JavItem>[];
   bool _busy = true;
   bool _moreBusy = false;
@@ -6971,6 +7065,9 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
   @override
   void initState() {
     super.initState();
+    _filterAnim.addListener(() {
+      if (mounted) setState(() {});
+    });
     if (AdultGate.open && _cacheFresh) {
       _restored = true;
       _items = List<JavItem>.of(_cacheItems);
@@ -7005,6 +7102,7 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
 
   @override
   void dispose() {
+    _filterAnim.dispose();
     _saveCache();
     _VerifyState.rev.removeListener(_onVerifyRev);
     _scroll.removeListener(_maybeMore);
@@ -7271,11 +7369,9 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
     // bar and drew white/grey shadow streaks across search,
     // Filter/Category and the filter panel. Flat translucent
     // fill + hairline border keeps the glass feel, no streak.
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(999),
-        color: Colors.black.withValues(alpha: 0.72),
-      ),
+    return LiquidGlass(
+      radius: 999,
+      blur: 8,
       child: Material(
         color: Colors.transparent,
         child: InkWell(
@@ -7311,21 +7407,39 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
     );
   }
 
-  Widget _stickyBar(BuildContext context) {
+  /// [t] = filter dropdown animation 0 (closed) -> 1 (open),
+  /// driven by _filterAnim in build so the search
+  /// collapse, panel expand and pinned-header height all move
+  /// together, smoothly, like the category page dropdown
+  /// (Ruposh 2026-12-31).
+  Widget _stickyBar(BuildContext context, double t) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 6, 14, 6),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          DecoratedBox(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(999),
-              color: Colors.black.withValues(alpha: 0.72),
-            ),
+          // Search bar hides while the filter dropdown is open
+          // (same rule as category page): collapses + fades out,
+          // returns on close. Controller is external, text kept.
+          ClipRect(
+            child: Align(
+              alignment: Alignment.topCenter,
+              heightFactor: (1 - t).clamp(0.0, 1.0),
+              child: IgnorePointer(
+                ignoring: _filterOpen,
+                child: Opacity(
+                  opacity: (1 - t).clamp(0.0, 1.0),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+          LiquidGlass(
+            radius: 999,
+            blur: 8,
             child: Container(
               height: 44,
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(999),
+                color: Colors.white.withValues(alpha: 0.06),
                 border: Border.all(
                     color: Colors.white.withValues(alpha: 0.18)),
               ),
@@ -7367,12 +7481,24 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
               ),
             ),
           ),
-          const SizedBox(height: 6),
+                      const SizedBox(height: 6),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
           Row(
             children: <Widget>[
               Expanded(
                 child: _capsule('Filter', Icons.tune,
                     _filterOpen || _filter.active || _savedOnly, () {
+                  if (!_filterOpen) {
+                    FocusManager.instance.primaryFocus?.unfocus();
+                    _filterAnim.forward();
+                  } else {
+                    _filterAnim.reverse();
+                  }
                   setState(() => _filterOpen = !_filterOpen);
                 }),
               ),
@@ -7383,18 +7509,35 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
               ),
             ],
           ),
-          if (_filterOpen)
-            Padding(
+          // Filter dropdown: smoothly drops open under the
+          // capsules (expand + slide + fade + scale, category
+          // page style) and reverses on close. Always mounted
+          // so the closing animation has content to shrink.
+          ClipRect(
+            child: Align(
+              alignment: Alignment.topCenter,
+              heightFactor: t.clamp(0.0, 1.0),
+              child: IgnorePointer(
+                ignoring: !_filterOpen,
+                child: Opacity(
+                  opacity: t.clamp(0.0, 1.0),
+                  child: Transform.translate(
+                    offset: Offset(0, -14 * (1 - t)),
+                    child: Transform.scale(
+                      scale: 0.96 + 0.04 * t,
+                      alignment: Alignment.topCenter,
+                      child: Padding(
               padding: const EdgeInsets.only(top: 8),
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(20),
-                  color: Colors.black.withValues(alpha: 0.82),
-                ),
+              child: LiquidGlass(
+                radius: 24,
+                // Strong blur: underlying text unreadable,
+                // same as category dropdown.
+                blur: 28,
                 child: Container(
                   padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
                   decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(20),
+                    borderRadius: BorderRadius.circular(24),
+                    color: Colors.black.withValues(alpha: 0.68),
                     border: Border.all(
                         color: Colors.white.withValues(alpha: 0.18)),
                   ),
@@ -7419,7 +7562,13 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                   ),
                 ),
               ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
+          ),
         ],
       ),
     );
@@ -7438,11 +7587,10 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
     final List<List<String>> strip =
         logoStudios.isNotEmpty ? logoStudios : cat.studioList.take(24).toList();
     final List<JavItem> shown = _shown;
-    // Sticky bar height: search 44 + gap 6 + capsules 36 +
-    // padding 12 (+ filter panel when open) + status inset so
-    // the pinned bar never slides under the status bar.
-    final double barH =
-        98 + (_filterOpen ? 200 : 0);
+    // Sticky bar height animates with the dropdown (see
+    // _stickyBar t): closed 98 (search 44 + gap 6 + capsules
+    // 36 + padding 12), open 202 (search hidden, capsules +
+    // filter panel). One tween drives height + content.
     // Black status-bar area (Ruposh 2026-12-30): the phone
     // status/navigation strip above Adult stays solid black,
     // never transparent over scrolling content. Scoped to
@@ -7596,8 +7744,8 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
           SliverPersistentHeader(
             pinned: true,
             delegate: _AdultStickyBarDelegate(
-              height: barH,
-              child: _stickyBar(context),
+              height: 98 + 104 * _filterCurve.value,
+              child: _stickyBar(context, _filterCurve.value),
             ),
           ),
           if (_busy && shown.isEmpty)
@@ -8422,13 +8570,13 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
       ),
       body: Stack(
         children: <Widget>[
-          Column(
-            children: <Widget>[
-              const SizedBox(height: 54),
-              _verifyChips(_verify, _verifyOpened, _q,
-              () => _load(preserve: true)),
-          if (_busy) const LinearProgressIndicator(),
-          Expanded(
+          // Content fills the whole body and scrolls UNDER the
+          // search overlay (Ruposh 2026-12-31): no reserved
+          // black band around the bar, surroundings transparent.
+          // The 54dp clearance lives inside the scrollable as
+          // top padding, so first cards start below the bar
+          // and slide under its liquid glass while scrolling.
+          Positioned.fill(
             child: _busy && _items.isEmpty
                 ? const Center(child: CircularProgressIndicator())
                 : _shown.isEmpty
@@ -8441,7 +8589,7 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
                                 const AlwaysScrollableScrollPhysics(),
                             children: <Widget>[
                               const Padding(
-                                  padding: EdgeInsets.only(top: 24),
+                                  padding: EdgeInsets.only(top: 78),
                                   child: Center(
                                       child: Text(
                                           'Nothing matches the filter — widen the duration'))),
@@ -8467,13 +8615,34 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
                     : _grid(context, _shown,
                         bottomPad: true,
                         controller: _scroll.controller,
-                        loadingMore: _moreBusy),
-              ),
-            ],
+                        loadingMore: _moreBusy,
+                        topPad: _verify.isEmpty ? 54 : 102),
           ),
+          // Verify chips float over the content too (transparent
+          // surroundings), below the search bar.
+          Positioned(
+            left: 0,
+            right: 0,
+            top: 54,
+            child: _verifyChips(_verify, _verifyOpened, _q,
+                () => _load(preserve: true)),
+          ),
+          if (_busy)
+            const Positioned(
+              left: 0,
+              right: 0,
+              top: 0,
+              child: LinearProgressIndicator(),
+            ),
             // Single minimal search overlay (Ruposh 2026-12-31):
             // one capsule only, floats over grid while scrolling.
-            Positioned(
+            // Filter dropdown open = search bar removed from
+            // background (Ruposh 2026-12-31), returns on close.
+            ValueListenableBuilder<bool>(
+              valueListenable: _filterOpen,
+              builder: (BuildContext c, bool open, Widget? w) =>
+                  open ? const SizedBox.shrink() : w!,
+              child: Positioned(
               left: 14,
               right: 14,
               top: 8,
@@ -8483,10 +8652,14 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
                 child: LiquidGlass(
                   radius: 999,
                   sigma: 14,
+                  // Light blur inside the pill only; the area
+                  // around the bar stays fully transparent.
+                  blur: 8,
                   child: Container(
                     height: 38,
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(999),
+                      color: Colors.white.withValues(alpha: 0.06),
                       border: Border.all(
                           color: Colors.white.withValues(alpha: 0.25)),
                     ),
@@ -8530,6 +8703,7 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
                   ),
                 ),
               )
+            ),
             ),
           // Filter overlay dropdown (Ruposh 2026-12-29): পুরো
           // section খোলে না, button-এর নিচে liquid glass
@@ -8582,6 +8756,9 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
                                 child: LiquidGlass(
                                   radius: 24,
                                   sigma: 18,
+                                  // Strong blur: underlying text
+                                  // unreadable (Ruposh 2026-12-31).
+                                  blur: 28,
                                   child: Container(
                                     padding:
                                         const EdgeInsets.all(14),
@@ -8589,7 +8766,7 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
                                       borderRadius:
                                           BorderRadius.circular(24),
                                       color: Colors.black
-                                          .withValues(alpha: 0.45),
+                                          .withValues(alpha: 0.68),
                                       border: Border.all(
                                           color: Colors.white
                                               .withValues(alpha: 0.22)),
@@ -9247,6 +9424,55 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     return switch (src) {
       'FoamGirl' => '$base/category/cosplay/page/${page + 1}/',
       _ => '$base/?paged=${page + 1}',
+    };
+  }
+
+  /// Alternate listing shapes for sources whose home/popular
+  /// page repeats itself (Western listing pages have no JSON
+  /// pagination, Babepedia/Freeones home is a fixed shelf):
+  /// tried in order on a later page when the primary shape
+  /// answers empty or only duplicates, so every source keeps
+  /// loading NEW galleries while scrolling (Ruposh
+  /// 2026-12-31). JAV/EroPuru untouched — JAV already pages.
+  List<String> _altUrlsFor(String src, int page) {
+    final String base = _bases[src] ?? '';
+    if (page == 0 || _q.trim().isNotEmpty) return <String>[];
+    return switch (src) {
+      // Other ranking listings first (each a different shelf),
+      // then category pages, which DO support offset JSON
+      // pagination, rotating so pages keep coming.
+      'Western' => <String>[
+          '$base/recent/?limit=20&offset=${page * 20}',
+          '$base/rating/?limit=20&offset=${page * 20}',
+          '$base/likes/?limit=20&offset=${page * 20}',
+          '$base/views/?limit=20&offset=${page * 20}',
+          '$base/comments/?limit=20&offset=${page * 20}',
+          for (final String c in <String>[
+            'ass', 'milf', 'blonde', 'brunette', 'teen', 'lesbian',
+            'big-tits', 'amateur', 'mature', 'ebony',
+          ])
+            '$base/$c/?offset=${(page - 1) * 20}&limit=20',
+        ],
+      'Babepedia' => <String>[
+          '$base/top100',
+          '$base/mostviewed100',
+          '$base/babegrid',
+          '$base/pornstartop10',
+          '$base/lists',
+        ],
+      'Freeones' => <String>[
+          '$base/photos/?page=${page + 1}',
+          '$base/photos/page/${page + 1}/',
+          '$base/photos/?p=${page + 1}',
+          '$base/?s=&page=${page + 1}',
+        ],
+      'Mitaku' => <String>[
+          'https://mitaku.net/page/${page + 1}/',
+          '$base/?start=${page * 20}',
+        ],
+      _ => <String>[
+          if (_altUrlFor(src, page) != null) _altUrlFor(src, page)!,
+        ],
     };
   }
 
@@ -9969,7 +10195,8 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
   }
 
   Future<List<_GalleryCard>> _loadSource(
-      String src, int page, int gen) async {
+      String src, int page, int gen,
+      {Set<String> avoidKeys = const <String>{}}) async {
     void setState2(String v) {
       // Stale generation must not overwrite current state
       // (failed chip leaking across groups/searches).
@@ -10087,6 +10314,30 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           hiddenFailed = true;
         }
       }
+      // Later page answering empty/only-duplicates: walk the
+      // alternate listing shapes until one seats NEW cards.
+      // Without this Western/Babepedia/Freeones exhausted on
+      // page 1 and only XMoviesForYou kept loading.
+      if (page > 0 &&
+          (cards.isEmpty ||
+              cards.every(
+                  (_GalleryCard c) => avoidKeys.contains(_urlKey(c.url))))) {
+        for (final String alt in _altUrlsFor(src, page)) {
+          final AdultFetchResult rAlt =
+              await adultGet(alt, timeoutSec: 18);
+          if (!rAlt.ok) continue;
+          final List<_GalleryCard> altCards =
+              _parse(rAlt.body, src, _bases[src]!);
+          if (altCards.any(
+              (_GalleryCard c) => !avoidKeys.contains(_urlKey(c.url)))) {
+            cards = altCards;
+            r = rAlt;
+            legitEmpty = false;
+            challenge = false;
+            break;
+          }
+        }
+      }
       // Cosplay home (page 0, no query) answering a real page
       // with zero parseable posts is a broken source/parser,
       // not a legit empty — surface Verify, don't hide it.
@@ -10162,12 +10413,10 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       setState(() => _busy = true);
     }
     final List<String> group = _groups[_src] ?? <String>[_src];
-    // Babepedia/Freeones repeat page 0 on every page: paging
-    // them again only refetches duplicates.
-    if (more) {
-      _exhausted.addAll(
-          group.where((String s) => s == 'Babepedia' || s == 'Freeones'));
-    }
+    // Babepedia/Freeones home repeats page 0, but their
+    // archive/list shapes page fine (see _altUrlsFor) — never
+    // hard-exhaust them (Ruposh 2026-12-31: only XMoviesForYou
+    // kept loading new galleries).
     final List<String> srcs = more
         ? group.where((String s) => !_exhausted.contains(s)).toList()
         : group;
@@ -10257,7 +10506,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
 
     await Future.wait(<Future<void>>[
       for (int i = 0; i < srcs.length; i++)
-        _loadSource(srcs[i], pageFor[srcs[i]] ?? 0, gen)
+        _loadSource(srcs[i], pageFor[srcs[i]] ?? 0, gen, avoidKeys: preKeys)
             .then((List<_GalleryCard> cards) {
           all[i] = cards;
           if (gen == _gen) {
@@ -10552,12 +10801,9 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                   blurRadius: 22,
                   offset: const Offset(0, 8),
                   blurStyle: BlurStyle.outer),
-              BoxShadow(
-                  color: Colors.white
-                      .withValues(alpha: dark ? 0.10 : 0.16),
-                  blurRadius: 26,
-                  offset: const Offset(0, 4),
-                  blurStyle: BlurStyle.outer),
+              // No white outer glow: it painted a pale streak
+              // line under the pill over photos (Ruposh
+              // 2026-12-31).
             ]),
             child: ClipRRect(
               borderRadius: r,
@@ -12802,7 +13048,7 @@ class _JavDetailState extends State<JavDetailScreen>
                         siteName: x.siteName,
                         referer:
                             x.referer.isNotEmpty ? x.referer : x.pageUrl,
-                        status: 1,
+                        status: x.status,
                       ),
                   ],
                   loadVariants: () async {
@@ -12822,7 +13068,7 @@ class _JavDetailState extends State<JavDetailScreen>
                           referer: x.referer.isNotEmpty
                               ? x.referer
                               : x.pageUrl,
-                          status: 1,
+                          status: x.status,
                         ),
                     ];
                   },
@@ -13185,14 +13431,34 @@ class _JavDetailState extends State<JavDetailScreen>
     // (Part7/24). Red beside any green/yellow still never queues.
     final bool onlyRed = ordered.isNotEmpty &&
         ordered.every((AdultServer s) => s.status == 0);
+    // JAV multi-server (Ruposh TYOD-120 2026-12-31): EVERY
+    // website server is its own Source row — SupJav EVS/VAS/
+    // ST/VOE/LUC, JavHD/BestJavPorn buttons alike. The old
+    // stream-only + non-red filter silently dropped every
+    // server whose embed had not resolved to a file yet or
+    // probed red, so Source showed only the green few while
+    // the website listed five. Embed-only/red/checking JAV
+    // rows now seat as embed variants (dot = honest probe
+    // state, green only from probeStream; tap = in-app
+    // autoPlay sniff, never auto-next/head — mini_player
+    // skips embed rows in the play queue). Western/hentai
+    // keep the exact old stream-only behaviour.
+    final bool javMulti = _kind == 'jav' || _kind == 'adult';
+    String rowUrl(AdultServer s) {
+      final String u = urlOf(s);
+      if (u.isNotEmpty || !javMulti) return u;
+      return s.embedUrl.startsWith('http') ? s.embedUrl : '';
+    }
+
     return <MiniVariant>[
       for (final AdultServer s in ordered)
-        if ((s.status != 0 || onlyRed) &&
-            urlOf(s).isNotEmpty &&
-            !isAdStreamUrl(urlOf(s)) &&
-            seenUrl.add(urlOf(s)))
+        if ((javMulti || s.status != 0 || onlyRed) &&
+            rowUrl(s).isNotEmpty &&
+            !isAdStreamUrl(rowUrl(s)) &&
+            seenUrl.add(
+                '${s.site.toLowerCase()}|${s.name.toLowerCase()}|${rowUrl(s)}'))
           MiniVariant(
-            url: urlOf(s),
+            url: rowUrl(s),
             label: s.name,
             siteName: adultSiteName(s.site),
             quality: s.quality,
@@ -13204,6 +13470,7 @@ class _JavDetailState extends State<JavDetailScreen>
             // U identity is proven-JAV only, even if a western
             // source row carried an uncensored/mosaic marker.
             uncensored: _provenJav && s.uncensored,
+            embed: s.streamUrl.isEmpty,
           ),
     ];
   }
@@ -13312,16 +13579,22 @@ class _JavDetailState extends State<JavDetailScreen>
   /// server exists and the click was not proven; a red click
   /// queues last. Only-red rows still try natively last.
   List<MiniVariant> _orderedVariants({AdultServer? first}) {
+    // JAV: red/checking servers stay as Source rows (dot
+    // honest, sorted last by _serverOrder); dropping them
+    // hid website servers (TYOD-120 SupJav VAS/ST/VOE/LUC).
+    final bool javMulti = _kind == 'jav' || _kind == 'adult';
     List<AdultServer> usable = _servers
         .where((AdultServer s) =>
-            s != first && s.status != 0 && !isAdStreamUrl(s.playUrl))
+            s != first &&
+            (javMulti || s.status != 0) &&
+            !isAdStreamUrl(s.playUrl))
         .toList()
       ..sort(_serverOrder);
     // Checking rows (status -1) never sit in a probed queue:
     // beside a proven/yellow rung they only re-head the queue
     // unproven on the next emit (Part8/29). All-checking keeps
     // them (Play Now fast start before any probe lands).
-    if (usable.any((AdultServer s) => s.status >= 1)) {
+    if (!javMulti && usable.any((AdultServer s) => s.status >= 1)) {
       // Checking row WITH an extracted file (probe still
       // running, xMovies Mixdrop Part1) is a real queue row;
       // only stream-less checking rows drop beside probed ones.
@@ -14416,9 +14689,31 @@ Widget studioMorphHeader(
               sigma: 14,
               saturate: true,
               child: Material(
+                // Flat glass: no Material shadow/surface-tint
+                // streak behind the Stars/Studios search pill
+                // (Ruposh 2026-12-31); LiquidGlass blur stays.
+                elevation: 0,
+                shadowColor: Colors.transparent,
+                surfaceTintColor: Colors.transparent,
                 color: Colors.black.withValues(alpha: l(.55, .26)),
                 borderRadius: BorderRadius.circular(999),
-                child: field(t),
+                // No theme-filled inner oval: the input theme's
+                // filled capsule drew the grey shadow streak
+                // across the search bar in Ruposh's screenshot.
+                child: Theme(
+                  data: Theme.of(context).copyWith(
+                    inputDecorationTheme: const InputDecorationTheme(
+                      filled: false,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      disabledBorder: InputBorder.none,
+                      errorBorder: InputBorder.none,
+                      focusedErrorBorder: InputBorder.none,
+                    ),
+                  ),
+                  child: field(t),
+                ),
               ),
             ),
           ),
@@ -15436,6 +15731,13 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                       label: Text(c[1]),
                       selected: sel,
                       showCheckmark: false,
+                      // Flat chips: no shadow streak behind the
+                      // Stars category row (Ruposh 2026-12-31).
+                      elevation: 0,
+                      pressElevation: 0,
+                      shadowColor: Colors.transparent,
+                      selectedShadowColor: Colors.transparent,
+                      surfaceTintColor: Colors.transparent,
                       visualDensity: VisualDensity.compact,
                       selectedColor: Colors.white,
                       backgroundColor:
@@ -15541,6 +15843,11 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                 radius: 999,
                 sigma: 14,
                 child: Material(
+                  // Flat glass, same as the search pill: no
+                  // shadow streak, blur preserved.
+                  elevation: 0,
+                  shadowColor: Colors.transparent,
+                  surfaceTintColor: Colors.transparent,
                   color: Colors.black.withValues(alpha: .35),
                   child: IconButton(
                     tooltip: 'Filters',
@@ -17537,7 +17844,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                     padding: const EdgeInsets.all(10),
                     // Stars Videos: full-ratio rows like the hub.
                     sliver: SliverList.builder(
-                      itemCount: _blockCount(_vids.length, false),
+                      itemCount: _blockCount(_vids, false),
                       addRepaintBoundaries: false,
                       addAutomaticKeepAlives: false,
                       itemBuilder: (BuildContext c, int block) =>
@@ -26435,6 +26742,7 @@ class _PlatformSearchState extends State<_PlatformSearchScreen> with _GateLoad {
                                 child: LiquidGlass(
                                   radius: 24,
                                   sigma: 14,
+                                  blur: 28,
                                   child: Container(
                                     width: 340,
                                     constraints: BoxConstraints(
@@ -26446,7 +26754,7 @@ class _PlatformSearchState extends State<_PlatformSearchScreen> with _GateLoad {
                                       borderRadius:
                                           BorderRadius.circular(24),
                                       color: Colors.black
-                                          .withValues(alpha: 0.35),
+                                          .withValues(alpha: 0.68),
                                       border: Border.all(
                                           color: Colors.white
                                               .withValues(alpha: 0.25)),

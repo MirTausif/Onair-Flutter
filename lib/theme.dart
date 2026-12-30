@@ -803,8 +803,10 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
 /// Trailer/Play Now, AI/AiSlop pills, Hentai float, Manga
 /// search + reader chrome, login, sheets/dialogs, player bars,
 /// DramaRush buttons): fix it here, every place follows.
-/// NO frost blur under the shader — blur-first was the fog the
-/// references reject, and it hid the rim bend. Fallback where
+/// Light frost blur under the shader (Ruposh 2026-12-31):
+/// nav bar + every overlapping liquid-glass search bar gets a
+/// light backdrop blur so text underneath is unreadable, rim
+/// bend kept on top. Fallback where
 /// the shader cannot run (Skia / load failure / Lite): a small
 /// blur only (never the old full fog) + the directional rim,
 /// so no surface goes blank or turns to fog. Perf: ONE shader
@@ -837,8 +839,9 @@ class LiquidGlass extends StatefulWidget {
   /// pill, a sheet thicker still — one bezel for all was wrong.
   final double? thickness;
 
-  /// Extra backdrop blur under the glass (Sports popup only,
-  /// Ruposh: very slight, so text behind stops overlapping).
+  /// Extra backdrop blur under the glass. 0 = light default
+  /// frost (nav/search overlap, Ruposh 2026-12-31); sheets and
+  /// popups pass their stronger value explicitly.
   final double blur;
 
   static FragmentProgram? _program;
@@ -940,12 +943,18 @@ class _LiquidGlassState extends State<LiquidGlass> {
     final r = BorderRadius.circular(widget.radius);
     final shader = _shader;
     final rect = _rect;
-    final lite = gfxOf(context) == 'lite';
+    final gfx = gfxOf(context);
+    final lite = gfx == 'lite';
+    // Light frost, perf-scaled: High 7, Balanced 5, Lite 4 —
+    // enough that underlying text cannot be read through the
+    // nav/search glass, one compose pass, no per-card cost.
+    final double frost =
+        widget.blur > 0 ? widget.blur : (lite ? 4 : (gfx == 'balanced' ? 5 : 7));
     if (shader == null || rect == null || lite) {
       // Fallback is NOT the old full fog: a small blur only, so
       // the backdrop still reads through, plus the directional
       // rim light — closest glass feel without the shader.
-      final soft = widget.blur > 0 ? widget.blur : (widget.sigma / 3).clamp(2.5, 6.0);
+      final soft = frost;
       return ClipRRect(
         borderRadius: r,
         child: BackdropFilter(
@@ -978,19 +987,15 @@ class _LiquidGlassState extends State<LiquidGlass> {
       // thickness (shader caps it under the fold limit).
       ..setFloat(8, bezel * 0.62 * dpr)
       ..setFloat(9, widget.saturate ? 1.08 : 1.02);
-    // ONE pass, no frost underneath: the shader refracts the
-    // SHARP backdrop, centre untouched (sharp, not fog), rim
-    // bent. Cheaper than the old blur+shader pair, too.
+    // Light frost underneath, shader rim bend on top: centre
+    // softly blurred (underlying text unreadable), not fog.
     return ClipRRect(
       borderRadius: r,
       child: BackdropFilter(
         key: _key,
-        filter: widget.blur > 0
-            ? ImageFilter.compose(
-                outer: ImageFilter.shader(shader),
-                inner: ImageFilter.blur(
-                    sigmaX: widget.blur, sigmaY: widget.blur))
-            : ImageFilter.shader(shader),
+        filter: ImageFilter.compose(
+            outer: ImageFilter.shader(shader),
+            inner: ImageFilter.blur(sigmaX: frost, sigmaY: frost)),
         child: widget.child,
       ),
     );

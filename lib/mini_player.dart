@@ -1015,8 +1015,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
       // Label/quality are metadata of the same file, not a
       // different server: including them showed the same stream
       // as duplicated Source rows ("Jav" x N, yellow, Not found).
-      final key =
-          '$hostPath|${v.siteName.toLowerCase()}|${v.audio.toLowerCase()}';
+      // Adult/JAV: same file under two website server labels
+      // (SupJav EVS vs VAS) is two Source rows, not one.
+      final key = v.status != null
+          ? '$hostPath|${v.siteName.toLowerCase()}|${v.label.toLowerCase()}|${v.audio.toLowerCase()}'
+          : '$hostPath|${v.siteName.toLowerCase()}|${v.audio.toLowerCase()}';
       final MiniVariant row = v.label.trim().startsWith('http')
           ? MiniVariant(
               url: v.url,
@@ -3401,10 +3404,16 @@ class _MiniWatchState extends State<MiniWatchScreen>
         // queue as last-resort auto-next, never as Source rows.
         // (If every row failed, the current one still shows so
         // the menu is never empty under the error state.)
+        // Adult/JAV multi-server: EVERY website server shows
+        // (green/yellow/red/checking dot honest); hiding red
+        // rows hid SupJav VAS/ST/VOE/LUC beside green EVS.
+        final bool adultRows =
+            _variants.any((MiniVariant v) => v.status != null);
         List<int> visible = <int>[
           for (var i = 0; i < _variants.length; i++)
-            if (!_failed.contains(_variants[i].url) &&
-                _variants[i].status != 0)
+            if (adultRows ||
+                (!_failed.contains(_variants[i].url) &&
+                    _variants[i].status != 0))
               i,
         ];
         // Every Where website must appear in Source (problem 45:
