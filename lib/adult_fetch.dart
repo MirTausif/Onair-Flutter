@@ -16836,9 +16836,10 @@ Future<List<AdultServer>> _tioServers(
         }
       }
     }
-    episodeUrl = best;
+    final String bestUrl = best!;
+    episodeUrl = bestUrl;
     final AdultFetchResult epPage =
-        await adultGet(best, timeoutSec: 9, referer: pageUrl);
+        await adultGet(bestUrl, timeoutSec: 9, referer: pageUrl);
     body = epPage.ok && !epPage.blocked ? epPage.body : '';
   }
   if (body.isEmpty) return <AdultServer>[];
