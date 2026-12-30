@@ -3733,7 +3733,7 @@ Future<JavTrailer?> _trailerFromSite(
   // seated: Verify. A proven page with no trailer marker is
   // a genuine miss and clears the chip instead.
   if (host == 'javfilms.com') {
-    javFilmsTrailerVerify.value = blocked && !provenAny && !reachable;
+    javFilmsTrailerVerify.value = blocked && !provenAny;
   }
   return null;
 }
