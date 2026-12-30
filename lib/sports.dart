@@ -100,6 +100,11 @@ class _SportsScreenState extends State<SportsScreen> {
   bool _error = false;
   Timer? _poll;
   final _searchCtl = TextEditingController();
+  // Infinite scroll (2026-12-31): vertical lists reveal the
+  // next batch of the already-loaded pool at the bottom instead
+  // of stopping at a fixed cap. Reset when filters change.
+  int _shownSearch = 60, _shownSchedule = 30;
+  String _shownKey = '';
 
   @override
   void initState() {
@@ -504,6 +509,12 @@ class _SportsScreenState extends State<SportsScreen> {
   @override
   Widget build(BuildContext context) {
     final pool = _pool;
+    final shownKey = '$_q|$_cat|$_league';
+    if (shownKey != _shownKey) {
+      _shownKey = shownKey;
+      _shownSearch = 60;
+      _shownSchedule = 30;
+    }
     final live = pool.where((e) => e.live && !e.always).toList()
       ..sort((a, b) => b.viewers.compareTo(a.viewers));
     final trending = [...pool]
@@ -524,7 +535,24 @@ class _SportsScreenState extends State<SportsScreen> {
       backgroundColor: Colors.black,
       body: RefreshIndicator(
         onRefresh: _load,
-        child: ListView(children: [
+        child: NotificationListener<ScrollNotification>(
+          onNotification: (n) {
+            if (n.metrics.axis == Axis.vertical &&
+                n.metrics.pixels >=
+                    n.metrics.maxScrollExtent - 900) {
+              // Reveal next batch of whichever vertical list is
+              // showing; setState only when something can grow.
+              if (_q.trim().isNotEmpty) {
+                if (_shownSearch < pool.length) {
+                  setState(() => _shownSearch += 60);
+                }
+              } else if (_shownSchedule < upcoming.length) {
+                setState(() => _shownSchedule += 30);
+              }
+            }
+            return false;
+          },
+          child: ListView(children: [
           // Search only (Ruposh 2026-12-29: hamburger, DM logo
           // and the DAMITV hero card removed; chips/Trending move up).
           Padding(
@@ -619,16 +647,15 @@ class _SportsScreenState extends State<SportsScreen> {
                     style: const TextStyle(color: Colors.white54)),
               ),
               _rail('Popular Now',
-                  ([..._all]..sort((a, b) => b.viewers.compareTo(a.viewers)))
-                      .take(12)
-                      .toList()),
+                  ([..._all]
+                    ..sort((a, b) => b.viewers.compareTo(a.viewers)))),
             ] else
               for (final e in ([...pool]
                     ..sort((a, b) {
                       if (a.live != b.live) return a.live ? -1 : 1;
                       return b.viewers.compareTo(a.viewers);
                     }))
-                  .take(60))
+                  .take(_shownSearch))
                 ListTile(
                   leading: ClipRRect(
                       borderRadius: BorderRadius.circular(8),
@@ -655,10 +682,10 @@ class _SportsScreenState extends State<SportsScreen> {
               for (final l in const ['Premier League','La Liga','NFL','UFC / MMA','NBA','Motorsports'])
                 _chip(l, _league == l, () => setState(() => _league = _league == l ? '' : l)),
             ])),
-            _rail('Trending Today', trending.take(20).toList(),
+            _rail('Trending Today', trending,
                 accent: tr('Popular')),
             _rail('Live Now', live, accent: 'LIVE'),
-            _rail('Upcoming Matches', upcoming.take(30).toList()),
+            _rail('Upcoming Matches', upcoming),
             if (_cat.isEmpty || _cat == 'fight')
               _rail('Upcoming Fights', fights),
             _leagues(pool),
@@ -698,7 +725,7 @@ class _SportsScreenState extends State<SportsScreen> {
                 Text(tr("Today's Live Sports Schedule"), style: const TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w800)),
               ]),
             ),
-            for (final e in upcoming.take(30))
+            for (final e in upcoming.take(_shownSchedule))
               ListTile(
                 leading: (e.poster.isEmpty && e.badge('home').isEmpty) ? const Icon(Icons.sports, color: Colors.white54) : ClipRRect(borderRadius: BorderRadius.circular(8), child: Image.network(e.poster.isEmpty ? e.badge('home') : e.poster, cacheWidth: 160, width: 64, height: 44, fit: BoxFit.cover, errorBuilder: (_, __, ___) => const SizedBox(width: 64, child: Icon(Icons.sports, color: Colors.white54)))),
                 title: Text(e.name, style: const TextStyle(color: Colors.white)),
@@ -711,7 +738,8 @@ class _SportsScreenState extends State<SportsScreen> {
           // behind the floating nav bar (Upcoming Fights
           // heading was hidden under it, phone 2026-12-30).
           const SizedBox(height: 190),
-        ]),
+          ]),
+        ),
       ),
     );
   }
@@ -828,6 +856,7 @@ class _SportsMiniPageState extends State<_SportsMiniPage> {
   late _Ev _e;
   int _src = 0;
   int _nonce = 0;
+  int _shown = 40;
   final _scroll = ScrollController();
 
   @override
@@ -1108,14 +1137,25 @@ class _SportsMiniPageState extends State<_SportsMiniPage> {
 
   @override
   Widget build(BuildContext context) {
-    final others = [
+    final all = [
       for (final e in widget.matches)
         if (!identical(e, _e)) e
-    ].take(40).toList();
+    ];
+    final others = all.take(_shown).toList();
     return Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
-        child: ListView(controller: _scroll, children: [
+        child: NotificationListener<ScrollNotification>(
+          onNotification: (n) {
+            if (n.metrics.axis == Axis.vertical &&
+                n.metrics.pixels >=
+                    n.metrics.maxScrollExtent - 900 &&
+                _shown < all.length) {
+              setState(() => _shown += 40);
+            }
+            return false;
+          },
+          child: ListView(controller: _scroll, children: [
           _videoArea(),
           const SizedBox(height: 14),
           _chips(),
@@ -1154,7 +1194,8 @@ class _SportsMiniPageState extends State<_SportsMiniPage> {
           const SizedBox(height: 22),
           for (final e in others) _matchCard(e),
           const SizedBox(height: 30),
-        ]),
+          ]),
+        ),
       ),
     );
   }

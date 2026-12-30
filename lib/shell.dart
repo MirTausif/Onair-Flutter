@@ -287,6 +287,11 @@ class _ShellState extends State<Shell>
   late final AnimationController _tabAnim = AnimationController(
       vsync: this, duration: const Duration(milliseconds: 220))
     ..addListener(_tabAnimTick);
+  // Left/right swipe tab switching OFF (Ruposh 2026-12-31:
+  // disturbing; rebuild later only if he asks). Bottom-nav tap,
+  // bubble animation, vertical scroll, carousels and player
+  // gestures are untouched. Flip to true to restore the swipe.
+  static const bool _tabSwipeEnabled = false;
   // Raw-pointer swipe tracking (Listener, not a GestureDetector,
   // so it never enters the gesture arena against inner
   // scrollables/carousels — they keep working untouched).
@@ -598,6 +603,7 @@ class _ShellState extends State<Shell>
   /// routes (manga/gallery/detail) never reach this Listener,
   /// and the bottom mini-player/nav zone is excluded.
   void _swipeDown(PointerDownEvent e) {
+    if (!_tabSwipeEnabled) return;
     if (_swipePointer != null) {
       _innerHScroll = true; // second finger: pinch, not a swipe
       return;

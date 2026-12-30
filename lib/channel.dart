@@ -457,39 +457,90 @@ class _ChannelState extends State<ChannelPage> {
   }
 
   bool _videosLoaded = false, _clipsLoaded = false;
+  // Infinite scroll (2026-12-31): cursor per list. Clips carry
+  // nextCursor (same contract as category clips); videos answer
+  // a root array, so the next cursor is the loaded count (offset)
+  // unless the reply carries its own cursor — if the API ignores
+  // it, dedupe finds nothing new and the list honestly ends.
+  String _videosCursor = '0', _clipsCursor = '0';
+  bool _videosBusy = false, _clipsBusy = false;
+  bool _videosEnd = false, _clipsEnd = false;
+
+  static String _cursorOf(dynamic j) => j is Map
+      ? _s(j['nextCursor'] ?? j['next_cursor'] ?? j['cursor'])
+      : '';
 
   Future<void> _loadLists() async {
     if (listsLoaded) return;
-    final slug = Uri.encodeComponent(widget.slug);
-    try {
-      if (!_videosLoaded) {
-      final j = await kickJson(
-          'https://kick.com/api/v2/channels/$slug/videos?cursor=0&sort=date');
-      final list = j is List ? j : (j is Map ? j['data'] : null);
-      if (list is List) {
-        _videosLoaded = true;
-        if (mounted) {
-          setState(() => videos = [for (final v in list) if (v is Map) v]);
-        }
-      }
-      }
-    } catch (_) {}
-    try {
-      if (!_clipsLoaded) {
-      final j = await kickJson(
-          'https://kick.com/api/v2/channels/$slug/clips?cursor=0&sort=view');
-      final list = j is Map ? (j['clips'] ?? j['data']) : j;
-      if (list is List) {
-        _clipsLoaded = true;
-        if (mounted) {
-          setState(() => clips = [for (final v in list) if (v is Map) v]);
-        }
-      }
-      }
-    } catch (_) {}
+    if (!_videosLoaded) await _loadMoreVideos();
+    if (!_clipsLoaded) await _loadMoreClips();
     // Latch only when BOTH halves landed: one success used to stop
     // the failed half retrying forever.
     listsLoaded = _videosLoaded && _clipsLoaded;
+  }
+
+  Future<void> _loadMoreVideos() async {
+    if (_videosBusy || _videosEnd) return;
+    _videosBusy = true;
+    try {
+      final slug = Uri.encodeComponent(widget.slug);
+      final j = await kickJson('https://kick.com/api/v2/channels/$slug'
+          '/videos?cursor=${Uri.encodeQueryComponent(_videosCursor)}'
+          '&sort=date');
+      final list = j is List ? j : (j is Map ? j['data'] : null);
+      if (list is! List) return;
+      _videosLoaded = true;
+      if (!mounted) return;
+      setState(() {
+        final seen = {for (final v in videos) '${v['id']}'};
+        final fresh = [
+          for (final v in list)
+            if (v is Map && seen.add('${v['id']}')) v
+        ];
+        videos = [...videos, ...fresh];
+        final cur = _cursorOf(j);
+        _videosCursor = cur.isNotEmpty ? cur : '${videos.length}';
+        if (list.isEmpty || fresh.isEmpty) _videosEnd = true;
+      });
+    } catch (_) {
+      // First page failed: _videosLoaded stays false so the tab
+      // tap / bottom scroll retries; a later page failing ends
+      // paging instead of hammering on every scroll tick.
+      if (_videosLoaded) _videosEnd = true;
+    } finally {
+      _videosBusy = false;
+    }
+  }
+
+  Future<void> _loadMoreClips() async {
+    if (_clipsBusy || _clipsEnd) return;
+    _clipsBusy = true;
+    try {
+      final slug = Uri.encodeComponent(widget.slug);
+      final j = await kickJson('https://kick.com/api/v2/channels/$slug'
+          '/clips?cursor=${Uri.encodeQueryComponent(_clipsCursor)}'
+          '&sort=view');
+      final list = j is Map ? (j['clips'] ?? j['data']) : j;
+      if (list is! List) return;
+      _clipsLoaded = true;
+      if (!mounted) return;
+      setState(() {
+        final seen = {for (final v in clips) '${v['id']}'};
+        final fresh = [
+          for (final v in list)
+            if (v is Map && seen.add('${v['id']}')) v
+        ];
+        clips = [...clips, ...fresh];
+        _clipsCursor = _cursorOf(j);
+        // No cursor / empty page = truly ended. A duplicate-only
+        // page still advances through its new cursor.
+        if (list.isEmpty || _clipsCursor.isEmpty) _clipsEnd = true;
+      });
+    } catch (_) {
+      if (_clipsLoaded) _clipsEnd = true;
+    } finally {
+      _clipsBusy = false;
+    }
   }
 
   Future<void> _loadSimilar() async {
@@ -757,11 +808,24 @@ class _ChannelState extends State<ChannelPage> {
       return Center(
           child: Text(isClip ? 'No clips yet.' : 'No videos yet.'));
     }
-    return ListView.builder(
-      addAutomaticKeepAlives: false,
-      padding: const EdgeInsets.all(14),
-      itemCount: list.length,
-      itemBuilder: (_, i) => _vodTile(list[i], isClip),
+    return NotificationListener<ScrollNotification>(
+      onNotification: (n) {
+        if (n.metrics.axis == Axis.vertical &&
+            n.metrics.pixels >= n.metrics.maxScrollExtent - 600) {
+          if (isClip) {
+            _loadMoreClips();
+          } else {
+            _loadMoreVideos();
+          }
+        }
+        return false;
+      },
+      child: ListView.builder(
+        addAutomaticKeepAlives: false,
+        padding: const EdgeInsets.all(14),
+        itemCount: list.length,
+        itemBuilder: (_, i) => _vodTile(list[i], isClip),
+      ),
     );
   }
 

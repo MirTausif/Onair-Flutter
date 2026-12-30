@@ -945,7 +945,7 @@ class _LiquidGlassState extends State<LiquidGlass> {
       // Fallback is NOT the old full fog: a small blur only, so
       // the backdrop still reads through, plus the directional
       // rim light — closest glass feel without the shader.
-      final soft = (widget.sigma / 3).clamp(2.5, 6.0);
+      final soft = widget.blur > 0 ? widget.blur : (widget.sigma / 3).clamp(2.5, 6.0);
       return ClipRRect(
         borderRadius: r,
         child: BackdropFilter(
@@ -1009,7 +1009,7 @@ class GlassSheet extends StatelessWidget {
       required this.child,
       this.radius = 30,
       this.topOnly = false,
-      this.blur = 0});
+      this.blur = 28});
   final Widget child;
   final double radius;
 
@@ -1059,7 +1059,7 @@ Future<T?> showGlassDialog<T>(
         // Light backdrop softening only — the old sigma-14 fog
         // behind every dialog is gone.
         return BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 6, sigmaY: 6),
+          filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
           child: Builder(builder: builder),
         );
       },
@@ -1281,7 +1281,7 @@ class _GlassMenuButtonState<T> extends State<GlassMenuButton<T>> {
 /// backgroundColor: transparent, showDragHandle: false.
 class GlassMenuSheet extends StatelessWidget {
   const GlassMenuSheet(
-      {super.key, required this.child, this.radius = 26, this.blur = 0});
+      {super.key, required this.child, this.radius = 26, this.blur = 28});
   final Widget child;
   final double radius;
   final double blur;
@@ -1297,8 +1297,8 @@ class GlassMenuSheet extends StatelessWidget {
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: dark
-              ? Colors.black.withValues(alpha: .46)
-              : Colors.white.withValues(alpha: .60),
+              ? Colors.black.withValues(alpha: .68)
+              : Colors.white.withValues(alpha: .80),
           borderRadius:
               BorderRadius.vertical(top: Radius.circular(radius)),
           border: Border.all(color: tx.withValues(alpha: .14)),
@@ -1326,7 +1326,7 @@ Future<T?> showGlassMenuSheet<T>({
   required BuildContext context,
   required WidgetBuilder builder,
   bool isScrollControlled = false,
-  double blur = 0,
+  double blur = 28,
 }) =>
     showModalBottomSheet<T>(
       context: context,
@@ -1385,8 +1385,8 @@ class _PickState<T> extends State<Pick<T>> {
           decoration: BoxDecoration(
             borderRadius: const BorderRadius.vertical(top: Radius.circular(30)),
             color: Theme.of(sheet).brightness == Brightness.dark
-                  ? Colors.black.withValues(alpha: .46)
-                  : Colors.white.withValues(alpha: .60),
+                  ? Colors.black.withValues(alpha: .68)
+                  : Colors.white.withValues(alpha: .80),
           ),
           child: Builder(builder: (sheet) {
         final entries = items.entries.toList(growable: false);

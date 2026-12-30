@@ -114,6 +114,13 @@ class MangaCharactersSection extends StatefulWidget {
 
 class _MangaCharactersSectionState extends State<MangaCharactersSection> {
   List<AnimeCharacter>? _chars;
+  // Infinite rail (Ruposh 2026-12-31): horizontal near-end
+  // pages the popular list; SEE ALL keeps its own paging.
+  int _page = 1;
+  bool _moreBusy = false;
+  bool _noMore = false;
+  int _emptyStreak = 0;
+  int _staleStreak = 0;
 
   @override
   void initState() {
@@ -126,6 +133,10 @@ class _MangaCharactersSectionState extends State<MangaCharactersSection> {
     super.didUpdateWidget(old);
     if (old.adultOnly != widget.adultOnly) {
       _chars = null;
+      _page = 1;
+      _noMore = false;
+      _emptyStreak = 0;
+      _staleStreak = 0;
       _load();
     }
   }
@@ -140,7 +151,51 @@ class _MangaCharactersSectionState extends State<MangaCharactersSection> {
       setState(() => _chars = const <AnimeCharacter>[]);
       return;
     }
-    setState(() => _chars = rows);
+    setState(() {
+      _chars = rows;
+      _page = 1;
+      _noMore = rows.length < 18;
+    });
+  }
+
+  Future<void> _loadMore() async {
+    if (_moreBusy || _noMore || _chars == null || _chars!.isEmpty) {
+      return;
+    }
+    if (!_gateOpen(widget.adultOnly)) return;
+    _moreBusy = true;
+    final bool adult = widget.adultOnly && AdultGate.open;
+    List<AnimeCharacter> next;
+    try {
+      next = await AnimeCharacterService(allowAdult: adult)
+          .popularCharacters(page: _page + 1, limit: 18);
+    } catch (_) {
+      next = const <AnimeCharacter>[];
+    }
+    if (!mounted) return;
+    _moreBusy = false;
+    if (!_gateOpen(widget.adultOnly)) return;
+    if (next.isEmpty) {
+      // Transient empty retries the same page on the next
+      // near-end hit; 3 empties = truly exhausted.
+      if (++_emptyStreak >= 3) _noMore = true;
+      return;
+    }
+    _emptyStreak = 0;
+    _page++;
+    final Set<String> seen = <String>{
+      for (final AnimeCharacter c in _chars!) '${c.source}:${c.id}',
+    };
+    final List<AnimeCharacter> add = next
+        .where((AnimeCharacter c) => seen.add('${c.source}:${c.id}'))
+        .toList();
+    if (next.length < 18) _noMore = true;
+    if (add.isEmpty) {
+      if (++_staleStreak >= 2) _noMore = true;
+      return;
+    }
+    _staleStreak = 0;
+    setState(() => _chars = <AnimeCharacter>[..._chars!, ...add]);
   }
 
   @override
@@ -183,7 +238,16 @@ class _MangaCharactersSectionState extends State<MangaCharactersSection> {
       ),
       SizedBox(
         height: 196,
-        child: ListView.builder(
+        child: NotificationListener<ScrollNotification>(
+          onNotification: (ScrollNotification n) {
+            if (n.depth == 0 &&
+                n.metrics.axis == Axis.horizontal &&
+                n.metrics.extentAfter < 500) {
+              _loadMore();
+            }
+            return false;
+          },
+          child: ListView.builder(
                 scrollDirection: Axis.horizontal,
                 clipBehavior: Clip.none,
                 cacheExtent: 600,
@@ -194,6 +258,7 @@ class _MangaCharactersSectionState extends State<MangaCharactersSection> {
                     child: _charCard(context, chars[i],
                         adultOnly: widget.adultOnly)),
               ),
+        ),
       ),
     ]);
   }
@@ -218,6 +283,8 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
   int _page = 1;
   bool _moreBusy = false;
   bool _noMore = false;
+  int _emptyStreak = 0;
+  int _staleStreak = 0;
   final ScrollController _scroll = ScrollController();
 
   bool get _adult => widget.adultOnly && AdultGate.open;
@@ -280,6 +347,8 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
       setState(() {
         _page = 1;
         _noMore = false;
+        _emptyStreak = 0;
+        _staleStreak = 0;
       });
       return;
     }
@@ -287,6 +356,8 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
       _rows = rows;
       _page = 1;
       _noMore = rows.length < 24;
+      _emptyStreak = 0;
+      _staleStreak = 0;
     });
     _maybeFill();
   }
@@ -316,6 +387,8 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
         _rows = rows;
         _page = 1;
         _noMore = rows.length < 24;
+        _emptyStreak = 0;
+        _staleStreak = 0;
       });
       _maybeFill();
     });
@@ -338,9 +411,15 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
     final String q = _query;
     final int wantPage = _page + 1;
     setState(() => _moreBusy = true);
-    final List<AnimeCharacter> next = q.isEmpty
-        ? await _svc.popularCharacters(page: wantPage, limit: 24)
-        : await _svc.searchCharacters(q, limit: 24, page: wantPage);
+    List<AnimeCharacter> next;
+    try {
+      next = q.isEmpty
+          ? await _svc.popularCharacters(page: wantPage, limit: 24)
+          : await _svc.searchCharacters(q, limit: 24, page: wantPage);
+    } catch (_) {
+      // A thrown lane must not leave _moreBusy stuck true.
+      next = const <AnimeCharacter>[];
+    }
     if (!mounted || !_gateOpen(widget.adultOnly)) return;
     if (_query != q) {
       // Search changed while this page was loading: stale page must
@@ -348,25 +427,47 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
       setState(() => _moreBusy = false);
       return;
     }
+    bool addedAny = false;
+    bool stalePage = false;
     setState(() {
       _moreBusy = false;
       if (next.isEmpty) {
-        _noMore = true;
+        // Transient empty retries the same page on the next
+        // bottom hit; only 3 empties mean truly exhausted.
+        if (++_emptyStreak >= 3) _noMore = true;
       } else {
+        _emptyStreak = 0;
         _page++;
         final Set<String> seen = <String>{
           for (final AnimeCharacter c in _rows ?? const <AnimeCharacter>[])
             '${c.source}:${c.id}',
         };
-        _rows = <AnimeCharacter>[
-          ...?_rows,
-          ...next.where(
-              (AnimeCharacter c) => seen.add('${c.source}:${c.id}')),
-        ];
-        _noMore = next.length < 24;
+        final List<AnimeCharacter> add = next
+            .where((AnimeCharacter c) =>
+                seen.add('${c.source}:${c.id}'))
+            .toList();
+        addedAny = add.isNotEmpty;
+        stalePage = !addedAny;
+        _rows = <AnimeCharacter>[...?_rows, ...add];
+        if (next.length < 24) {
+          _noMore = true;
+        } else if (stalePage) {
+          // Full page of repeats (lane ignoring page): end
+          // after 2 stale pages, never spin forever.
+          if (++_staleStreak >= 2) _noMore = true;
+        } else {
+          _staleStreak = 0;
+        }
       }
     });
-    _maybeFill();
+    if (stalePage && !_noMore) {
+      // Page cursor advanced but nothing seated: fetch the
+      // next page without waiting for a scroll wiggle.
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => _loadMore());
+    } else {
+      _maybeFill();
+    }
   }
 
   void _retry() {

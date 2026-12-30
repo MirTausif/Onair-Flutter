@@ -229,8 +229,19 @@ Future<dynamic> _pipedData(String path) async {
   }
   if (uri.path == '/search') {
     final q = uri.queryParameters['q'] ?? '';
+    final page = int.tryParse(uri.queryParameters['page'] ?? '') ?? 1;
+    final cont = uri.queryParameters['continuation'] ?? '';
+    // Piped pages by nextpage token, not page number: without a
+    // token from the previous Piped page this lane cannot answer
+    // page 2+ (returning page 1 again would only duplicate).
+    if (page > 1 && cont.isEmpty) {
+      throw const HttpException('no piped nextpage token');
+    }
     final j = await race(
-        '/search?q=${Uri.encodeQueryComponent(q)}&filter=all',
+        page > 1
+            ? '/nextpage/search?q=${Uri.encodeQueryComponent(q)}'
+                '&filter=all&nextpage=${Uri.encodeQueryComponent(cont)}'
+            : '/search?q=${Uri.encodeQueryComponent(q)}&filter=all',
         accept: (v) => v is Map && v['items'] is List);
     var items = _pipedItems((j as Map)['items']);
     if (uri.queryParameters['duration'] == 'short') {
@@ -247,7 +258,14 @@ Future<dynamic> _pipedData(String path) async {
           if (v['liveNow'] == true) v
       ];
     }
-    return items;
+    // Carry the nextpage token back as a sentinel row (no
+    // videoId / not a channel, so the UI filters it out of the
+    // list and keeps only the token for the next page).
+    final token = _s((j as Map)['nextpage']);
+    return [
+      ...items,
+      if (token.isNotEmpty) {'type': '__nextpage', 'token': token},
+    ];
   }
   if (seg.length == 2 && seg[0] == 'videos') {
     final j = await race('/streams/${seg[1]}',
@@ -289,12 +307,32 @@ Future<dynamic> _pipedData(String path) async {
       'subCount': _n(m['subscriberCount']),
       'description': _s(m['description']),
       'latestVideos': _pipedItems(m['relatedStreams']),
+      'continuation': _s(m['nextpage']),
+    };
+  }
+  if (seg.length == 3 && seg[0] == 'channels' && seg[2] == 'videos') {
+    final cont = uri.queryParameters['continuation'] ?? '';
+    if (cont.isEmpty) throw const HttpException('no continuation');
+    final j = await race(
+        '/nextpage/channel/${seg[1]}'
+        '?nextpage=${Uri.encodeQueryComponent(cont)}',
+        accept: (v) => v is Map && v['relatedStreams'] is List);
+    final m = j as Map;
+    return {
+      'videos': _pipedItems(m['relatedStreams']),
+      'continuation': _s(m['nextpage']),
     };
   }
   if (seg.length == 2 && seg[0] == 'comments') {
-    final j = await race('/comments/${seg[1]}',
+    final cont = uri.queryParameters['continuation'] ?? '';
+    final j = await race(
+        cont.isEmpty
+            ? '/comments/${seg[1]}'
+            : '/nextpage/comments/${seg[1]}'
+                '?nextpage=${Uri.encodeQueryComponent(cont)}',
         accept: (v) => v is Map && v['comments'] is List);
     return {
+      'continuation': _s((j as Map)['nextpage']),
       'comments': [
         for (final c in (j as Map)['comments'] as List)
           if (c is Map)
@@ -1331,6 +1369,11 @@ class _YouTubeState extends State<YouTubeScreen> {
   Map? channelInfo;
   bool loading = true, failed = false, subscribed = false;
   int request = 0;
+  // Infinite scroll (2026-12-31) paging state, reset by _load.
+  int _page = 1, _subsLoaded = 0;
+  String _continuation = '';
+  bool _moreBusy = false, _noMore = false, _channelPaged = false;
+  DateTime? _moreFailedAt;
   final searchBox = TextEditingController();
 
   bool get _isChannel => widget.channelId != null;
@@ -1392,6 +1435,31 @@ class _YouTubeState extends State<YouTubeScreen> {
     return '';
   }
 
+  /// One batch of subscriptions (12 channels), latest videos
+  /// each, newest first. Bottom scroll loads the next batch.
+  Future<List<Map>> _fetchSubs(int start, int mine) async {
+    final pages = <dynamic>[];
+    final subList = subs.skip(start).take(12).toList();
+    for (var i = 0; i < subList.length; i += 4) {
+      if (mine != request) return [];
+      pages.addAll(await Future.wait([
+        for (final s in subList.skip(i).take(4))
+          _yt('/channels/${Uri.encodeComponent(_s(s['id']))}')
+              .then<dynamic>((j) => j, onError: (_) => null)
+      ]));
+    }
+    if (mine != request) return [];
+    final all = <Map>[];
+    for (final j in pages) {
+      final latest = j is Map ? j['latestVideos'] : null;
+      if (latest is List) {
+        all.addAll([for (final v in latest) if (v is Map) v]);
+      }
+    }
+    all.sort((a, b) => _n(b['published']).compareTo(_n(a['published'])));
+    return all;
+  }
+
   Future<void> _load() async {
     final mine = ++request;
     if (mounted) {
@@ -1400,13 +1468,22 @@ class _YouTubeState extends State<YouTubeScreen> {
         failed = false;
       });
     }
+    _page = 1;
+    _continuation = '';
+    _noMore = false;
+    _moreBusy = false;
+    _channelPaged = false;
+    _subsLoaded = 0;
     try {
       var vids = <Map>[];
       var chans = <Map>[];
+      var cont = '';
+      var subsLoaded = 0;
       if (_isChannel) {
         final j = await _yt('/channels/${Uri.encodeComponent(widget.channelId!)}');
         if (j is Map) {
           channelInfo = j;
+          cont = _s(j['continuation']);
           final latest = j['latestVideos'];
           if (latest is List) {
             vids = [for (final v in latest) if (v is Map) v];
@@ -1422,26 +1499,8 @@ class _YouTubeState extends State<YouTubeScreen> {
         // Batched 4 at a time: 12 parallel _yt calls each fall back
         // to racing 6 Invidious instances — up to 72 requests at
         // once when the Worker is down.
-        final pages = <dynamic>[];
-        final subList = subs.take(12).toList();
-        for (var i = 0; i < subList.length; i += 4) {
-          if (mine != request) return;
-          pages.addAll(await Future.wait([
-            for (final s in subList.skip(i).take(4))
-              _yt('/channels/${Uri.encodeComponent(_s(s['id']))}')
-                  .then<dynamic>((j) => j, onError: (_) => null)
-          ]));
-        }
-        if (mine != request) return;
-        final all = <Map>[];
-        for (final j in pages) {
-          final latest = j is Map ? j['latestVideos'] : null;
-          if (latest is List) {
-            all.addAll([for (final v in latest.take(6)) if (v is Map) v]);
-          }
-        }
-        all.sort((a, b) => _n(b['published']).compareTo(_n(a['published'])));
-        vids = all;
+        vids = await _fetchSubs(0, mine);
+        subsLoaded = subs.length < 12 ? subs.length : 12;
       } else if (tab == 'You') {
         vids = [];
       } else if (_query.isEmpty) {
@@ -1459,7 +1518,9 @@ class _YouTubeState extends State<YouTubeScreen> {
         if (j is List) {
           for (final v in j) {
             if (v is! Map) continue;
-            if (v['type'] == 'channel') {
+            if (v['type'] == '__nextpage') {
+              cont = _s(v['token']);
+            } else if (v['type'] == 'channel') {
               chans.add(v);
             } else if (_s(v['videoId']).isNotEmpty) {
               vids.add(v);
@@ -1484,6 +1545,8 @@ class _YouTubeState extends State<YouTubeScreen> {
         videos = vids;
         channels = chans;
         loading = false;
+        _continuation = cont;
+        _subsLoaded = subsLoaded;
       });
     } catch (_) {
       if (!mounted || mine != request) return;
@@ -1491,6 +1554,137 @@ class _YouTubeState extends State<YouTubeScreen> {
         loading = false;
         failed = true;
       });
+    }
+  }
+
+  /// Next page at the bottom (2026-12-31). Search pages by
+  /// page=N (Invidious/Worker) carrying the Piped nextpage
+  /// token when the last page came from Piped; channel pages by
+  /// continuation; Subs by next subscription batch; trending
+  /// has no page 2, so it continues into search results.
+  /// Duplicate-only pages advance (max 3 tries per trigger);
+  /// an empty page or a missing continuation is the true end.
+  Future<void> _loadMore() async {
+    if (loading || _moreBusy || _noMore) return;
+    if (!_isChannel && tab == 'You') return;
+    final failedAt = _moreFailedAt;
+    if (failedAt != null &&
+        DateTime.now().difference(failedAt) <
+            const Duration(seconds: 5)) {
+      return;
+    }
+    final mine = request;
+    _moreBusy = true;
+    try {
+      final freshV = <Map>[];
+      final freshC = <Map>[];
+      final seenV = {for (final v in videos) _s(v['videoId'])};
+      final seenC = {for (final c in channels) _s(c['authorId'])};
+      void addV(Map v) {
+        final id = _s(v['videoId']);
+        if (id.isNotEmpty && seenV.add(id)) freshV.add(v);
+      }
+
+      if (_isChannel) {
+        for (var t = 0; t < 3 && freshV.isEmpty; t++) {
+          // The channel object may carry no continuation: the
+          // first /videos call (no token) returns page 1 plus
+          // its continuation, and the loop walks on from there.
+          if (_continuation.isEmpty && _channelPaged) {
+            _noMore = true;
+            break;
+          }
+          _channelPaged = true;
+          final j = await _yt('/channels/'
+              '${Uri.encodeComponent(widget.channelId!)}/videos'
+              '${_continuation.isEmpty ? '' : '?continuation=${Uri.encodeQueryComponent(_continuation)}'}');
+          if (!mounted || mine != request) return;
+          final list = j is Map ? j['videos'] : null;
+          if (list is! List) throw const HttpException('bad page');
+          _continuation = _s((j as Map)['continuation']);
+          if (list.isEmpty) _noMore = true;
+          for (final v in list) {
+            if (v is! Map) continue;
+            if (find.isNotEmpty &&
+                !_s(v['title'])
+                    .toLowerCase()
+                    .contains(find.toLowerCase())) {
+              // Still mark seen so the loop can advance past it.
+              seenV.add(_s(v['videoId']));
+              continue;
+            }
+            addV(v);
+          }
+          if (_continuation.isEmpty) _noMore = true;
+        }
+      } else if (tab == 'Subs') {
+        if (_subsLoaded >= subs.length) {
+          _noMore = true;
+        } else {
+          final batch = await _fetchSubs(_subsLoaded, mine);
+          if (!mounted || mine != request) return;
+          _subsLoaded += 12;
+          if (_subsLoaded >= subs.length) {
+            _subsLoaded = subs.length;
+            _noMore = true;
+          }
+          for (final v in batch) {
+            addV(v);
+          }
+        }
+      } else {
+        final query = _query.isEmpty ? 'trending' : _query;
+        final extra = (tab == 'Shorts' || chip == 'Shorts')
+            ? '&duration=short'
+            : (tab == 'Live' || chip == 'Live')
+                ? '&features=live'
+                : '';
+        // Trending showed no search page yet: start at search
+        // page 1 (dedupe drops the overlap), then 2, 3, ...
+        var nextPage = _query.isEmpty && _page == 1 ? 1 : _page + 1;
+        for (var t = 0;
+            t < 3 && freshV.isEmpty && freshC.isEmpty && !_noMore;
+            t++, nextPage++) {
+          _page = nextPage;
+          final j = await _yt(
+              '/search?q=${Uri.encodeQueryComponent(query)}'
+              '&type=all$extra&page=$_page'
+              '${_continuation.isEmpty ? '' : '&continuation=${Uri.encodeQueryComponent(_continuation)}'}',
+              wantList: true, allowEmpty: true);
+          if (!mounted || mine != request) return;
+          if (j is! List) throw const HttpException('bad page');
+          var raw = 0;
+          var token = '';
+          for (final v in j) {
+            if (v is! Map) continue;
+            if (v['type'] == '__nextpage') {
+              token = _s(v['token']);
+              continue;
+            }
+            raw++;
+            if (v['type'] == 'channel') {
+              final id = _s(v['authorId']);
+              if (id.isNotEmpty && seenC.add(id)) freshC.add(v);
+            } else {
+              addV(v);
+            }
+          }
+          _continuation = token;
+          if (raw == 0) _noMore = true;
+        }
+        _page = nextPage - 1;
+      }
+      if (!mounted || mine != request) return;
+      if (freshV.isNotEmpty || freshC.isNotEmpty) {
+        setState(() {
+          videos = [...videos, ...freshV];
+          channels = [...channels, ...freshC];
+        });
+      }
+    } catch (_) {
+      _moreFailedAt = DateTime.now();
+    } finally {
+      if (mine == request) _moreBusy = false;
     }
   }
 
@@ -2020,7 +2214,20 @@ class _YouTubeState extends State<YouTubeScreen> {
                   SizedBox(width: 104, child: _shortCard(shelf[i])),
             ),
           ),
-        Expanded(child: RefreshIndicator(onRefresh: _load, child: _body())),
+        Expanded(
+            child: RefreshIndicator(
+                onRefresh: _load,
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: (n) {
+                    if (n.metrics.axis == Axis.vertical &&
+                        n.metrics.pixels >=
+                            n.metrics.maxScrollExtent - 900) {
+                      _loadMore();
+                    }
+                    return false;
+                  },
+                  child: _body(),
+                ))),
       ]),
       bottomNavigationBar: _isChannel
           ? null
@@ -2068,6 +2275,9 @@ class _VideoPageState extends State<_VideoPage> {
   List<Map> comments = [], related = [];
   List<YtStream> streams = [];
   bool loading = true, playing = false, commentsFailed = false;
+  String _commentsCont = '';
+  bool _commentsBusy = false, _commentsEnd = false;
+  DateTime? _commentsFailedAt;
   bool likedVideo = false;
   // Extraction starts with the page, so Watch is instant when tapped
   // instead of beginning the extractor race at tap time.
@@ -2109,10 +2319,51 @@ class _VideoPageState extends State<_VideoPage> {
       final j = await _yt('/comments/${Uri.encodeComponent(_id)}');
       final list = j is Map ? j['comments'] : null;
       if (list is List && mounted) {
+        _commentsCont = _s((j as Map)['continuation']);
+        _commentsEnd = _commentsCont.isEmpty;
         setState(() => comments = [for (final c in list) if (c is Map) c]);
       }
     } catch (_) {
       if (mounted) setState(() => commentsFailed = true);
+    }
+  }
+
+  /// Next comments page at the bottom (2026-12-31).
+  Future<void> _loadMoreComments() async {
+    if (_commentsBusy || _commentsEnd || _commentsCont.isEmpty) {
+      return;
+    }
+    final failedAt = _commentsFailedAt;
+    if (failedAt != null &&
+        DateTime.now().difference(failedAt) <
+            const Duration(seconds: 5)) {
+      return;
+    }
+    _commentsBusy = true;
+    try {
+      final j = await _yt('/comments/${Uri.encodeComponent(_id)}'
+          '?continuation=${Uri.encodeQueryComponent(_commentsCont)}');
+      final list = j is Map ? j['comments'] : null;
+      if (list is! List) throw const HttpException('bad page');
+      if (!mounted) return;
+      _commentsCont = _s((j as Map)['continuation']);
+      if (list.isEmpty || _commentsCont.isEmpty) {
+        _commentsEnd = true;
+      }
+      String key(Map c) =>
+          '${_s(c['author'])}|${_s(c['publishedText'])}|${_s(c['content'])}';
+      final seen = {for (final c in comments) key(c)};
+      final fresh = [
+        for (final c in list)
+          if (c is Map && seen.add(key(c))) c
+      ];
+      if (fresh.isNotEmpty) {
+        setState(() => comments = [...comments, ...fresh]);
+      }
+    } catch (_) {
+      _commentsFailedAt = DateTime.now();
+    } finally {
+      _commentsBusy = false;
     }
   }
 
@@ -2311,7 +2562,15 @@ class _VideoPageState extends State<_VideoPage> {
           ),
         ],
       ),
-      body: ListView.builder(
+      body: NotificationListener<ScrollNotification>(
+        onNotification: (n) {
+          if (n.metrics.axis == Axis.vertical &&
+              n.metrics.pixels >= n.metrics.maxScrollExtent - 900) {
+            _loadMoreComments();
+          }
+          return false;
+        },
+        child: ListView.builder(
         addAutomaticKeepAlives: false,
         padding: const EdgeInsets.all(14),
         itemCount: 1 + related.length + 1 + comments.length,
@@ -2386,6 +2645,7 @@ class _VideoPageState extends State<_VideoPage> {
                 ]),
           );
         },
+        ),
       ),
     );
   }

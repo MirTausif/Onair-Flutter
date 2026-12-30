@@ -130,6 +130,7 @@ class _CastScreenState extends State<CastScreen> {
   int _page = 1;
   int _totalPages = 1;
   String _activeQuery = '';
+  DateTime? _moreFailedAt;
   Timer? _debounce;
 
   @override
@@ -222,7 +223,7 @@ class _CastScreenState extends State<CastScreen> {
     final totalMovie = _totalPagesOf(lists[0], page);
     final totalTv = _totalPagesOf(lists[1], page);
     final total = totalMovie > totalTv ? totalMovie : totalTv;
-    return (people.take(60).toList(), total.clamp(1, 10));
+    return (people.take(60).toList(), total);
   }
 
   static bool _personPopularDead = false;
@@ -356,6 +357,12 @@ class _CastScreenState extends State<CastScreen> {
 
   Future<void> _loadMore() async {
     if (_loadingMore || _page >= _totalPages) return;
+    final failedAt = _moreFailedAt;
+    if (failedAt != null &&
+        DateTime.now().difference(failedAt) <
+            const Duration(seconds: 5)) {
+      return;
+    }
     final seq = _seq;
     final next = _page + 1;
     setState(() => _loadingMore = true);
@@ -366,6 +373,7 @@ class _CastScreenState extends State<CastScreen> {
       fetched = null;
     }
     if (!mounted || seq != _seq) return;
+    if (fetched == null) _moreFailedAt = DateTime.now();
     setState(() {
       _loadingMore = false;
       if (fetched != null) {
@@ -377,6 +385,7 @@ class _CastScreenState extends State<CastScreen> {
           for (final r in fetched.$1)
             if (seen.add(r['id'])) r,
         ];
+        if (fetched.$1.isEmpty) _totalPages = _page;
       }
     });
   }
@@ -734,7 +743,7 @@ class _PersonPageState extends State<_PersonPage> {
               for (final r in profiles)
                 if (r is Map && r['file_path'] is String)
                   r['file_path'] as String
-            ].take(14).toList()
+            ].toList()
           : const [];
     });
     _fillCatalogue();
@@ -1234,7 +1243,24 @@ class _PersonPageState extends State<_PersonPage> {
               // with poster loads) before the first frame. Header
               // blocks stay one box adapter; work grids are lazy
               // slivers. Same paddings/spacings/order as before.
-              : CustomScrollView(
+              : NotificationListener<ScrollNotification>(
+                  onNotification: (n) {
+                    if (n.metrics.axis == Axis.vertical &&
+                        n.metrics.pixels >=
+                            n.metrics.maxScrollExtent - 900) {
+                      var grew = false;
+                      for (final (group, _, rows) in groups) {
+                        final shown = _shown[group] ?? 40;
+                        if (rows.length > shown) {
+                          _shown[group] = shown + 40;
+                          grew = true;
+                        }
+                      }
+                      if (grew) setState(() {});
+                    }
+                    return false;
+                  },
+                  child: CustomScrollView(
                   physics: const BouncingScrollPhysics(),
                   cacheExtent: 400,
                   slivers: [
@@ -1433,6 +1459,7 @@ class _PersonPageState extends State<_PersonPage> {
                     const SliverToBoxAdapter(
                         child: SizedBox(height: 40)),
                   ],
+                  ),
                 ),
         ),
       ]),
@@ -1705,7 +1732,7 @@ class _TmdbTitlePageState extends State<_TmdbTitlePage> {
         ? [
             for (final r in credits['cast'] as List)
               if (r is Map && _adSafe(r, _adult)) r
-          ].take(20).toList()
+          ].toList()
         : <Map>[];
     return Scaffold(
       body: Column(children: [

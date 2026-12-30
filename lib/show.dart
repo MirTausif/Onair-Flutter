@@ -1009,6 +1009,30 @@ class _ShowScreenState extends State<ShowScreen> {
           () => tmdbRowItems(row.path, row.type, adult: adult));
   String _searchKey = '';
   List<ShowItem> _searchCache = const [];
+  // Infinite scroll (Ruposh 2026-12-31): catalogue search was
+  // capped at its default limit 60 and the grid simply ended.
+  // The limit grows by 60 at the scroll bottom (and while the
+  // shown grid is too short to scroll); a page shorter than
+  // the limit is the real end.
+  String _searchBaseKey = '';
+  int _searchLimit = 60;
+  int _searchFound = 0;
+  bool _searchMoreBusy = false;
+  // Row continuation: every chip row seats 24, but thousands
+  // sit behind it in the catalogue. _rowSkip is the next
+  // catalogue offset per row key, shared by the horizontal
+  // row end, the main-page bottom feed and (as a starting
+  // point) the row grid page, so no poster repeats across
+  // them; _rowEnd marks rows whose catalogue rule ran out.
+  final Map<String, int> _rowSkip = {};
+  final Set<String> _rowEnd = {};
+  final Set<String> _rowMoreBusy = {};
+  // Main-page bottom feed: next pages of the chip's own rows,
+  // cycled in row order under the seated rows, same heading +
+  // poster row, until every row's catalogue rule ends.
+  final Map<String, List<(_ShowRow, List<ShowItem>)>> _moreRows = {};
+  final Map<String, int> _moreAt = {};
+  bool _moreBusy = false;
   // mergeApiSearchResults ran on EVERY build (dedupe/sort over
   // catalogue+API rows); memoised on the exact inputs.
   String _mergedKey = '';
@@ -1059,6 +1083,22 @@ class _ShowScreenState extends State<ShowScreen> {
   bool _adultMoreEnd = false;
   int _adultMoreFails = 0;
   List<AdultSite> _adultVerify = const [];
+  // JAV / Adult Web Series bottom pagination (2026-12-31):
+  // both seated page 1 only (JAV catalogue also capped at
+  // its default 120) and ended there. JAV keeps its merge
+  // state so catalogue slices + live pages fold into the
+  // same cards; Web Series pages its 3 websites (Pordax
+  // search has no page parameter and stays finite).
+  int _javPage = 1;
+  int _javCatLimit = 120;
+  bool _javMoreEnd = false;
+  int _javMoreFails = 0;
+  Set<String>? _javSeen;
+  Map<String, JavItem>? _javByCode;
+  List<JavItem>? _javMerged;
+  int _webPage = 1;
+  bool _webMoreEnd = false;
+  int _webMoreFails = 0;
   final Set<String> _adultVerifyOpened = <String>{};
   // Old-app adult filter (nf-dur): Adult Content scope only,
   // never JAV/Movie. Persisted, applied client-side over every
@@ -1115,6 +1155,16 @@ class _ShowScreenState extends State<ShowScreen> {
     _adultMoreBusy = false;
     _adultMoreEnd = false;
     _adultMoreFails = 0;
+    _javPage = 1;
+    _javCatLimit = 120;
+    _javMoreEnd = false;
+    _javMoreFails = 0;
+    _javSeen = null;
+    _javByCode = null;
+    _javMerged = null;
+    _webPage = 1;
+    _webMoreEnd = false;
+    _webMoreFails = 0;
     _adultVerify = const [];
     _adultBusy = true;
     Future<void>(() async {
@@ -1122,9 +1172,9 @@ class _ShowScreenState extends State<ShowScreen> {
         if (kind == 'JAV') {
           await JavCatalogue.instance.load();
           if (!mounted || gen != _adultGen) return;
-          final seen = <String>{};
-          final merged = <JavItem>[];
-          final byCode = <String, JavItem>{};
+          final seen = _javSeen = <String>{};
+          final merged = _javMerged = <JavItem>[];
+          final byCode = _javByCode = <String, JavItem>{};
           void addAll(List<JavItem> items) {
             for (final it in items) {
               final k = it.code.isNotEmpty
@@ -1296,6 +1346,166 @@ class _ShowScreenState extends State<ShowScreen> {
     }
   }
 
+  /// Next Movie/Series/Anime catalogue page: grow the search
+  /// limit; build re-runs the (cached-by-limit) search and
+  /// _searchFound < _searchLimit there is the real end.
+  void _loadMoreCatalogueSearch() {
+    if (_searchMoreBusy ||
+        _searchPending ||
+        query.trim().isEmpty ||
+        (searchKind != 'Movie / Series' && searchKind != 'Anime') ||
+        _searchFound < _searchLimit) {
+      return;
+    }
+    _searchMoreBusy = true;
+    if (mounted) setState(() => _searchLimit += 60);
+  }
+
+  /// Next JAV page: next catalogue slice (limit grows past
+  /// the old 120 cap; search() returns a stable prefix, so
+  /// the new slice is the tail) plus live page 2,3,4... from
+  /// every JAV website, folded into the seated cards with
+  /// the same merge as page 1. End: catalogue exhausted and
+  /// two live pages in a row add nothing.
+  Future<void> _loadMoreJav() async {
+    final merged = _javMerged;
+    final seen = _javSeen;
+    final byCode = _javByCode;
+    if (_adultBusy ||
+        _adultMoreBusy ||
+        _javMoreEnd ||
+        searchKind != 'JAV' ||
+        query.trim().isEmpty ||
+        merged == null ||
+        seen == null ||
+        byCode == null ||
+        !AdultGate.open) {
+      return;
+    }
+    final int gen = _adultGen;
+    final String q = query.trim();
+    _adultMoreBusy = true;
+    _scheduleRebuild();
+    final int before = merged.length;
+    void addAll(List<JavItem> items) {
+      for (final it in items) {
+        final k = it.code.isNotEmpty ? it.code.toUpperCase() : it.url;
+        if (seen.add(k)) {
+          merged.add(it);
+          if (it.code.isNotEmpty) byCode[k] = it;
+        } else if (it.code.isNotEmpty && byCode[k] != null) {
+          final JavItem card = byCode[k]!;
+          final have = card.sources
+              .map((x) => '${x.site.toLowerCase()}|${x.url}')
+              .toSet();
+          for (final x in it.sources) {
+            if (card.sources.length < 40 &&
+                have.add('${x.site.toLowerCase()}|${x.url}')) {
+              card.sources.add(x);
+            }
+          }
+          card.addPosterAlt(it.poster);
+        }
+      }
+    }
+
+    try {
+      final int want = _javCatLimit + 120;
+      final List<JavItem> catHits =
+          JavCatalogue.instance.search(q, limit: want);
+      final bool catEnd = catHits.length < want;
+      if (catHits.length > _javCatLimit) {
+        addAll(catHits.sublist(_javCatLimit));
+      }
+      _javCatLimit = want;
+      if (mounted && gen == _adultGen) {
+        _adultResults = List.of(merged);
+        _scheduleRebuild();
+      }
+      await liveSearchJav(q,
+          enabled: AdultGate.enabledSiteIds,
+          page: _javPage + 1, onSite: (r) {
+        if (!mounted || gen != _adultGen) return;
+        addAll(r.items);
+        _adultResults = List.of(merged);
+        _scheduleRebuild();
+      });
+      if (!mounted || gen != _adultGen) return;
+      _javPage++;
+      if (merged.length > before) {
+        _javMoreFails = 0;
+      } else if (catEnd && ++_javMoreFails >= 2) {
+        _javMoreEnd = true;
+      }
+      setState(() => _adultResults = List.of(merged));
+    } catch (_) {
+      if (mounted && gen == _adultGen && ++_javMoreFails >= 3) {
+        _javMoreEnd = true;
+      }
+    } finally {
+      if (gen == _adultGen) _adultMoreBusy = false;
+      if (mounted && gen == _adultGen) setState(() {});
+    }
+  }
+
+  /// Next Adult Web Series page (2,3,4... from the 3 web
+  /// series websites; Pordax search has no page and stays
+  /// as seated). Same end rule as Adult Content.
+  Future<void> _loadMoreWebSeries() async {
+    if (_adultBusy ||
+        _adultMoreBusy ||
+        _webMoreEnd ||
+        searchKind != 'Adult Web Series' ||
+        query.trim().isEmpty ||
+        !AdultGate.open) {
+      return;
+    }
+    final int gen = _adultGen;
+    final String q = query.trim();
+    _adultMoreBusy = true;
+    _scheduleRebuild();
+    final int before = _adultResults.length;
+    try {
+      final List<JavItem> r = await webSeriesSearch(q,
+          enabled: AdultGate.enabledSiteIds,
+          page: _webPage + 1, onItems: (items) {
+        if (!mounted || gen != _adultGen) return;
+        final Set<String> seenUrls =
+            _adultResults.map((JavItem e) => e.url).toSet();
+        final List<JavItem> add =
+            items.where((JavItem e) => seenUrls.add(e.url)).toList();
+        if (add.isNotEmpty) {
+          _adultResults = <JavItem>[..._adultResults, ...add];
+          _scheduleRebuild();
+        }
+      });
+      if (!mounted || gen != _adultGen) return;
+      final Set<String> seenUrls =
+          _adultResults.map((JavItem e) => e.url).toSet();
+      final List<JavItem> fresh =
+          r.where((JavItem e) => seenUrls.add(e.url)).toList();
+      setState(() {
+        _adultResults = <JavItem>[..._adultResults, ...fresh];
+        if (_adultResults.length > before) {
+          _webMoreFails = 0;
+          _webPage++;
+        } else if (r.isEmpty) {
+          if (++_webMoreFails >= 3) _webMoreEnd = true;
+        } else {
+          _webPage++;
+          if (++_webMoreFails >= 2) _webMoreEnd = true;
+        }
+      });
+    } catch (_) {
+      if (mounted && gen == _adultGen && ++_webMoreFails >= 3) {
+        _webMoreEnd = true;
+      }
+    } finally {
+      if (gen == _adultGen) _adultMoreBusy = false;
+      if (mounted && gen == _adultGen) setState(() {});
+    }
+  }
+
   /// Verify recheck: retry only the blocked sites for this
   /// query and append what lands; cleared sites leave the chip
   /// row, still-blocked sites stay.
@@ -1356,6 +1566,16 @@ class _ShowScreenState extends State<ShowScreen> {
     _adultMoreBusy = false;
     _adultMoreEnd = false;
     _adultMoreFails = 0;
+    _javPage = 1;
+    _javCatLimit = 120;
+    _javMoreEnd = false;
+    _javMoreFails = 0;
+    _javSeen = null;
+    _javByCode = null;
+    _javMerged = null;
+    _webPage = 1;
+    _webMoreEnd = false;
+    _webMoreFails = 0;
     _adultVerify = const [];
     _adultResults = const [];
     _pordaxResults = const [];
@@ -1407,6 +1627,12 @@ class _ShowScreenState extends State<ShowScreen> {
     // query text included, instead of hiding results while the
     // adult kind + query wait on Show for the gate to reopen.
     if (!AdultGate.open && _adultKind) _closeSearch();
+    // Continuation rows/skips were seated under the old gate
+    // state (row keys carry it); they re-seat from page 1.
+    _moreRows.clear();
+    _moreAt.clear();
+    _rowSkip.clear();
+    _rowEnd.clear();
   }
 
   final Map<String, ShowItem?> _contCache = {};
@@ -1471,7 +1697,12 @@ class _ShowScreenState extends State<ShowScreen> {
       cat = next;
       _rowItems.clear();
       _rowSeeded.clear();
+      _moreRows.clear();
+      _moreAt.clear();
+      _rowSkip.clear();
+      _rowEnd.clear();
       _searchKey = '';
+      _searchBaseKey = '';
       _contCache.clear();
     });
     _loadRows(chip);
@@ -1546,7 +1777,12 @@ class _ShowScreenState extends State<ShowScreen> {
             _rowItems.clear();
             _rowBusy.clear();
             _rowSeeded.clear();
+            _moreRows.clear();
+            _moreAt.clear();
+            _rowSkip.clear();
+            _rowEnd.clear();
             _searchKey = '';
+            _searchBaseKey = '';
             _contCache.clear();
             _heroItems = const [];
             _heroKey = '';
@@ -1929,10 +2165,161 @@ class _ShowScreenState extends State<ShowScreen> {
         ),
       );
 
-  void _openRowPage(String title, List<ShowItem> items) {
+  /// One continuation page of a chip row from the catalogue:
+  /// anime rows page their website-genre rule, other rows
+  /// page the same catalogue rule that fills the row when
+  /// TMDB is short (fbType/fbWord), so the category keeps
+  /// loading posters while thousands exist behind page 1.
+  List<ShowItem> _rowPageFetch(_ShowRow row, int skip, int limit) {
+    final c = cat;
+    if (c == null) return const [];
+    if (row.anime) {
+      return c.browseAnime(
+          type: row.animeType, word: row.animeWord,
+          skip: skip, limit: limit);
+    }
+    return c.browse(
+        type: row.fbType, word: row.fbWord, skip: skip, limit: limit);
+  }
+
+  int _rowBaseSkip(_ShowRow row) =>
+      (row.anime ? row.animeSkip : row.fbSkip) + 24;
+
+  /// Next fresh posters of [row] on [chipName]: advances the
+  /// shared skip, marks the row ended on a short page, and
+  /// dedupes against every card already seated on the chip
+  /// (seated rows + bottom feed), so continuation never
+  /// repeats a poster the page already shows.
+  List<ShowItem> _nextRowFresh(String chipName, _ShowRow row) {
+    final key = _rowKey(chipName, row);
+    if (_rowEnd.contains(key) || cat == null) return const [];
+    final skip = _rowSkip[key] ?? _rowBaseSkip(row);
+    final fetched = _rowPageFetch(row, skip, 24);
+    _rowSkip[key] = skip + fetched.length;
+    if (fetched.length < 24) _rowEnd.add(key);
+    final seen = <String>{
+      for (final r in _oldRows[chipName] ?? const <_ShowRow>[])
+        for (final i in _rowItems[_rowKey(chipName, r)] ?? const <ShowItem>[])
+          i.id,
+      for (final e in _moreRows[chipName] ?? const [])
+        for (final i in e.$2) i.id,
+    };
+    return [for (final i in fetched) if (seen.add(i.id)) i];
+  }
+
+  /// Horizontal row end: append the row's next page in place.
+  /// A page of pure duplicates advances the skip and retries
+  /// at once (the user is already at the end; no new scroll
+  /// event would come). Post-frame: the catalogue scan must
+  /// not run inside the scroll notification.
+  void _loadMoreRow(String chipName, _ShowRow row) {
+    final key = _rowKey(chipName, row);
+    if (_rowMoreBusy.contains(key) || _rowEnd.contains(key)) return;
+    if ((_rowItems[key] ?? const []).isEmpty) return;
+    _rowMoreBusy.add(key);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _rowMoreBusy.remove(key);
+      if (!mounted) return;
+      final fresh = _nextRowFresh(chipName, row);
+      if (fresh.isNotEmpty) {
+        _rowItems[key] = [...?_rowItems[key], ...fresh];
+        _scheduleRebuild();
+      } else if (!_rowEnd.contains(key)) {
+        _loadMoreRow(chipName, row);
+      }
+    });
+  }
+
+  /// Extend one bottom-feed row in place (its horizontal end).
+  void _loadMoreMoreRow(String chipName, int index) {
+    final list = _moreRows[chipName];
+    if (list == null || index >= list.length) return;
+    final row = list[index].$1;
+    final key = _rowKey(chipName, row);
+    if (_rowMoreBusy.contains(key) || _rowEnd.contains(key)) return;
+    _rowMoreBusy.add(key);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _rowMoreBusy.remove(key);
+      if (!mounted) return;
+      final fresh = _nextRowFresh(chipName, row);
+      if (fresh.isNotEmpty) {
+        final cur = _moreRows[chipName];
+        if (cur != null && index < cur.length) {
+          cur[index] = (row, [...cur[index].$2, ...fresh]);
+          _scheduleRebuild();
+        }
+      } else if (!_rowEnd.contains(key)) {
+        _loadMoreMoreRow(chipName, index);
+      }
+    });
+  }
+
+  /// Main-page bottom: seat the next continuation row of the
+  /// chip (its own rows cycled in order, next catalogue page
+  /// each) so scrolling the main page keeps loading posters
+  /// while thousands exist; ends only when every row's
+  /// catalogue rule is exhausted. Waits for the seated rows
+  /// so the feed never interleaves with skeletons.
+  void _loadMoreMain() {
+    if (_moreBusy ||
+        searchOpen ||
+        query.trim().isNotEmpty ||
+        cat == null) {
+      return;
+    }
+    final chipName = chip;
+    final rows = _oldRows[chipName];
+    if (rows == null || rows.isEmpty) return;
+    if (rows.any((r) => !_rowItems.containsKey(_rowKey(chipName, r)))) {
+      return;
+    }
+    if (!rows.any(
+        (r) => (_rowItems[_rowKey(chipName, r)] ?? const []).isNotEmpty)) {
+      return;
+    }
+    if (rows.every((r) => _rowEnd.contains(_rowKey(chipName, r)))) {
+      return;
+    }
+    _moreBusy = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _moreBusy = false;
+      if (!mounted || chip != chipName || query.trim().isNotEmpty) {
+        return;
+      }
+      // At most 3 catalogue scans per frame: a duplicate-only
+      // or ended row moves to the next row, and a frame that
+      // seats nothing re-arms for the next frame instead of
+      // scanning every row at once.
+      for (var attempt = 0; attempt < 3; attempt++) {
+        final at = _moreAt[chipName] ?? 0;
+        _moreAt[chipName] = at + 1;
+        final row = rows[at % rows.length];
+        if (_rowEnd.contains(_rowKey(chipName, row))) continue;
+        final fresh = _nextRowFresh(chipName, row);
+        if (fresh.isEmpty) continue;
+        (_moreRows[chipName] ??= []).add((row, fresh));
+        if (mounted) setState(() {});
+        return;
+      }
+      if (rows.any((r) => !_rowEnd.contains(_rowKey(chipName, r)))) {
+        _loadMoreMain();
+      }
+    });
+  }
+
+  void _openRowPage(String chipName, _ShowRow row, List<ShowItem> items) {
+    // The grid page pages the same catalogue rule on its own
+    // skip (starting past the seated cards; overlap dedupes
+    // inside the page), so the category never ends at 24.
+    var skip = _rowBaseSkip(row) +
+        (items.length > 24 ? items.length - 24 : 0);
     pushOnce(
         context,
-        opaqueRoute<void>((_) => _RowPage(title, items,
+        opaqueRoute<void>((_) => _RowPage(row.name, items,
+                initialSkip: skip,
+                initialPageSize: 24,
+                loadMore: (int at, int limit) =>
+                    _rowPageFetch(row, at, limit),
                 onOpen: (item) => _open(item,
                     preferredSite:
                         item.sources.isEmpty ? '' : item.sources.first.site))));
@@ -2108,11 +2495,22 @@ class _ShowScreenState extends State<ShowScreen> {
     );
   }
 
-  Widget _posterRow(List<ShowItem> items, [String? storeKey]) {
+  Widget _posterRow(List<ShowItem> items,
+      [String? storeKey, VoidCallback? onNearEnd]) {
     if (items.isEmpty) return Text(tr('Nothing found'));
     return SizedBox(
       height: _rowHeight(context),
-      child: ListView.separated(
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (ScrollNotification n) {
+          if (onNearEnd != null &&
+              n.depth == 0 &&
+              n.metrics.axis == Axis.horizontal &&
+              n.metrics.extentAfter <= 400) {
+            onNearEnd();
+          }
+          return false;
+        },
+        child: ListView.separated(
         addAutomaticKeepAlives: false,
         key: storeKey == null ? null : PageStorageKey<String>(storeKey),
         scrollDirection: Axis.horizontal,
@@ -2131,6 +2529,7 @@ class _ShowScreenState extends State<ShowScreen> {
           _prefetchPosters(items, i + 4);
           return RepaintBoundary(child: _posterCard(items[i]));
         },
+        ),
       ),
     );
   }
@@ -2382,7 +2781,7 @@ class _ShowScreenState extends State<ShowScreen> {
     final items = c.platformItems(name, adult: adult);
     if (!mounted) return;
     pushOnce(context, opaqueRoute<void>((_) => _PlatformPage(name, items, c,
-            deepto: name == 'Deepto Play')));
+            deepto: name == 'Deepto Play', adult: adult)));
   }
 
   /// Old platform tile: square logo box with the name under it.
@@ -2881,11 +3280,22 @@ class _ShowScreenState extends State<ShowScreen> {
     if (cat == null) {
       return _loadingSkeleton(visibleCont);
     }
-    final String sKey = '${identityHashCode(cat)}|${query.trim()}|$searchKind';
+    final String baseKey =
+        '${identityHashCode(cat)}|${query.trim()}|$searchKind';
+    if (_searchBaseKey != baseKey) {
+      _searchBaseKey = baseKey;
+      _searchLimit = 60;
+      _searchFound = 0;
+      _searchMoreBusy = false;
+    }
+    final String sKey = '$baseKey|$_searchLimit';
     if (_searchKey != sKey) {
       _searchKey = sKey;
-      final found =
-          query.trim().isEmpty ? const <ShowItem>[] : cat!.search(query);
+      final found = query.trim().isEmpty
+          ? const <ShowItem>[]
+          : cat!.search(query, limit: _searchLimit);
+      _searchFound = found.length;
+      _searchMoreBusy = false;
       // Old search-kind dropdown: Anime keeps only anime-source
       // cards; adult kinds never search the Show catalogue here,
       // they route through the gated Adult hub (see dropdown).
@@ -2922,6 +3332,35 @@ class _ShowScreenState extends State<ShowScreen> {
     }
     final results = _mergedCache;
     final List<JavItem> adultShown = _adultShown;
+    // A grid too short to scroll fires no bottom notification:
+    // keep paging while fewer than a screenful shows and more
+    // exists (filtered-empty Adult Content already had its
+    // spacer; this covers every search kind the same way).
+    if (query.trim().isNotEmpty && !_searchPending) {
+      if ((searchKind == 'Movie / Series' || searchKind == 'Anime') &&
+          results.length < 12 &&
+          _searchFound >= _searchLimit) {
+        WidgetsBinding.instance
+            .addPostFrameCallback((_) => _loadMoreCatalogueSearch());
+      } else if (AdultGate.open &&
+          !_adultBusy &&
+          !_adultMoreBusy &&
+          adultShown.length < 6 &&
+          _adultResults.isNotEmpty &&
+          ((searchKind == 'Adult Content' && !_adultMoreEnd) ||
+              (searchKind == 'JAV' && !_javMoreEnd) ||
+              (searchKind == 'Adult Web Series' && !_webMoreEnd))) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (searchKind == 'Adult Content') {
+            _loadMoreAdult();
+          } else if (searchKind == 'JAV') {
+            _loadMoreJav();
+          } else {
+            _loadMoreWebSeries();
+          }
+        });
+      }
+    }
     // CustomScrollView + SliverGrid: the search GridView was
     // shrinkWrap inside a ListView, building all 60 poster cards
     // (and decoding 60 posters) on every keystroke.
@@ -2932,10 +3371,22 @@ class _ShowScreenState extends State<ShowScreen> {
     // query, busy and end state; every other scroll is ignored.
     return NotificationListener<ScrollNotification>(
       onNotification: (ScrollNotification n) {
-        if (n.depth == 0 &&
-            n.metrics.axis == Axis.vertical &&
-            n.metrics.extentAfter <= 64) {
-          _loadMoreAdult();
+        if (n.depth == 0 && n.metrics.axis == Axis.vertical) {
+          // Adult kinds keep their bottom-only rule (extentAfter
+          // ~0, Ruposh 2026-12-25); catalogue search and the
+          // main-page feed page a little ahead of the bottom
+          // so the next posters are seated before the end.
+          if (n.metrics.extentAfter <= 64) {
+            _loadMoreAdult();
+            _loadMoreJav();
+            _loadMoreWebSeries();
+          }
+          if (n.metrics.extentAfter <= 600) {
+            _loadMoreCatalogueSearch();
+          }
+          if (n.metrics.extentAfter <= 900) {
+            _loadMoreMain();
+          }
         }
         return false;
       },
@@ -3522,9 +3973,9 @@ class _ShowScreenState extends State<ShowScreen> {
                         _heading(row.name,
                             inset: true,
                             onTap: () =>
-                                _openRowPage(row.name, items)),
-                        _posterRow(
-                            items, 'showrow:$chip:${row.name}'),
+                                _openRowPage(chip, row, items)),
+                        _posterRow(items, 'showrow:$chip:${row.name}',
+                            () => _loadMoreRow(chip, row)),
                       ]);
                 }
 
@@ -3574,20 +4025,58 @@ class _ShowScreenState extends State<ShowScreen> {
                           ),
                         ])),
                 ];
+                // Bottom feed (2026-12-31): continuation rows
+                // under the seated rows, before the tail so the
+                // Anime-end Hentai tile stays last. Building the
+                // last feed row (or the tail when the feed is
+                // still empty) arms the next page, so a short
+                // chip page (Trending: 4 rows) fills and keeps
+                // loading instead of ending at the first bottom.
+                final more =
+                    _moreRows[chip] ?? const <(_ShowRow, List<ShowItem>)>[];
+                Widget moreWidget(int index) {
+                  final (row, items) = more[index];
+                  return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _heading(row.name,
+                            inset: true,
+                            onTap: () =>
+                                _openRowPage(chip, row, items)),
+                        _posterRow(
+                            items,
+                            'showmore:$chip:${row.name}:$index',
+                            () => _loadMoreMoreRow(chip, index)),
+                      ]);
+                }
+
                 return SliverPadding(
                   padding: EdgeInsets.fromLTRB(0, 0, 0, pad.bottom + 16),
                   sliver: SliverList.builder(
                     addAutomaticKeepAlives: false,
-                    itemCount: visibleRows.length + tail.length,
+                    itemCount:
+                        visibleRows.length + more.length + tail.length,
                     // Keyed by row identity: a row that loads
                     // empty leaves the list and must not hand its
                     // horizontal scroll state to the next row.
-                    itemBuilder: (_, i) => i < visibleRows.length
-                        ? KeyedSubtree(
-                            key: ValueKey<String>(
-                                'showrow:$chip:${visibleRows[i].name}'),
-                            child: rowWidget(visibleRows[i]))
-                        : tail[i - visibleRows.length],
+                    itemBuilder: (_, i) {
+                      if (i >= visibleRows.length + more.length - 1) {
+                        WidgetsBinding.instance.addPostFrameCallback(
+                            (_) => _loadMoreMain());
+                      }
+                      return i < visibleRows.length
+                          ? KeyedSubtree(
+                              key: ValueKey<String>(
+                                  'showrow:$chip:${visibleRows[i].name}'),
+                              child: rowWidget(visibleRows[i]))
+                          : i < visibleRows.length + more.length
+                              ? KeyedSubtree(
+                                  key: ValueKey<String>(
+                                      'showmore:$chip:${i - visibleRows.length}'),
+                                  child:
+                                      moreWidget(i - visibleRows.length))
+                              : tail[i - visibleRows.length - more.length];
+                    },
                   ),
                 );
               },
@@ -3602,46 +4091,103 @@ class _ShowScreenState extends State<ShowScreen> {
 /// Full grid page for one Show row (old heading-chevron page):
 /// title, "Search in <row>" filter, poster grid.
 class _RowPage extends StatefulWidget {
-  const _RowPage(this.title, this.items, {required this.onOpen});
+  const _RowPage(this.title, this.items,
+      {required this.onOpen,
+      this.loadMore,
+      this.initialSkip = 0,
+      this.initialPageSize = 24});
   final String title;
   final List<ShowItem> items;
   final void Function(ShowItem) onOpen;
+  // Category continuation (2026-12-31): next catalogue page
+  // at (skip, limit); null = finite page. The grid used to
+  // end at the seated 24/60 while thousands sat behind it.
+  final List<ShowItem> Function(int skip, int limit)? loadMore;
+  final int initialSkip;
+  final int initialPageSize;
   @override
   State<_RowPage> createState() => _RowPageState();
 }
 
 class _RowPageState extends State<_RowPage> {
   String filter = '';
+  late List<ShowItem> items = List.of(widget.items);
+  late int _skip = widget.initialSkip;
+  // Even a short first page tries one continuation fetch
+  // (a TMDB row can seat <24 while its catalogue rule has
+  // thousands); a short continuation page is the real end.
+  late bool _end = widget.loadMore == null;
+  bool _busy = false;
+
+  void _loadMore() {
+    if (_busy || _end || widget.loadMore == null) return;
+    _busy = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _busy = false;
+      if (!mounted || _end) return;
+      final fetched = widget.loadMore!(_skip, 60);
+      _skip += fetched.length;
+      if (fetched.length < 60) _end = true;
+      final seen = {for (final i in items) i.id};
+      final fresh = [
+        for (final i in fetched)
+          if (seen.add(i.id)) i
+      ];
+      if (fresh.isNotEmpty) {
+        setState(() => items = [...items, ...fresh]);
+      }
+      // Duplicate-only page: skip already advanced, retry at
+      // once. Filtered grid still under a screenful: keep
+      // paging so search-in-category reaches past page 1
+      // (2+ chars only; 1 char would scan the whole rule).
+      final q = showNorm(filter);
+      final shownCount = q.isEmpty
+          ? items.length
+          : items.where((i) => showNorm(i.title).contains(q)).length;
+      if (!_end &&
+          (fresh.isEmpty || (q.length >= 2 && shownCount < 12))) {
+        _loadMore();
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final q = showNorm(filter);
     final shown = q.isEmpty
-        ? widget.items
+        ? items
         : [
-            for (final i in widget.items)
+            for (final i in items)
               if (showNorm(i.title).contains(q)) i
           ];
+    // Too short to scroll (or filtered empty): no bottom
+    // notification can fire, so arm the next page directly.
+    if (!_end &&
+        !_busy &&
+        (shown.length < 12 && (q.isEmpty || q.length >= 2))) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _loadMore());
+    }
     final cols = gridCols(context, target: 115);
     final cell =
         (MediaQuery.sizeOf(context).width - 16 - (cols - 1) * 6) / cols;
     return Scaffold(
       appBar: AppBar(automaticallyImplyLeading: false, title: Text(widget.title)),
-      body: Column(children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
-          child: TextField(
-            onChanged: (v) => setState(() => filter = v.trim()),
-            decoration: InputDecoration(
-              hintText: 'Search in ${widget.title}',
-              prefixIcon: const Icon(Icons.search),
-              isDense: true,
-            ),
-          ),
-        ),
+      body: Stack(children: [
+        Column(children: [
+        const SizedBox(height: 54),
         Expanded(
           child: shown.isEmpty
               ? Center(child: Text(tr('Nothing found')))
-              : GridView.builder(
+              : NotificationListener<ScrollNotification>(
+                  onNotification: (ScrollNotification n) {
+                    if (n.depth == 0 &&
+                        n.metrics.axis == Axis.vertical &&
+                        n.metrics.extentAfter <= 600) {
+                      _loadMore();
+                    }
+                    return false;
+                  },
+                  child: GridView.builder(
                   addAutomaticKeepAlives: false,
                   cacheExtent: 600,
                   padding: const EdgeInsets.all(8),
@@ -3692,9 +4238,48 @@ class _RowPageState extends State<_RowPage> {
                       ),
                     );
                   },
+                  ),
                 ),
         ),
-      ]),
+        ]),
+        // Single minimal search overlay (Ruposh 2026-12-31).
+        Positioned(
+          left: 14,
+          right: 14,
+          top: 8,
+          child: LiquidGlass(
+            radius: 999,
+            sigma: 14,
+            child: Container(
+              height: 38,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                    color: Colors.white.withValues(alpha: 0.25)),
+              ),
+              child: Row(children: [
+                const SizedBox(width: 14),
+                const Icon(Icons.search, size: 19),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    onChanged: (v) => setState(() => filter = v.trim()),
+                    decoration: InputDecoration(
+                      hintText: 'Search in ${widget.title}',
+                      filled: false,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      contentPadding: EdgeInsets.zero,
+                      isDense: true,
+                    ),
+                  ),
+                ),
+              ]),
+            ),
+          ),
+        ),
+        ]),
     );
   }
 }
@@ -3709,11 +4294,12 @@ class _RowPageState extends State<_RowPage> {
 /// fallback; Kooku has 0 catalogue rows and says so.
 class _PlatformPage extends StatefulWidget {
   const _PlatformPage(this.name, this.items, this.cat,
-      {this.deepto = false});
+      {this.deepto = false, this.adult = false});
   final String name;
   final List<ShowItem> items;
   final ShowCatalogue cat;
   final bool deepto;
+  final bool adult;
   @override
   State<_PlatformPage> createState() => _PlatformPageState();
 }
@@ -3721,6 +4307,45 @@ class _PlatformPage extends StatefulWidget {
 class _PlatformPageState extends State<_PlatformPage> {
   late List<ShowItem> items;
   bool loadingMore = false;
+  // Catalogue continuation (2026-12-31): platformItems seats
+  // at most its default limit 1500 and the grid ended there
+  // even when the platform has more tagged titles. The limit
+  // grows by 1500 at the scroll bottom (larger limit returns
+  // the same prefix plus the next titles); a short return is
+  // the real end. Deepto (whole live list) and the TMDB
+  // provider fallback are finite and never page this way.
+  int _catLimit = 1500;
+  bool _catEnd = false;
+  bool _catBusy = false;
+  bool _providerMode = false;
+
+  void _loadMoreCatalogue() {
+    if (_catBusy ||
+        _catEnd ||
+        _providerMode ||
+        widget.deepto ||
+        loadingMore) {
+      return;
+    }
+    if (items.length < _catLimit) {
+      _catEnd = true;
+      return;
+    }
+    _catBusy = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _catBusy = false;
+      if (!mounted || _catEnd) return;
+      final fetched = widget.cat.platformItems(widget.name,
+          adult: widget.adult, limit: _catLimit + 1500);
+      _catLimit += 1500;
+      if (fetched.length < _catLimit) _catEnd = true;
+      if (fetched.length > items.length) {
+        setState(() => items = fetched);
+      } else {
+        _catEnd = true;
+      }
+    });
+  }
   String note = '';
   String filter = '';
   // Scroll restore (62 back resets): offset saved per platform
@@ -3733,6 +4358,11 @@ class _PlatformPageState extends State<_PlatformPage> {
 
   void _saveOffset() {
     if (_scroll.hasClients) _offsets[widget.name] = _scroll.offset;
+    if (_scroll.hasClients &&
+        _scroll.position.hasContentDimensions &&
+        _scroll.position.extentAfter <= 600) {
+      _loadMoreCatalogue();
+    }
   }
 
   @override
@@ -3844,6 +4474,7 @@ class _PlatformPageState extends State<_PlatformPage> {
       if (!mounted) return;
       setState(() {
         items = provider;
+        _providerMode = true;
         loadingMore = false;
         note = provider.isEmpty
             ? ''
@@ -3973,33 +4604,37 @@ class _PlatformPageState extends State<_PlatformPage> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) {
+    final shown = _shown;
+    // Filtered grid too short to scroll: keep paging the
+    // catalogue so search-in-platform reaches past 1500.
+    if (!_catEnd &&
+        !_catBusy &&
+        shown.length < 12 &&
+        filter.trim().length >= 2 &&
+        items.length >= _catLimit) {
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => _loadMoreCatalogue());
+    }
+    return Scaffold(
         appBar: AppBar(
             automaticallyImplyLeading: false,
             title: Text(widget.name,
                 maxLines: 1, overflow: TextOverflow.ellipsis)),
-        body: Column(children: [
+        body: Stack(children: [
+          Column(children: [
+          const SizedBox(height: 54),
           if (loadingMore) const LinearProgressIndicator(),
           // Local filter (26/27): a 1000+ title platform page (Ullu,
           // Deepto live) had no way to find a title inside it.
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
-            child: TextField(
-              onChanged: (v) => setState(() => filter = v.trim()),
-              decoration: InputDecoration(
-                hintText: tr('Search in {name} ({n})').replaceAll('{name}', widget.name).replaceAll('{n}', '${items.length}'),
-                prefixIcon: const Icon(Icons.search),
-                isDense: true,
-              ),
-            ),
-          ),
+
           if (note.isNotEmpty)
             Padding(
               padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
               child: Text(note, style: const TextStyle(fontSize: 12)),
             ),
           Expanded(
-            child: _shown.isEmpty
+            child: shown.isEmpty
                 ? Center(
                     child: Padding(
                       padding: const EdgeInsets.all(24),
@@ -4044,9 +4679,9 @@ class _PlatformPageState extends State<_PlatformPage> {
                               return cell /
                                   (cell * 1.5 + 6 + 60 * fontGrow(context));
                             }()),
-                    itemCount: _shown.length,
+                    itemCount: shown.length,
                     itemBuilder: (_, i) {
-                      final item = _shown[i];
+                      final item = shown[i];
                       return RepaintBoundary(
                           child: PosterSemantics(
                         label: '${item.title}'
@@ -4091,8 +4726,50 @@ class _PlatformPageState extends State<_PlatformPage> {
                     },
                   ),
           ),
+          ]),
+          // Single minimal search overlay (Ruposh 2026-12-31).
+          Positioned(
+            left: 14,
+            right: 14,
+            top: 8,
+            child: LiquidGlass(
+              radius: 999,
+              sigma: 14,
+              child: Container(
+                height: 38,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.25)),
+                ),
+                child: Row(children: [
+                  const SizedBox(width: 14),
+                  const Icon(Icons.search, size: 19),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      onChanged: (v) =>
+                          setState(() => filter = v.trim()),
+                      decoration: InputDecoration(
+                        hintText: tr('Search in {name} ({n})')
+                            .replaceAll('{name}', widget.name)
+                            .replaceAll('{n}', '${items.length}'),
+                        filled: false,
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        contentPadding: EdgeInsets.zero,
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                ]),
+              ),
+            ),
+          ),
         ]),
-      );
+    );
+  }
 }
 
 /// '1 source' / '1 website', never '1 sources'/'1 websites'
@@ -7154,13 +7831,19 @@ class _ShowDetailState extends State<ShowDetail> {
       if (genre == 'Sci-Fi') 'science fiction',
     ];
     var items = const <ShowItem>[];
+    var used = variants.first;
     for (final v in variants) {
       items = cat.browse(word: v, limit: 60);
+      used = v;
       if (items.isNotEmpty) break;
     }
     pushOnce(
         context,
         opaqueRoute<void>((_) => _RowPage(genre, items,
+                initialSkip: items.length,
+                initialPageSize: 60,
+                loadMore: (int at, int limit) =>
+                    cat.browse(word: used, skip: at, limit: limit),
                 onOpen: (it) => pushOnce(
                     context,
                     opaqueRoute<void>((_) => ShowDetail(it,

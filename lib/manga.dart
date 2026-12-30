@@ -1724,12 +1724,14 @@ class _DexPager {
   String since = '';
   int total = -1;
   bool done = false;
+  int _emptyStreak = 0;
 
   void reset() {
     offset = 0;
     since = '';
     total = -1;
     done = false;
+    _emptyStreak = 0;
   }
 
   Future<List<MangaItem>> next(String query,
@@ -1739,9 +1741,13 @@ class _DexPager {
         adult: adult, offset: offset, tagId: tagId, createdAtSince: since);
     if (t > 0) total = t;
     if (items.isEmpty) {
-      done = true;
+      // Empty can be a transient block/failure, not the end:
+      // retry the same offset on later load-more hits, and
+      // only call it exhausted after 3 empty answers.
+      if (++_emptyStreak >= 3) done = true;
       return items;
     }
+    _emptyStreak = 0;
     offset += 100;
     if (since.isEmpty && total > 0 && offset >= total) done = true;
     if (offset >= 9900 && !done) {
@@ -4484,6 +4490,7 @@ class _AllSourcePager {
   final Map<String, int> _nextPage = <String, int>{};
   final Map<String, Set<String>> _seen = <String, Set<String>>{};
   final Set<String> _exhausted = <String>{};
+  final Map<String, int> _emptyStreak = <String, int>{};
   bool _probeStarted = false;
   bool probeDone = false;
   bool _loading = false;
@@ -4522,12 +4529,27 @@ class _AllSourcePager {
     return ids.every(_exhausted.contains);
   }
 
-  bool _fresh(String sourceId, List<MangaItem> items) {
+  bool _fresh(String sourceId, List<MangaItem> items, {int? page}) {
+    if (items.isEmpty) {
+      // Empty can be transient (block/timeout/seat-filter):
+      // retry the same page on later load-more hits instead
+      // of ending the source forever; 3 empties = exhausted.
+      final int streak = (_emptyStreak[sourceId] ?? 0) + 1;
+      _emptyStreak[sourceId] = streak;
+      if (streak >= 3) {
+        _exhausted.add(sourceId);
+      } else if (page != null) {
+        _nextPage[sourceId] = page;
+      }
+      return false;
+    }
+    _emptyStreak.remove(sourceId);
     final Set<String> seen = _seen.putIfAbsent(sourceId, () => <String>{});
     bool any = false;
     for (final MangaItem i in items) {
       if (seen.add('${i.siteId}|${i.url}|${i.id}')) any = true;
     }
+    // A full page of repeats = site ignoring the page cursor.
     if (!any) _exhausted.add(sourceId);
     return any;
   }
@@ -4614,7 +4636,7 @@ class _AllSourcePager {
                     page: page, adult: adult)
                 : await mangaSiteSearch(site, query,
                     page: page, adult: adult);
-            if (_fresh(site.id, items) && alive()) onBatch(items);
+            if (_fresh(site.id, items, page: page) && alive()) onBatch(items);
           });
         }
       }
@@ -4631,7 +4653,7 @@ class _AllSourcePager {
             final List<MangaItem> items = await mangaRegistryPage(
                 def, page,
                 query: query, category: category, adult: adult);
-            if (_fresh(def.id, items) && alive()) onBatch(items);
+            if (_fresh(def.id, items, page: page) && alive()) onBatch(items);
           });
         }
       }
@@ -4676,31 +4698,54 @@ class _CategoryRailState extends State<_CategoryRail> {
   late List<MangaItem> _items;
   bool _loading = false;
   bool _tried = false;
+  // Infinite rail (Ruposh 2026-12-31): horizontal near-end
+  // pages _categoryPage 0,1,2... until a short page; fetched
+  // rows not yet shown wait in _pending so no page is lost
+  // to the per-trigger add cap.
+  int _nextPage = 0;
+  bool _end = false;
+  final List<MangaItem> _pending = <MangaItem>[];
+  final Set<String> _seen = <String>{};
 
   @override
   void initState() {
     super.initState();
     _items = List<MangaItem>.of(widget.initial);
+    for (final MangaItem i in _items) {
+      _seen.add(_mangaTitleKey(i.title));
+    }
     if (_items.length < 10) _fetch();
   }
 
   Future<void> _fetch() async {
-    if (_loading) return;
+    if (_loading || (_end && _pending.isEmpty)) return;
     _loading = true;
     _tried = true;
-    final List<MangaItem> more =
-        await _categoryPage(widget.genre, 0, adult: widget.adult);
-    if (!mounted) return;
-    setState(() {
-      _loading = false;
-      for (final MangaItem i in more) {
-        if (!mangaItemMaySeat(i, adultScreen: widget.adult)) continue;
-        if (widget.adult && !mangaItemExplicitAdult(i)) continue;
-        if (!widget.claimed.add(_mangaTitleKey(i.title))) continue;
-        _items.add(i);
-        if (_items.length >= 14) break;
+    int added = 0;
+    int pages = 0;
+    while (added < 12 && pages < 4) {
+      if (_pending.isEmpty) {
+        if (_end) break;
+        pages++;
+        final List<MangaItem> more = await _categoryPage(
+            widget.genre, _nextPage,
+            adult: widget.adult);
+        if (!mounted) return;
+        _nextPage++;
+        if (more.length < 24) _end = true;
+        if (more.isEmpty) break;
+        _pending.addAll(more);
       }
-    });
+      final MangaItem i = _pending.removeAt(0);
+      if (!mangaItemMaySeat(i, adultScreen: widget.adult)) continue;
+      if (widget.adult && !mangaItemExplicitAdult(i)) continue;
+      if (!_seen.add(_mangaTitleKey(i.title))) continue;
+      if (!widget.claimed.add(_mangaTitleKey(i.title))) continue;
+      _items.add(i);
+      added++;
+    }
+    if (!mounted) return;
+    setState(() => _loading = false);
   }
 
   @override
@@ -4729,13 +4774,23 @@ class _CategoryRailState extends State<_CategoryRail> {
       ),
       SizedBox(
         height: 158,
-        child: ListView.builder(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          itemCount: _items.length,
-          itemBuilder: (BuildContext c, int i) => Padding(
-              padding: const EdgeInsets.only(right: 12),
-              child: widget.cardBuilder(_items[i])),
+        child: NotificationListener<ScrollNotification>(
+          onNotification: (ScrollNotification n) {
+            if (n.depth == 0 &&
+                n.metrics.axis == Axis.horizontal &&
+                n.metrics.extentAfter < 500) {
+              _fetch();
+            }
+            return false;
+          },
+          child: ListView.builder(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            itemCount: _items.length,
+            itemBuilder: (BuildContext c, int i) => Padding(
+                padding: const EdgeInsets.only(right: 12),
+                child: widget.cardBuilder(_items[i])),
+          ),
         ),
       ),
     ]);
@@ -4768,6 +4823,26 @@ class _MangaCategoryScreenState extends State<_MangaCategoryScreen> {
   late final _AllSourcePager _pager;
   bool _busy = false;
   bool _done = false;
+  final ScrollController _scroll = ScrollController();
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  // Grid shorter than the screen = nothing to scroll, so the
+  // scroll listener never fires; fill until scrollable or
+  // every source is exhausted.
+  void _maybeFill() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _busy || _done) return;
+      if (_scroll.hasClients &&
+          _scroll.position.maxScrollExtent < 900) {
+        _more();
+      }
+    });
+  }
 
   @override
   void initState() {
@@ -4800,6 +4875,7 @@ class _MangaCategoryScreenState extends State<_MangaCategoryScreen> {
       _busy = false;
       _done = _pager.done;
     });
+    _maybeFill();
   }
 
   @override
@@ -4817,12 +4893,14 @@ class _MangaCategoryScreenState extends State<_MangaCategoryScreen> {
       ),
       body: NotificationListener<ScrollNotification>(
         onNotification: (ScrollNotification n) {
-          if (n.metrics.pixels > n.metrics.maxScrollExtent - 900) {
+          if (n.depth == 0 &&
+              n.metrics.axis == Axis.vertical &&
+              n.metrics.extentAfter < 900) {
             _more();
           }
           return false;
         },
-        child: CustomScrollView(slivers: [
+        child: CustomScrollView(controller: _scroll, slivers: [
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
             sliver: SliverGrid.builder(
@@ -5262,6 +5340,7 @@ class _MangaState extends State<MangaScreen> {
     final int mine = ++_req;
     _query = q;
     _genre = '';
+    _fillChain = 0;
     _noMore = false;
     _pager = _AllSourcePager(
         adult: _adultOnly, query: q, filterId: _sourceFilter?.id ?? _sourceFilterId);
@@ -5279,6 +5358,7 @@ class _MangaState extends State<MangaScreen> {
       _noMore = _pager?.done ?? false;
       _note = _items.isEmpty ? mangaLastNote : '';
     });
+    _maybeFillSearch();
     _loadLibrary();
   }
 
@@ -5286,22 +5366,39 @@ class _MangaState extends State<MangaScreen> {
     if (mounted) setState(() {});
   }
 
+  int _fillChain = 0;
+
+  // Search/genre results too short to scroll can never hit
+  // the bottom trigger: fill a bounded number of pages until
+  // the grid is scrollable; bottom-scroll takes over after.
+  void _maybeFillSearch() {
+    if (_query.isEmpty && _genre.isEmpty) return;
+    if (_busy || _moreBusy || _noMore || _fillChain >= 3) return;
+    if (_visibleItems.length >= 12) return;
+    _fillChain++;
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => _loadMore());
+  }
+
   /// Infinite load-more: next page from every website that is
   /// not exhausted; stops only when all sources + MangaDex
-  /// catalogue + probing are done.
-  Future<void> _loadMore() async {
-    if (_moreBusy || _busy || _noMore || _pager == null) return;
-    if (_adultOnly && !mangaAdultAllowed()) return;
+  /// catalogue + probing are done. Returns false when a guard
+  /// refused (busy/done/gate), true when a page ran.
+  Future<bool> _loadMore() async {
+    if (_moreBusy || _busy || _noMore || _pager == null) return false;
+    if (_adultOnly && !mangaAdultAllowed()) return false;
     final int mine = _req;
     setState(() => _moreBusy = true);
     await _pager!.loadNext(
         (List<MangaItem> b) => _absorbBatch(mine, b),
         () => mounted && mine == _req);
-    if (!mounted || mine != _req) return;
+    if (!mounted || mine != _req) return false;
     setState(() {
       _moreBusy = false;
       _noMore = _pager?.done ?? false;
     });
+    _maybeFillSearch();
+    return true;
   }
 
 
@@ -5326,12 +5423,26 @@ class _MangaState extends State<MangaScreen> {
                 item: m, adult: _adultScreen, related: _visibleItems)));
   }
 
-  void _openGrid(String title, List<MangaItem> items) {
+  void _openGrid(String title, List<MangaItem> items,
+      {bool Function(MangaItem)? match}) {
     pushOnce(
         context,
         MaterialPageRoute<void>(
             builder: (_) => _MangaGridScreen(
-                title: title, items: items, adult: _adultScreen)));
+                title: title,
+                items: items,
+                adult: _adultScreen,
+                // SEE ALL infinite scroll: page the main feed
+                // and re-filter by this section's rule; the
+                // grid dedupes and stops at _noMore.
+                loadMore: () async {
+                  await _loadMore();
+                  if (!mounted) return null;
+                  final List<MangaItem> pool = match == null
+                      ? _visibleItems
+                      : _visibleItems.where(match).toList();
+                  return (pool, _noMore);
+                })));
   }
 
   Widget _card(MangaItem m, {double width = 128}) {
@@ -5480,7 +5591,9 @@ class _MangaState extends State<MangaScreen> {
   }
 
   Widget _rowHead(String title, String sub, List<MangaItem> items,
-      {VoidCallback? onSeeAll, bool hideSeeAll = false}) {
+      {VoidCallback? onSeeAll,
+      bool hideSeeAll = false,
+      bool Function(MangaItem)? gridMatch}) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 22, 16, 10),
       child: Row(
@@ -5502,7 +5615,8 @@ class _MangaState extends State<MangaScreen> {
             ),
             if (!hideSeeAll && (onSeeAll != null || items.length > 3))
               GestureDetector(
-                onTap: onSeeAll ?? () => _openGrid(title, items),
+                onTap: onSeeAll ??
+                        () => _openGrid(title, items, match: gridMatch),
                 child: Text(_mt('SEE ALL','সব দেখাও','すべて見る'),
                     style: TextStyle(
                         color: _edRed,
@@ -5526,7 +5640,19 @@ class _MangaState extends State<MangaScreen> {
                     : 186;
     return SizedBox(
       height: h,
-      child: ListView.builder(
+      // Rail near-end pages the main feed; sections derived
+      // from it grow on the next rebuild (single-flight and
+      // end guards live in _loadMore/_AllSourcePager).
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (ScrollNotification n) {
+          if (n.depth == 0 &&
+              n.metrics.axis == Axis.horizontal &&
+              n.metrics.extentAfter < 500) {
+            _loadMore();
+          }
+          return false;
+        },
+        child: ListView.builder(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 16),
         itemCount: items.length,
@@ -5554,6 +5680,7 @@ class _MangaState extends State<MangaScreen> {
                           ? _vinylCard(items[i])
                           : _card(items[i]),
         ),
+        ),
       ),
     );
   }
@@ -5578,6 +5705,7 @@ class _MangaState extends State<MangaScreen> {
     final int mine = ++_req;
     _genre = genre;
     _query = '';
+    _fillChain = 0;
     _noMore = false;
     _pager = _AllSourcePager(
         adult: _adultOnly,
@@ -5596,6 +5724,7 @@ class _MangaState extends State<MangaScreen> {
       _busy = false;
       _noMore = _pager?.done ?? false;
     });
+    _maybeFillSearch();
   }
 
   Future<void> _filterSheet() async {
@@ -5827,10 +5956,11 @@ class _MangaState extends State<MangaScreen> {
         .where((MangaItem i) => i.tags.any((String t) =>
             want.contains(t.toLowerCase())))
         .toList();
-    final List<MangaItem> underground = byTags(<String>[
+    const List<String> undergroundTags = <String>[
       'seinen', 'action', 'dark fantasy', 'horror', 'thriller',
       'martial arts', 'crime', 'psychological'
-    ]);
+    ];
+    final List<MangaItem> underground = byTags(undergroundTags);
     final List<MapEntry<String, int>> catCounts =
         mangaCategoryCounts(
             visible.map((MangaItem i) => i.tags));
@@ -5855,7 +5985,7 @@ class _MangaState extends State<MangaScreen> {
         .toList()
       ..sort((MangaItem a, MangaItem b) => b.score.compareTo(a.score));
     final List<MangaItem> hiddenGems =
-        gems.isNotEmpty ? gems : visible.skip(18).take(12).toList();
+        gems.isNotEmpty ? gems : visible.skip(18).toList();
 
     return PopScope(
       canPop: !_searchOpen,
@@ -5894,6 +6024,20 @@ class _MangaState extends State<MangaScreen> {
           },
           child: RefreshIndicator(
           onRefresh: () => _load(_box.text.trim()),
+          // Infinite scroll (Ruposh 2026-12-31): bottom of the
+          // main / search / genre page pages the all-websites
+          // feed; the Load more button stays as fallback.
+          // Depth 0 = this vertical page only, never the
+          // horizontal rails inside it.
+          child: NotificationListener<ScrollNotification>(
+          onNotification: (ScrollNotification n) {
+            if (n.depth == 0 &&
+                n.metrics.axis == Axis.vertical &&
+                n.metrics.extentAfter < 900) {
+              _loadMore();
+            }
+            return false;
+          },
           child: CustomScrollView(
             // Two frames only (Ruposh Beta 201): the visible
             // frame plus one screen of cache below; sections
@@ -6554,7 +6698,10 @@ class _MangaState extends State<MangaScreen> {
                           _mt('Indie, gritty, seinen manga',
                               'Indie, gritty, seinen manga',
                               'インディーで荒々しい青年manga'),
-                          underground)),
+                          underground,
+                          gridMatch: (MangaItem i) => i.tags.any(
+                              (String t) => undergroundTags
+                                  .contains(t.toLowerCase())))),
                   SliverToBoxAdapter(
                       child: _rail(underground, kind: 'wide')),
                 ],
@@ -6563,10 +6710,9 @@ class _MangaState extends State<MangaScreen> {
                         _mt('WEEKLY PULSE // HOT RELEASES',
                             'সাপ্তাহিক ধারা // নতুন গরম রিলিজ',
                             '週間パルス // 話題の新作'),
-                        '', visible.take(10).toList())),
+                        '', visible)),
                 SliverToBoxAdapter(
-                    child:
-                        _rail(visible.take(10).toList(), numbered: true)),
+                    child: _rail(visible, numbered: true)),
                 if (topGenres.isNotEmpty) ...<Widget>[
                   SliverToBoxAdapter(
                       child: _rowHead(
@@ -6576,7 +6722,21 @@ class _MangaState extends State<MangaScreen> {
                               'すべてのサイトのカテゴリー'),
                           byTags(<String>[
                             topGenres.first.toLowerCase()
-                          ]))),
+                          ]),
+                          onSeeAll: () => pushOnce(
+                              context,
+                              MaterialPageRoute<void>(
+                                  builder: (_) =>
+                                      _MangaCategoryScreen(
+                                          genre: topGenres.first,
+                                          initial: byTags(<String>[
+                                            topGenres.first
+                                                .toLowerCase()
+                                          ]),
+                                          adult: _adultOnly,
+                                          cardBuilder:
+                                              (MangaItem m) =>
+                                                  _card(m)))))),
                   SliverToBoxAdapter(
                     child: SizedBox(
                       height: 40,
@@ -6585,7 +6745,7 @@ class _MangaState extends State<MangaScreen> {
                         padding: const EdgeInsets.symmetric(
                             horizontal: 16),
                         children: <Widget>[
-                          for (final String g in topGenres.take(14))
+                          for (final String g in topGenres)
                             Padding(
                               padding:
                                   const EdgeInsets.only(right: 8),
@@ -6614,7 +6774,20 @@ class _MangaState extends State<MangaScreen> {
                         child: _rowHead(
                             '${_mt('GENRE ARCHIVES', 'ধরনের আর্কাইভ', 'ジャンルアーカイブ')}: ${g.toUpperCase()}',
                             '',
-                            byTags(<String>[g.toLowerCase()]))),
+                            byTags(<String>[g.toLowerCase()]),
+                            onSeeAll: () => pushOnce(
+                                context,
+                                MaterialPageRoute<void>(
+                                    builder: (_) =>
+                                        _MangaCategoryScreen(
+                                            genre: g,
+                                            initial: byTags(<String>[
+                                              g.toLowerCase()
+                                            ]),
+                                            adult: _adultOnly,
+                                            cardBuilder:
+                                                (MangaItem m) =>
+                                                    _card(m)))))),
                     SliverToBoxAdapter(
                         child: _rail(byTags(<String>[g.toLowerCase()]),
                             kind: 'tape')),
@@ -6627,7 +6800,9 @@ class _MangaState extends State<MangaScreen> {
                           _mt('More from this creator',
                               'এই স্রষ্টার আরো কাজ',
                               'このクリエイターの他の作品'),
-                          creators.first.value)),
+                          creators.first.value,
+                          gridMatch: (MangaItem i) =>
+                              i.author == creators.first.key)),
                   SliverToBoxAdapter(
                       child: _creatorBanner(
                           creators.first.key, creators.first.value)),
@@ -6643,7 +6818,10 @@ class _MangaState extends State<MangaScreen> {
                           _mt('High score, easy to miss',
                               'বেশি স্কোর, সহজে মিস হয়',
                               '高スコア、見逃しやすい'),
-                          hiddenGems)),
+                          hiddenGems,
+                          gridMatch: gems.isNotEmpty
+                              ? (MangaItem i) => i.score >= 15
+                              : null)),
                   SliverToBoxAdapter(
                       child: _rail(hiddenGems, kind: 'tape')),
                 ],
@@ -6729,6 +6907,7 @@ class _MangaState extends State<MangaScreen> {
             ],
           ),
           ),
+          ),
         ),
       ),
       ),
@@ -6736,28 +6915,106 @@ class _MangaState extends State<MangaScreen> {
   }
 }
 
-class _MangaGridScreen extends StatelessWidget {
+class _MangaGridScreen extends StatefulWidget {
   const _MangaGridScreen(
-      {required this.title, required this.items, required this.adult});
+      {required this.title,
+      required this.items,
+      required this.adult,
+      this.loadMore});
   final String title;
   final List<MangaItem> items;
   final bool adult;
+  // Infinite scroll: returns (current full section pool,
+  // exhausted) after paging the main feed, or null when no
+  // more can load. Null loader = exact old static grid.
+  final Future<(List<MangaItem>, bool)?> Function()? loadMore;
+  @override
+  State<_MangaGridScreen> createState() => _MangaGridScreenState();
+}
+
+class _MangaGridScreenState extends State<_MangaGridScreen> {
+  late List<MangaItem> _items;
+  bool _busy = false;
+  bool _done = false;
+  final ScrollController _scroll = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    _items = widget.items
+        .where((MangaItem i) =>
+            mangaItemMaySeat(i, adultScreen: widget.adult))
+        .toList();
+    _done = widget.loadMore == null;
+    _maybeFill();
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _maybeFill() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _busy || _done) return;
+      if (_scroll.hasClients &&
+          _scroll.position.maxScrollExtent < 900) {
+        _loadMore();
+      }
+    });
+  }
+
+  Future<void> _loadMore() async {
+    if (_busy || _done || widget.loadMore == null) return;
+    setState(() => _busy = true);
+    final (List<MangaItem>, bool)? r = await widget.loadMore!();
+    if (!mounted) return;
+    if (r == null) {
+      setState(() {
+        _busy = false;
+        _done = true;
+      });
+      return;
+    }
+    final List<MangaItem> merged = mangaMergeInto(
+        _items,
+        r.$1.where((MangaItem i) =>
+            mangaItemMaySeat(i, adultScreen: widget.adult)));
+    final bool grew = merged.length > _items.length;
+    setState(() {
+      _items = merged;
+      _busy = false;
+      _done = r.$2;
+    });
+    // No growth and not exhausted (feed page added nothing
+    // for this section, or a guard refused): wait for the
+    // next scroll hit instead of chaining feed pages here.
+    if (grew) _maybeFill();
+  }
 
   @override
   Widget build(BuildContext context) {
-    final List<MangaItem> visible = items
-        .where((MangaItem i) =>
-            mangaItemMaySeat(i, adultScreen: adult))
-        .toList();
+    final List<MangaItem> visible = _items;
     return Scaffold(
       backgroundColor: _edBg,
       appBar: AppBar(
         automaticallyImplyLeading: false,
         backgroundColor: _edBg,
         foregroundColor: Colors.white,
-        title: Text(title, style: _edHead(17)),
+        title: Text(widget.title, style: _edHead(17)),
       ),
-      body: GridView.builder(
+      body: NotificationListener<ScrollNotification>(
+        onNotification: (ScrollNotification n) {
+          if (n.depth == 0 &&
+              n.metrics.axis == Axis.vertical &&
+              n.metrics.extentAfter < 900) {
+            _loadMore();
+          }
+          return false;
+        },
+        child: GridView.builder(
+        controller: _scroll,
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 110),
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: gridCols(context, target: 118),
@@ -6773,7 +7030,9 @@ class _MangaGridScreen extends StatelessWidget {
                 context,
                 MaterialPageRoute<void>(
                     builder: (_) => MangaDetailScreen(
-                        item: m, adult: adult, related: visible))),
+                        item: m,
+                        adult: widget.adult,
+                        related: visible))),
             child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
@@ -6802,6 +7061,7 @@ class _MangaGridScreen extends StatelessWidget {
                 ]),
           );
         },
+        ),
       ),
     );
   }
@@ -9794,23 +10054,19 @@ class _MangaReaderState extends State<MangaReaderScreen>
         }
         return InteractiveViewer(
           transformationController: _zoomController,
-          minScale: 1,
+          minScale: 0.5,
           maxScale: 4,
           boundaryMargin: EdgeInsets.zero,
           clipBehavior: Clip.hardEdge,
           panEnabled: _zoomed,
           onInteractionStart: (ScaleStartDetails d) {
-            // Enable pan DURING the pinch, not after it ends.
-            if (d.pointerCount >= 2 && !_zoomed) {
-              setState(() => _zoomed = true);
-            }
+            // Pinch (Ruposh 2026-12-31): no setState mid-pinch;
+            // rebuilding InteractiveViewer under the fingers
+            // reset its scale recogniser and the pinch died.
+            // PageView already locked by _pinching (tap layer);
+            // _zoomed settles in onInteractionEnd below.
           },
-          onInteractionUpdate: (_) {
-            if (!_zoomed &&
-                _zoomController.value.getMaxScaleOnAxis() > 1.01) {
-              setState(() => _zoomed = true);
-            }
-          },
+          onInteractionUpdate: (_) {},
           onInteractionEnd: (_) {
             double s = _zoomController.value.getMaxScaleOnAxis();
             if (s < 1.05) {

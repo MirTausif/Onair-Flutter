@@ -3570,13 +3570,13 @@ class _MiniWatchState extends State<MiniWatchScreen>
           child: AnimatedSize(
             duration: const Duration(milliseconds: 220),
             curve: Curves.easeOutCubic,
-            alignment: Alignment.topCenter,
+            alignment: Alignment.bottomCenter,
             child: AnimatedSwitcher(
                 duration: const Duration(milliseconds: 220),
                 switchInCurve: Curves.easeOutCubic,
                 switchOutCurve: Curves.easeInCubic,
                 layoutBuilder: (current, previous) => Stack(
-                  alignment: Alignment.topCenter,
+                  alignment: Alignment.bottomCenter,
                   children: [...previous, if (current != null) current],
                 ),
                 transitionBuilder: (child, animation) {
@@ -3882,18 +3882,20 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       ),
                     ),
                   ),
-                if ((_controls || _error.isNotEmpty || cur == null) &&
-                    !_menu)
+                if (_controls || _error.isNotEmpty || cur == null || _menu)
                   _overlay(cur),
-                // Old pp-set, exactly: the settings layer lives
-                // INSIDE the 16:9 player (inset 0), box top 6 /
-                // right 6, width min(186, 72%), max-height the
-                // player minus 12, rows scroll inside. It can
-                // never spill over Refresh / Download below
-                // (Ruposh 2026-12-30); those stay visible and
-                // tappable while the menu is open.
+                // Drop-up above the progress bar (Ruposh
+                // 2026-12-31): progress + labels/controls stay
+                // visible and tappable while settings/submenu
+                // is open; box sits right 6, bottom 52 (14dp
+                // progress + 34dp controls + 4 gap), never at
+                // the top, never over Refresh/Download below.
                 if (_menu && _variants.isNotEmpty) ...[
-                  Positioned.fill(
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    bottom: 48,
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
                       onTap: _closeMenu,
@@ -3902,13 +3904,13 @@ class _MiniWatchState extends State<MiniWatchScreen>
                     ),
                   ),
                   Positioned(
-                    top: 6,
+                    bottom: 52,
                     right: 6,
                     child: _menuBox(
                       width: box.maxWidth * 0.72 > 186
                           ? 186
                           : box.maxWidth * 0.72,
-                      maxHeight: box.maxWidth * 9 / 16 - 12,
+                      maxHeight: box.maxWidth * 9 / 16 - 58,
                     ),
                   ),
                 ],

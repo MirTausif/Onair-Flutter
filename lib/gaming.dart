@@ -102,6 +102,8 @@ class _GamingState extends State<GamingScreen> {
   int? liveTotal;
   bool loading = true, failed = false, clipsFailed = false, catsFailed = false;
   bool clipsLoaded = false, _clipsStarted = false;
+  String _clipsCursor = '';
+  bool _clipsBusy = false, _clipsEnd = false;
   bool _moreLoading = false, _noMore = false;
   int request = 0, catRequest = 0, _offset = 0;
   Timer? _catDebounce;
@@ -307,28 +309,46 @@ class _GamingState extends State<GamingScreen> {
     } catch (_) {}
   }
 
-  Future<void> _loadClips() async {
+  Future<void> _loadClips({bool more = false}) async {
+    if (_clipsBusy) return;
+    if (more && (_clipsEnd || _clipsCursor.isEmpty)) return;
     _clipsStarted = true;
+    _clipsBusy = true;
+    final cursor = more ? _clipsCursor : '0';
     try {
-      final j = await kickJson('https://kick.com/api/v2/clips?sort=view');
+      final j = await kickJson('https://kick.com/api/v2/clips'
+          '?cursor=${Uri.encodeQueryComponent(cursor)}&sort=view');
       final list = j is Map ? j['clips'] : null;
       if (!mounted) return;
       setState(() {
         clipsLoaded = true;
         if (list is List) {
-          clips = [for (final c in list) if (c is Map) c];
+          final base = more ? clips : <Map>[];
+          final seen = {for (final c in base) '${c['id']}'};
+          clips = [
+            ...base,
+            for (final c in list)
+              if (c is Map && seen.add('${c['id']}')) c
+          ];
+          _clipsCursor =
+              j is Map ? _str(j['nextCursor'] ?? j['next_cursor']) : '';
+          // Empty page or no cursor = truly ended; a page of
+          // pure duplicates still advances via its new cursor.
+          _clipsEnd = list.isEmpty || _clipsCursor.isEmpty;
           clipsFailed = false;
-        } else {
+        } else if (!more) {
           clipsFailed = true;
         }
       });
     } catch (_) {
-      if (mounted) {
+      if (mounted && !more) {
         setState(() {
           clipsLoaded = true;
           clipsFailed = true;
         });
       }
+    } finally {
+      _clipsBusy = false;
     }
   }
 
@@ -357,6 +377,7 @@ class _GamingState extends State<GamingScreen> {
       failed = false;
       _offset = 0;
       _noMore = false;
+      _moreLoading = false;
     });
     try {
       final j = await _get(_livePath(0));
@@ -377,13 +398,16 @@ class _GamingState extends State<GamingScreen> {
   /// Beyond the first 100: the Worker may ignore offset (its /live
   /// caps limit at 100) — then the same page comes back, dedupe
   /// finds nothing new and we say so honestly instead of looping.
-  Future<void> _loadMore() async {
+  Future<void> _loadMore({bool quiet = false}) async {
     if (_moreLoading || _noMore || loading) return;
+    final mine = request;
     setState(() => _moreLoading = true);
     _offset += 100;
     try {
       final j = await _get(_livePath(_offset));
-      if (!mounted) return;
+      // A fresh _load (tab/category/filter) superseded this page:
+      // appending it would mix another list into the new one.
+      if (!mounted || mine != request) return;
       final seen = {for (final s in streams) '${s['slug']}|${s['title']}'};
       final fresh = [
         for (final s in _maps(j['streams']))
@@ -394,19 +418,21 @@ class _GamingState extends State<GamingScreen> {
         _moreLoading = false;
         if (fresh.isEmpty) _noMore = true;
       });
-      if (fresh.isEmpty && mounted) {
+      if (fresh.isEmpty && mounted && !quiet) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content: Text(tr(
                 'Could not load more live streams — the API is not giving the next page'))));
       }
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || mine != request) return;
       setState(() {
         _moreLoading = false;
         _noMore = true;
       });
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(tr('Could not load more live streams'))));
+      if (!quiet) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(tr('Could not load more live streams'))));
+      }
     }
   }
 
@@ -1185,7 +1211,7 @@ class _GamingState extends State<GamingScreen> {
                   ? Text(tr('No more live streams / could not load'),
                       style: const TextStyle(fontSize: 12))
                   : OutlinedButton(
-                      onPressed: _loadMore,
+                      onPressed: () => _loadMore(),
                       child: const Text('Show more live channels')),
         ),
       );
@@ -1267,7 +1293,10 @@ class _GamingState extends State<GamingScreen> {
             ChoiceChip(
               label: Text(p),
               selected: catParent == p,
-              onSelected: (_) => setState(() => catParent = p),
+              onSelected: (_) {
+                setState(() => catParent = p);
+                _loadAllCats();
+              },
             ),
           ChoiceChip(
             label: const Text('Most viewers'),
@@ -1623,7 +1652,7 @@ class _GamingState extends State<GamingScreen> {
         if (loading && live.isEmpty)
           const Center(child: CircularProgressIndicator())
         else if (lbTab == 'Top categories')
-          for (var i = 0; i < cats.take(30).length; i++)
+          for (var i = 0; i < cats.length; i++)
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: CircleAvatar(child: Text('${i + 1}')),
@@ -1634,7 +1663,7 @@ class _GamingState extends State<GamingScreen> {
               onTap: () => _openCategory(cats[i]),
             )
         else
-          for (var i = 0; i < live.take(30).length; i++)
+          for (var i = 0; i < live.length; i++)
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: CircleAvatar(child: Text('${i + 1}')),
@@ -1837,6 +1866,40 @@ class _GamingState extends State<GamingScreen> {
     );
   }
 
+  /// Infinite scroll (2026-12-31): near the bottom of the
+  /// vertical list, load the next page of whatever surface is
+  /// showing. Every loader keeps its own busy/end guard and
+  /// dedupe; finite surfaces (search results, Following list
+  /// itself) simply stop when their source ends.
+  bool _onScrollEnd(ScrollNotification n, String find) {
+    if (n.metrics.axis != Axis.vertical) return false;
+    if (n.metrics.pixels < n.metrics.maxScrollExtent - 900) {
+      return false;
+    }
+    final searching = find.isNotEmpty &&
+        (tab == 'Home' || tab == 'Leaderboards' || tab == 'Events');
+    if (searching) {
+      _loadMore(quiet: true);
+    } else if (tab == 'Browse' && browseTab == 'Categories') {
+      if (find.isEmpty) _loadAllCats(more: true);
+    } else if (tab == 'Browse' && browseTab == 'Clips') {
+      _loadClips(more: true);
+    } else if (tab == 'Clips') {
+      _loadClips(more: true);
+    } else if (tab == 'Category' && catTab == 'Clips') {
+      final c = category;
+      if (c != null) _loadCatClips(c, more: true);
+    } else if (tab == 'Leaderboards' &&
+        lbTab == 'Top categories') {
+      // Popular categories are one finite list; nothing to page.
+    } else {
+      // Home / Browse live / Category live / Following / Events /
+      // Leaderboards live: next page of live streams.
+      _loadMore(quiet: true);
+    }
+    return false;
+  }
+
   @override
   Widget build(BuildContext context) {
     final pad = MediaQuery.paddingOf(context);
@@ -1850,16 +1913,21 @@ class _GamingState extends State<GamingScreen> {
             builder: (_, find, __) {
               final searching = find.isNotEmpty &&
                   (tab == 'Home' || tab == 'Leaderboards' || tab == 'Events');
-              if (searching) return _searchBody(find);
-              return switch (tab) {
-                'Browse' => _browseBody(find),
-                'Following' => _followingBody(find),
-                'Clips' => _clipsBody(find),
-                'Leaderboards' => _leaderboardsBody(),
-                'Events' => _eventsBody(),
-                'Category' => _categoryBody(find),
-                _ => _homeBody(),
-              };
+              final body = searching
+                  ? _searchBody(find)
+                  : switch (tab) {
+                      'Browse' => _browseBody(find),
+                      'Following' => _followingBody(find),
+                      'Clips' => _clipsBody(find),
+                      'Leaderboards' => _leaderboardsBody(),
+                      'Events' => _eventsBody(),
+                      'Category' => _categoryBody(find),
+                      _ => _homeBody(),
+                    };
+              return NotificationListener<ScrollNotification>(
+                onNotification: (n) => _onScrollEnd(n, find),
+                child: body,
+              );
             },
           ),
         ),
