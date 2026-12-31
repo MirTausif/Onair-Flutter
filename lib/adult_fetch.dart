@@ -30969,6 +30969,56 @@ List<String> _sgPicsOf(String html, String base,
         if (im != null) add(im.group(1) ?? '');
       }
       return out.take(max).toList();
+    case 'jh':
+      // JapanHDV (Ruposh 2026-12-31): free photos + 12 video
+      // frames, highest quality only. Prefer full-size href /
+      // data-full / largest srcset candidate over thumb src;
+      // dedupe same image stem keeping the largest variant.
+      final Map<String, String> best = <String, String>{};
+      final Map<String, int> bestW = <String, int>{};
+      void addJh(String u, int w) {
+        String f = _sgAbs(u.replaceAll('&amp;', '&'), base);
+        if (_sgJunk(f)) return;
+        // Strip common thumb size suffixes to reach full size.
+        f = f.replaceAll(
+            RegExp(r'[-_](?:thumb|thumbnail|small|medium|\d{2,4}x\d{2,4})(?=\.(?:jpe?g|png|webp))',
+                caseSensitive: false),
+            '');
+        final String stem = f
+            .split('?')
+            .first
+            .replaceAll(RegExp(r'[-_]\d{2,4}(?=\.[a-z]+$)',
+                caseSensitive: false), '');
+        if (w >= (bestW[stem] ?? -1)) {
+          bestW[stem] = w;
+          best[stem] = f;
+        }
+      }
+      for (final RegExpMatch m in RegExp(
+              r'''(?:href|data-full|data-large|data-original|data-src|src)=["']([^"']+\.(?:jpe?g|png|webp)(?:\?[^"']*)?)["']''',
+              caseSensitive: false)
+          .allMatches(html)) {
+        final String u = m.group(1) ?? '';
+        final bool full = (m.group(0) ?? '').startsWith('href') ||
+            (m.group(0) ?? '').contains('data-full') ||
+            (m.group(0) ?? '').contains('data-large');
+        addJh(u, full ? 100000 : 0);
+      }
+      for (final RegExpMatch m in RegExp(
+              r'''srcset=["']([^"']+)["']''', caseSensitive: false)
+          .allMatches(html)) {
+        for (final String part in (m.group(1) ?? '').split(',')) {
+          final List<String> bits = part.trim().split(RegExp(r'\s+'));
+          if (bits.isEmpty) continue;
+          int w = 0;
+          if (bits.length > 1) {
+            w = int.tryParse(bits[1].replaceAll(RegExp(r'[^0-9]'), '')) ?? 0;
+          }
+          addJh(bits.first, w);
+        }
+      }
+      out.addAll(best.values);
+      return out.take(max).toList();
     case 'pp':
       for (final RegExpMatch m
           in RegExp(r'<li[^>]*thumbwook[^>]*>([\s\S]*?)</li>')
@@ -31215,6 +31265,23 @@ Future<List<StarGallery>> _fetchStarGalleries(
             caseSensitive: false),
         'ep',
         'EroPuru',
+        filterByName: true,
+      ),
+      // JapanHDV free photos + video frames (Ruposh 2026-12-31),
+      // exact-name video pages only; pics parsed highest-quality.
+      source(
+        <String>[
+          for (final String n in names) ...<String>[
+            'https://japanhdv.com/models/${_sgSlug(n)}',
+            'https://japanhdv.com/model/${_sgSlug(n)}',
+            'https://japanhdv.com/search?q=${Uri.encodeQueryComponent(n)}',
+          ],
+        ],
+        'https://japanhdv.com',
+        RegExp(r'japanhdv\.com/(videos?|scenes?|movies?)/',
+            caseSensitive: false),
+        'jh',
+        'JapanHDV',
         filterByName: true,
       ),
     ] else ...<Future<void>>[

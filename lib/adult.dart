@@ -8952,6 +8952,40 @@ List<String>? _oldGalleryPics(String html, String url) {
     for (final String stem in order) {
       add(byStem[stem] ?? '');
     }
+  } else if (host.contains('javbus')) {
+    // JavBus (Ruposh 2026-12-31): main poster FIRST (the
+    // bigImage cover = gallery thumbnail/poster), then ALL
+    // sample photos in page order, none missed.
+    String cover = '';
+    for (final RegExpMatch m in RegExp(
+            r'''<a\b[^>]*class=["'][^"']*bigImage[^"']*["'][^>]*href=["']([^"']+)["']|<a\b[^>]*href=["']([^"']+)["'][^>]*class=["'][^"']*bigImage[^"']*["']''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      cover = m.group(1) ?? m.group(2) ?? '';
+      if (cover.isNotEmpty) break;
+    }
+    if (cover.isEmpty) {
+      cover = RegExp(r'''href=["']([^"']*/pics/cover/[^"']+)["']''',
+                  caseSensitive: false)
+              .firstMatch(html)
+              ?.group(1) ??
+          '';
+    }
+    if (cover.isNotEmpty) add(cover);
+    for (final RegExpMatch m in RegExp(
+            r'''<a\b[^>]*class=["'][^"']*sample-box[^"']*["'][^>]*href=["']([^"']+)["']|<a\b[^>]*href=["']([^"']+)["'][^>]*class=["'][^"']*sample-box[^"']*["']''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      add(m.group(1) ?? m.group(2) ?? '');
+    }
+    if (out.length <= 1) {
+      for (final RegExpMatch m in RegExp(
+              r'''href=["']([^"']*/pics/sample/[^"']+\.(?:jpe?g|png|webp))["']''',
+              caseSensitive: false)
+          .allMatches(html)) {
+        add(m.group(1) ?? '');
+      }
+    }
   } else if (host.contains('eropuru')) {
     for (final RegExpMatch m in RegExp(
             r'''<li[^>]*class=["'][^"']*photo-grid__item[^"']*["'][^>]*>([\s\S]*?)</li>''')
@@ -9240,20 +9274,20 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
   // Ruposh 2026-12-27: minimal top — only four groups.
   // All = everything, Global = Western/Babepedia/Freeones/
   // XMoviesForYou galleries (Ruposh 2026-12-30, 41,493),
-  // JAV = JavPics/EroPuru, Cosplay = Mitaku + the cosplay
+  // JAV = JavPics/EroPuru/JavBus, Cosplay = Mitaku + the cosplay
   // sites. No source chips, no Latest/Models/Studios row.
   static const Map<String, List<String>> _groups =
       <String, List<String>>{
     'All': <String>[
       'Western', 'JAV', 'Babepedia', 'Freeones', 'XMoviesForYou',
       'Mitaku',
-      'EroPuru', 'CosplayTele', 'FoamGirl', 'CosBlay',
+      'EroPuru', 'JavBus', 'CosplayTele', 'FoamGirl', 'CosBlay',
       'XXCosplay',
     ],
     'Global': <String>[
       'Western', 'Babepedia', 'Freeones', 'XMoviesForYou',
     ],
-    'JAV': <String>['JAV', 'EroPuru'],
+    'JAV': <String>['JAV', 'EroPuru', 'JavBus'],
     'Cosplay': <String>[
       'Mitaku', 'CosplayTele', 'FoamGirl', 'CosBlay',
       'XXCosplay',
@@ -9270,6 +9304,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     'XMoviesForYou': <String>['Latest'],
     'Mitaku': <String>['Latest'],
     'EroPuru': <String>['Latest'],
+    'JavBus': <String>['Latest'],
     'CosplayTele': <String>['Latest'],
     'FoamGirl': <String>['Latest'],
     'CosBlay': <String>['Latest'],
@@ -9284,6 +9319,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     'XMoviesForYou': 'https://xmoviesforyou.com',
     'Mitaku': 'https://kiutaku.com',
     'EroPuru': 'https://www.eropuru.com',
+    'JavBus': 'https://www.javbus.com',
     'CosplayTele': 'https://cosplaytele.com',
     'FoamGirl': 'https://foamgirl.net',
     'CosBlay': 'https://cosblay.com',
@@ -9371,6 +9407,10 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           '$base/new-search?q=${Uri.encodeQueryComponent(q)}',
         'Mitaku' =>
           '$base/?search=${Uri.encodeQueryComponent(q)}${page > 0 ? '&start=${page * 20}' : ''}',
+        // JavBus search (code or actress name); paging keeps
+        // infinite scroll feeding NEW galleries.
+        'JavBus' =>
+          '$base/search/${Uri.encodeComponent(q)}${page > 0 ? '/${page + 1}' : ''}',
         // WordPress cosplay sites: ?s= search, /page/N/ paging.
         // FoamGirl search stays inside its /cosplay shelf (root
         // ?s= searched the whole mixed site).
@@ -9397,6 +9437,10 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       'XMoviesForYou' =>
         page == 0 ? '$base/pictures' : '$base/pictures?page=${page + 1}',
       'Mitaku' => '$base/${page > 0 ? '?start=${page * 20}' : ''}',
+      // JavBus listing pages: /page/1, /page/2, ... each page
+      // is a fresh set of codes (infinite scroll, Ruposh
+      // 2026-12-31).
+      'JavBus' => '$base/page/${page + 1}',
       // FoamGirl's cosplay index is /cosplay (its home mixes
       // other shelves); the rest are WP post grids at home.
       'FoamGirl' => page == 0
@@ -9874,6 +9918,49 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           add(title, uri.toString(), thumb);
           if (out.length >= 120) break;
         }
+      case 'JavBus':
+        // Cards: <a class="movie-box" href="/<CODE>"> with the
+        // main poster thumb inside. Title = code only here
+        // (actress name joins after a comma on open, from the
+        // detail page); Japanese raw title never seats.
+        for (final RegExpMatch m in RegExp(
+                r'''<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]{0,1600}?)</a>''',
+                caseSensitive: false)
+            .allMatches(html)) {
+          final String href = _absUrl(m.group(1) ?? '', base);
+          final Uri? uri = Uri.tryParse(href);
+          if (uri == null ||
+              !uri.host.toLowerCase().endsWith('javbus.com')) {
+            continue;
+          }
+          final List<String> seg = uri.pathSegments
+              .where((String e) => e.isNotEmpty)
+              .toList();
+          if (seg.length != 1) continue;
+          final String code = seg.single.toUpperCase();
+          if (!RegExp(r'^[A-Z]{2,12}-?\d{2,6}$').hasMatch(code) &&
+              !RegExp(r'^FC2-PPV-\d+$').hasMatch(code)) {
+            continue;
+          }
+          final String inner = m.group(2) ?? '';
+          String thumb = '';
+          for (final RegExpMatch img
+              in RegExp(r'<img\b([^>]*)>', caseSensitive: false)
+                  .allMatches(inner)) {
+            final String tag = img.group(1) ?? '';
+            String t = _attrOf(tag, 'data-src');
+            if (t.isEmpty) t = _attrOf(tag, 'src');
+            t = _absUrl(t, base);
+            if (t.contains('pics.javbus.com') ||
+                t.contains('/pics/')) {
+              thumb = t;
+              break;
+            }
+          }
+          if (thumb.isEmpty) continue;
+          add(code, 'https://www.javbus.com/$code', thumb);
+          if (out.length >= 120) break;
+        }
       case 'Western':
         for (final RegExpMatch m in RegExp(
                 r"""<li[^>]*class=['"][^'"]*thumbwook[^'"]*['"][^>]*>([\s\S]*?)</li>""",
@@ -9915,7 +10002,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       if (_cosplayWp.contains(src)) return specific;
       // XMoviesForYou: generic parse would seat video posts
       // as galleries — honest empty instead (Verify chip).
-      if (src == 'XMoviesForYou') return specific;
+      if (src == 'XMoviesForYou' || src == 'JavBus') return specific;
     }
     // PornPics search paging answers JSON (old phxJson), not HTML.
     final String trimmed = html.trim();
@@ -10214,8 +10301,14 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           src == 'Mitaku' ? _mitakuDirect(page, gen) : null;
       AdultFetchResult r = await adultGet(_urlFor(src, page: page),
           timeoutSec: 18,
-          referer:
-              src == 'XMoviesForYou' ? 'https://xmoviesforyou.com/' : '');
+          referer: src == 'XMoviesForYou'
+              ? 'https://xmoviesforyou.com/'
+              : src == 'JavBus'
+                  ? 'https://www.javbus.com/'
+                  : '',
+          headers: src == 'JavBus'
+              ? const <String, String>{'Cookie': 'existmag=mag; dv=1'}
+              : const <String, String>{});
       List<_GalleryCard> cards =
           r.ok ? _parse(r.body, src, _bases[src]!) : <_GalleryCard>[];
       if (cards.isEmpty &&
@@ -10277,7 +10370,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           (!r.ok ||
               challenge ||
               const <String>[
-                'EroPuru', 'JAV', 'Freeones', 'Mitaku',
+                'EroPuru', 'JAV', 'Freeones', 'Mitaku', 'JavBus',
               ].contains(src))) {
         await Future<void>.delayed(const Duration(milliseconds: 700));
         final AdultFetchResult r2 = await adultGet(
@@ -10285,7 +10378,12 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
             timeoutSec: 18,
             referer: src == 'XMoviesForYou'
                 ? 'https://xmoviesforyou.com/'
-                : '');
+                : src == 'JavBus'
+                    ? 'https://www.javbus.com/'
+                    : '',
+            headers: src == 'JavBus'
+                ? const <String, String>{'Cookie': 'existmag=mag; dv=1'}
+                : const <String, String>{});
         if (r2.ok) {
           cards = _parse(r2.body, src, _bases[src]!);
           if (cards.isNotEmpty) r = r2;
@@ -10345,7 +10443,8 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       // Cosplay home (page 0, no query) answering a real page
       // with zero parseable posts is a broken source/parser,
       // not a legit empty — surface Verify, don't hide it.
-      final bool brokenHome = (cosplay || src == 'XMoviesForYou') &&
+      final bool brokenHome =
+          (cosplay || src == 'XMoviesForYou' || src == 'JavBus') &&
           cards.isEmpty &&
           page == 0 &&
           _q.trim().isEmpty &&
@@ -10603,6 +10702,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       },
     );
     List<String> photos = <String>[];
+    String galleryTitle = card.title;
     // Old cached XMoviesForYou cards may still carry the
     // 404 /photos/{slug} route; canonicalise to /pictures/.
     final String galleryUrl = card.source == 'XMoviesForYou'
@@ -10614,7 +10714,12 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           timeoutSec: 18,
           referer: card.source == 'XMoviesForYou'
               ? 'https://xmoviesforyou.com/pictures'
-              : '');
+              : card.source == 'JavBus'
+                  ? 'https://www.javbus.com/'
+                  : '',
+          headers: card.source == 'JavBus'
+              ? const <String, String>{'Cookie': 'existmag=mag; dv=1'}
+              : const <String, String>{});
       if (r.ok) {
         if (card.source == 'XMoviesForYou') {
           photos = _xMoviesGalleryPics(r.body, card);
@@ -10664,6 +10769,39 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
         }
         }
       }
+      if (card.source == 'JavBus' && r.ok) {
+        // Title = code, actress name(s) after a comma when the
+        // detail page names them (Ruposh 2026-12-31).
+        final List<String> stars = <String>[];
+        for (final RegExpMatch m in RegExp(
+                r'''<a\b[^>]*href=["'][^"']*/star/[^"']*["'][^>]*>([\s\S]{0,120}?)</a>''',
+                caseSensitive: false)
+            .allMatches(r.body)) {
+          final String n = _clean(m.group(1) ?? '');
+          if (n.isNotEmpty && !stars.contains(n)) stars.add(n);
+        }
+        if (stars.isNotEmpty) {
+          galleryTitle = '${card.title}, ${stars.join(', ')}';
+        }
+        // Main poster first even if bigImage parse missed:
+        // card thumb is that poster; drop its thumb/cover twin
+        // later in the list so it never shows twice.
+        String stem(String u) => u
+            .toLowerCase()
+            .split('?')
+            .first
+            .replaceAll(RegExp(r'/(?:thumb|cover|sample)/'), '/')
+            .replaceAll(RegExp(r'_b(?=\.(?:jpe?g|png|webp)$)'), '');
+        if (photos.isEmpty) {
+          if (card.thumb.isNotEmpty) photos = <String>[card.thumb];
+        } else if (card.thumb.isNotEmpty &&
+            stem(photos.first) != stem(card.thumb)) {
+          photos = <String>[
+            card.thumb,
+            ...photos.where((String u) => stem(u) != stem(card.thumb)),
+          ];
+        }
+      }
     } catch (e) {
       if (kDebugMode) debugPrint('jerk gallery failed: $e');
     }
@@ -10701,7 +10839,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     pushOnce(
         context,
         opaqueRoute<void>((_) => _GalleryScreen(
-                title: card.title,
+                title: galleryTitle,
                 photos: photos,
                 url: card.url,
                 source: card.source)));
