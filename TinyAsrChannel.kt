@@ -22,6 +22,8 @@ import java.io.File
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.log10
+import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
@@ -306,6 +308,7 @@ object TinyAsrChannel {
             val shorts = ShortArray(CHUNK_SAMPLES)
             val floats = FloatArray(CHUNK_SAMPLES)
             var lastLevelAt = 0L
+            var smoothedLevel = 0.0
             var readErrors = 0
             recorder.startRecording()
             while (recording.get() && !stopRequested.get()) {
@@ -327,9 +330,17 @@ object TinyAsrChannel {
                 val now = System.currentTimeMillis()
                 if (now - lastLevelAt >= 50) {
                     lastLevelAt = now
+                    // dB mapping: normal speech RMS is only
+                    // ~0.01-0.05, so a linear gain left the
+                    // waveform as still dots. -52 dB (silence)
+                    // -> 0, -10 dB (loud) -> 1.
                     val rms = sqrt(sum / read)
+                    val db = 20.0 * log10(max(rms, 1e-5))
+                    val target = ((db + 52.0) / 42.0).coerceIn(0.0, 1.0)
+                    val rate = if (target > smoothedLevel) 0.65 else 0.30
+                    smoothedLevel += (target - smoothedLevel) * rate
                     emit(mapOf("type" to "level",
-                               "value" to (rms * 4.0).coerceIn(0.0, 1.0)))
+                               "value" to smoothedLevel))
                 }
                 val pcm = if (read == CHUNK_SAMPLES) floats else floats.copyOf(read)
                 val json = TinyAsrNative.nativeSessionPush(session, pcm)
@@ -506,7 +517,9 @@ object TinyAsrChannel {
     private fun noteLevel(): Double {
         val recorder = noteRecorder ?: return 0.0
         return try {
-            (recorder.maxAmplitude / 32768.0 * 2.2).coerceIn(0.0, 1.0)
+            val peak = recorder.maxAmplitude / 32768.0
+            val db = 20.0 * log10(max(peak, 1e-5))
+            ((db + 52.0) / 42.0).coerceIn(0.0, 1.0)
         } catch (_: Throwable) {
             0.0
         }

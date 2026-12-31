@@ -121,6 +121,19 @@ class PlayerActivity : Activity() {
     // playback away 700 ms after the user already acted.
     private var fallbackGen = 0
     private var fallbackTarget = -1 // item the pending fallback seeks to
+    // Indices already tried in the current failure chain.
+    // Fallback wraps to the next UNTRIED index only on a
+    // same-content queue (metas: Source servers of one video,
+    // fullscreen from the last server used to error-box with
+    // earlier working servers untried) or a capped live queue
+    // (maxFallbacks >= 0, sports servers included); a plain
+    // playlist queue (episodes, no metas, no cap) stays
+    // forward-only, so its last item erroring never replays
+    // an earlier episode. A manual switch / retry / a source
+    // reaching READY resets the chain. The failures cap
+    // (maxFallbacks for live) still bounds total tries, and
+    // shorts keep their old wrap-to-first behaviour exactly.
+    private val fallbackTried = mutableSetOf<Int>()
     private var wasReady = false
     // Stall watchdog + fallback budget (set in onCreate):
     // queueSize/hasMetas/maxFallbacks mirror the local queue so
@@ -191,6 +204,38 @@ class PlayerActivity : Activity() {
      * VOD), or re-prepare a single/live stream up to 3 times,
      * then the honest error box. Layout untouched.
      */
+    /**
+     * Next fallback index after [failedAt] in a queue of
+     * [size]: forward first, then wrap to untried earlier
+     * indices — but wrapping is only for same-content queues
+     * (hasMetasQueue: servers of one video) and capped live
+     * queues (maxFallbacks >= 0; sports passes both, so its
+     * servers still wrap). A plain playlist queue (episodes:
+     * no metas, no cap) is forward-only as before, so the
+     * last item erroring shows the error box instead of
+     * replaying an earlier item. -1 when no untried index is
+     * reachable in this chain. Shorts unchanged: next,
+     * wrapping last -> first.
+     */
+    private fun nextFallback(failedAt: Int, size: Int): Int {
+        if (size <= 1) return -1
+        if (shortsMode) {
+            return if (failedAt + 1 < size) failedAt + 1 else 0
+        }
+        fallbackTried.add(failedAt)
+        if (hasMetasQueue || maxFallbacks >= 0) {
+            for (k in 1 until size) {
+                val cand = (failedAt + k) % size
+                if (cand !in fallbackTried) return cand
+            }
+        } else {
+            for (cand in failedAt + 1 until size) {
+                if (cand !in fallbackTried) return cand
+            }
+        }
+        return -1
+    }
+
     private fun stallWatchdog() {
         val p = player ?: return
         if (p.playbackState != Player.STATE_BUFFERING ||
@@ -210,20 +255,17 @@ class PlayerActivity : Activity() {
         val failedAt = p.currentMediaItemIndex
         val cap = if (maxFallbacks >= 0) maxFallbacks
             else (queueSize - 1).coerceAtLeast(0)
-        val next = when {
-            failedAt + 1 < queueSize -> failedAt + 1
-            shortsMode && queueSize > 1 -> 0
-            else -> -1
-        }
+        val next = nextFallback(failedAt, queueSize)
         if (next >= 0 && failures < cap) {
             failures++
             totalFailures++
             lastError = "stall-timeout"
             fallbackTarget = next
+            fallbackTried.add(next)
             fallbackGen++
             val pos = if (hasMetasQueue && !p.isCurrentMediaItemLive)
                 p.currentPosition.coerceAtLeast(0L) else 0L
-            toast("এই source চলল না, পরেরটা দেখছি ($failures/$cap)")
+            // Silent auto-next: no toast, no counts.
             p.seekTo(next, pos)
             p.prepare()
             p.play()
@@ -233,7 +275,7 @@ class PlayerActivity : Activity() {
             p.play()
         } else {
             errorText?.text =
-                "Stream সময়মতো সাড়া দেয়নি।\nstall-timeout"
+                "Stream সময়মতো সাড়া দেয়নি।"
             errorBox?.visibility = View.VISIBLE
         }
     }
@@ -453,6 +495,8 @@ class PlayerActivity : Activity() {
         queueSize = urls.size
         hasMetasQueue = hasMetas
         maxFallbacks = intent.getIntExtra("maxFallbacks", -1)
+        fallbackTried.clear()
+        fallbackTried.add(startIndex)
         // Series episode context from the mini player.
         val epSeason = intent.getIntExtra("epSeason", 0)
         val epEpisode = intent.getIntExtra("epEpisode", 0)
@@ -713,12 +757,52 @@ class PlayerActivity : Activity() {
         }
         fun switchVariant(idx: Int) {
             if (idx !in urls.indices) return
-            if (idx == p.currentMediaItemIndex) return
+            // Error / IDLE: a bare seekTo never re-prepares, so
+            // the pick used to stick black behind the error
+            // box. Picking a source from that state is a play
+            // intent: cancel any pending fallback, hide the
+            // box, prepare + play. A healthy pick keeps the
+            // user's intent instead (paused stays paused).
+            val needsPrepare =
+                p.playbackState == Player.STATE_IDLE ||
+                    p.playerError != null
+            if (idx == p.currentMediaItemIndex) {
+                if (!needsPrepare) return
+                // Re-picking the dead source itself = retry it.
+                fallbackGen++
+                failures = 0
+                stallRetries = 0
+                stallTicks = 0
+                fallbackTried.clear()
+                fallbackTried.add(idx)
+                errorBox?.visibility = View.GONE
+                p.prepare()
+                p.playWhenReady = true
+                showUi()
+                return
+            }
+            // Manual Source/Audio/Quality pick: fresh failure
+            // chain from the picked item, even if it happens
+            // to be the pending fallback's target; the
+            // generation bump cancels that pending fallback
+            // so it cannot yank playback 700 ms later.
+            fallbackGen++
+            failures = 0
+            fallbackTried.clear()
+            fallbackTried.add(idx)
+            errorBox?.visibility = View.GONE
             val pos = if (p.isCurrentMediaItemLive) C.TIME_UNSET
                 else p.currentPosition.coerceAtLeast(0L)
             val wasPlaying = p.playWhenReady
             p.seekTo(idx, pos)
-            p.playWhenReady = wasPlaying
+            if (needsPrepare) {
+                stallRetries = 0
+                stallTicks = 0
+                p.prepare()
+                p.playWhenReady = true
+            } else {
+                p.playWhenReady = wasPlaying
+            }
             showUi()
         }
         fun variantMenu(kind: String) {
@@ -1295,10 +1379,14 @@ class PlayerActivity : Activity() {
             addView(LinearLayout(this@PlayerActivity).apply {
                 addView(glass("Try again") {
                     fallbackGen++; failures = 0; stallRetries = 0; stallTicks = 0
+                    fallbackTried.clear()
+                    fallbackTried.add(p.currentMediaItemIndex)
                     errorBox?.visibility = View.GONE; p.prepare(); p.play(); showUi()
                 })
                 addView(glass("Next channel") {
                     fallbackGen++; failures = 0; stallRetries = 0; stallTicks = 0
+                    fallbackTried.clear()
+                    fallbackTried.add(p.currentMediaItemIndex)
                     errorBox?.visibility = View.GONE
                     if (p.hasNextMediaItem()) {
                         p.seekToNextMediaItem(); p.prepare(); p.play()
@@ -1453,7 +1541,12 @@ class PlayerActivity : Activity() {
                 refreshOverlay()
                 if (playbackState == Player.STATE_READY) {
                     wasReady = true
+                    // A source that reached READY ends the
+                    // failure chain (mirrors failures = 0): a
+                    // later failure starts fresh from here.
                     failures = 0
+                    fallbackTried.clear()
+                    fallbackTried.add(p.currentMediaItemIndex)
                     errorBox?.visibility = View.GONE
                     // Real duration from the player controller (46):
                     // the default controller seekbar already shows
@@ -1507,7 +1600,7 @@ class PlayerActivity : Activity() {
                 refreshOverlay()
                 val http = (error.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode
                 val why = when {
-                    http != null -> "Server সাড়া দিয়েছে HTTP $http। লিংকটি বন্ধ বা অনুমতি নেই।"
+                    http != null -> "এই সার্ভারটা এখন ভিডিও দিচ্ছে না।"
                     error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> "Stream server-এ পৌঁছানো যাচ্ছে না। Internet দেখুন।"
                     error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "Stream সময়মতো সাড়া দেয়নি।"
                     error.errorCode / 1000 == 3 -> "এই source-এর file চালানো গেল না।"
@@ -1520,8 +1613,8 @@ class PlayerActivity : Activity() {
                 // shape, ERROR_CODE_PARSING_*) is never the user's
                 // problem while another source exists: auto-next at
                 // once, no toast, no error dialog, and no 6-failure cap
-                // stranding a good source later in the queue (the queue
-                // end still bounds it; Shorts wrap keeps the cap).
+                // stranding a good source later in the queue (the
+                // tried-set + cap below bound the chain).
                 // JAVair offset was for the failed first item only:
                 // without this, READY of the auto-next video could
                 // seek it to near its end (46 seek leak).
@@ -1541,23 +1634,22 @@ class PlayerActivity : Activity() {
                 // walk into neighbouring channels.
                 val cap = if (maxFallbacks >= 0) maxFallbacks
                     else (urls.size - 1).coerceAtLeast(0)
-                // Shorts loops the queue (REPEAT_MODE_ALL): a failure
-                // on the last reel wraps to the first instead of
-                // sticking on the error box; the failures cap still
-                // stops a dead queue looping forever.
-                val next = when {
-                    failedAt + 1 < urls.size -> failedAt + 1
-                    shortsMode && urls.size > 1 -> 0
-                    else -> -1
-                }
+                // Next untried index, wrapping past the end
+                // only on metas/capped-live queues (fullscreen
+                // from the last server must still try earlier
+                // working ones; a plain episode playlist stays
+                // forward-only); shorts keep their old
+                // wrap-to-first. The failures cap — small
+                // maxFallbacks on live queues — still bounds
+                // the total tries in this chain.
+                val next = nextFallback(failedAt, urls.size)
                 val parseError = error.errorCode / 1000 == 3
                 if (next >= 0 && failures < cap) {
                     failures++
                     fallbackTarget = next
+                    fallbackTried.add(next)
                     val gen = ++fallbackGen
-                    if (!parseError) {
-                        toast("এই source চলল না, পরেরটা দেখছি ($failures/$cap)")
-                    }
+                    // Silent auto-next: no toast, no counts.
                     sleeper.postDelayed({
                         // Skip if the user already acted (moved away,
                         // moved back, tapped Try again/Next): the
@@ -1574,7 +1666,9 @@ class PlayerActivity : Activity() {
                     }, if (parseError) 150L else 700L)
                     return
                 }
-                errorText?.text = "$why\n${error.errorCodeName}"
+                // Plain Bangla only in the box (Ruposh
+                // 2027-01-01): no raw ERROR_CODE line.
+                errorText?.text = why
                 errorBox?.visibility = View.VISIBLE
             }
 
@@ -1589,7 +1683,13 @@ class PlayerActivity : Activity() {
                 // auto-next at all.
                 val wasFallback =
                     p.currentMediaItemIndex == fallbackTarget
-                if (!wasFallback) failures = 0
+                if (!wasFallback) {
+                    // Manual switch / natural advance: fresh
+                    // chain from the item the user landed on.
+                    failures = 0
+                    fallbackTried.clear()
+                    fallbackTried.add(p.currentMediaItemIndex)
+                }
                 fallbackTarget = -1
                 // Any real transition ends the first-item JAVair
                 // offset's life (see onPlayerError).
