@@ -3601,6 +3601,7 @@ class BrowserOverlay(
     private var translateOn = prefs.getBoolean("translateEn", false)
     private val trPool = Executors.newFixedThreadPool(6)
     private val trCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val trProxyFailed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val findBar = LinearLayout(ctx)
     private val findBox = EditText(ctx)
     private val findCount = TextView(ctx)
@@ -4855,7 +4856,8 @@ class BrowserOverlay(
                 refreshNav()
                 view.evaluateJavascript(SNIFF_JS, null)
                 translateOn = prefs.getBoolean("translateEn", translateOn)
-                if (translateOn && !isStart(u)) view.postDelayed({ try { view.evaluateJavascript(TRANSLATE_JS, null) } catch (_: Throwable) {} }, 1200)
+                if (translateOn && !isStart(u) && !maybeTrProxy(view, u) && !isTrProxy(u))
+                    view.postDelayed({ try { view.evaluateJavascript(TRANSLATE_JS, null) } catch (_: Throwable) {} }, 1200)
                 runStepper(view)
                 view.evaluateJavascript(MEDIA_JS, null)
                 if (playingFrames.isNotEmpty() || mediaPlaying) {
@@ -4985,7 +4987,7 @@ class BrowserOverlay(
                 view.evaluateJavascript(DESKTOP_JS, null)
                 view.evaluateJavascript(AD_GUARD_JS.replace("__ONAIR_INTENT_TOKEN__", intentToken), null)
                 view.evaluateJavascript(ADB_POPUP_JS, null)
-                if (translateOn && !isStart(url ?: "")) view.evaluateJavascript(TRANSLATE_JS, null)
+                if (translateOn && !isStart(url ?: "") && !isTrProxy(url ?: "") && !maybeTrProxy(view, url ?: "")) view.evaluateJavascript(TRANSLATE_JS, null)
                 if (autoPlay && expectCode.isNotEmpty()) {
                     val _ttl = (view.title ?: "") + " " + (url ?: "")
                     val _m = Regex("(?i)\\b(?:\\d{2,4})?([a-z]{2,8})[-_ ]0*(\\d{2,5})(?!\\d)").find(_ttl)
@@ -5016,13 +5018,21 @@ class BrowserOverlay(
                 }
                 refreshNav()
                 translateOn = prefs.getBoolean("translateEn", translateOn)
-                if (translateOn && url != null && !isStart(url)) view.evaluateJavascript(TRANSLATE_JS, null)
+                if (translateOn && url != null && !isStart(url) && !isTrProxy(url) && !maybeTrProxy(view, url)) view.evaluateJavascript(TRANSLATE_JS, null)
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                 // -1 is "aborted" (for example a link that turned into a download): not a real error
                 if (request.isForMainFrame && error.errorCode != WebViewClient.ERROR_UNKNOWN) {
                     val failed = request.url.toString()
+                    if (isTrProxy(failed)) {
+                        val orig = trOriginalUrl(failed)
+                        if (orig != null) {
+                            trProxyFailed.add(hostOf(orig).lowercase())
+                            view.post { try { view.loadUrl(orig) } catch (_: Throwable) {} }
+                            return
+                        }
+                    }
                     if (autoPlay) PlayTrace.add("PAGE ERROR " + error.errorCode + " " + error.description + " " + hostOf(failed))
                     hideVeil()
                     finishRefresh()
@@ -6978,33 +6988,24 @@ return best}catch(e){return ''}})()
      *  two endpoints, retry once; "" on failure so JS retries later
      *  instead of caching the original as if translated. */
     private fun translateBatch(list: List<String>): List<String> {
-        if (list.isEmpty()) return emptyList()
-        val out = ArrayList<String>(list.size)
-        var i = 0
-        while (i < list.size) {
-            val chunk = ArrayList<String>()
-            var chars = 0
-            while (i < list.size && chunk.size < 8 && (chunk.isEmpty() || chars + list[i].length <= 900)) {
-                chunk.add(list[i]); chars += list[i].length; i++
+        // Per-string only, in parallel. Joining with a separator let
+        // Google shift segments, so one node's text landed on another
+        // (phone: button read an actress name). Never join again.
+        val missing = list.filter { !trCache.containsKey(it) }.distinct()
+        if (missing.isNotEmpty()) {
+            val latch = java.util.concurrent.CountDownLatch(missing.size)
+            for (t in missing) {
+                Thread {
+                    try {
+                        val v = translateOne(t)?.trim() ?: ""
+                        if (v.isNotEmpty()) trCache[t] = v
+                    } catch (_: Throwable) {
+                    } finally { latch.countDown() }
+                }.start()
             }
-            val missing = chunk.filter { !trCache.containsKey(it) }
-            if (missing.isNotEmpty()) {
-                val sep = "\n---ONAIR---\n"
-                var parts: List<String>? = null
-                val joined = translateOne(missing.joinToString(sep))
-                if (joined != null) {
-                    val split = joined.split(Regex("\\s*-{2,}\\s*ONAIR\\s*-{2,}\\s*"))
-                    if (split.size == missing.size) parts = split.map { it.trim() }
-                }
-                if (parts == null) parts = missing.map { translateOne(it)?.trim() ?: "" }
-                for (j in missing.indices) {
-                    val v = parts?.getOrNull(j) ?: ""
-                    if (v.isNotEmpty()) trCache[missing[j]] = v
-                }
-            }
-            for (t in chunk) out.add(trCache[t] ?: "")
+            try { latch.await(25, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Throwable) {}
         }
-        return out
+        return list.map { trCache[it] ?: "" }
     }
 
     private fun translateOne(text: String): String? {
@@ -7056,6 +7057,45 @@ return best}catch(e){return ''}})()
         return null
     }
 
+    /** Chrome-style whole-page translate: Google Translate proxy
+     *  (host.translate.goog). One navigation translates EVERYTHING
+     *  server-side; per-string endpoints were rate-limited/slow on
+     *  the phone and only a few nodes ever landed. */
+    private fun isTrProxy(u: String): Boolean = hostOf(u).lowercase().endsWith(".translate.goog")
+    private fun trProxyUrl(u: String): String? {
+        return try {
+            if (!u.startsWith("http", true) || isStart(u) || isTrProxy(u)) return null
+            val uri = android.net.Uri.parse(u)
+            val host = (uri.host ?: return null).lowercase()
+            if (host.endsWith("google.com") || host.endsWith("youtube.com") ||
+                host.endsWith("facebook.com") || host.endsWith("instagram.com") ||
+                trProxyFailed.contains(host)) return null
+            val enc = host.replace("-", "--").replace(".", "-")
+            val q = uri.query?.let { if (it.isEmpty()) "" else "$it&" } ?: ""
+            "https://$enc.translate.goog" + (uri.encodedPath ?: "/") +
+                "?" + q + "_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en"
+        } catch (_: Throwable) { null }
+    }
+    private fun trOriginalUrl(u: String): String? {
+        return try {
+            if (!isTrProxy(u)) return null
+            val uri = android.net.Uri.parse(u)
+            val enc = (uri.host ?: return null).lowercase().removeSuffix(".translate.goog")
+            val host = enc.replace("--", "\u0001").replace("-", ".").replace("\u0001", "-")
+            val params = uri.queryParameterNames.filter { !it.startsWith("_x_tr_") }
+                .joinToString("&") { it + "=" + android.net.Uri.encode(uri.getQueryParameter(it) ?: "") }
+            "https://$host" + (uri.encodedPath ?: "/") + if (params.isEmpty()) "" else "?$params"
+        } catch (_: Throwable) { null }
+    }
+    /** Returns true if it redirected to the proxy. Manual browsing
+     *  only: Play Now extraction must stay on the real site. */
+    private fun maybeTrProxy(view: WebView, u: String): Boolean {
+        if (!translateOn || autoPlay || isTrProxy(u)) return false
+        val p = trProxyUrl(u) ?: return false
+        view.post { try { view.loadUrl(p) } catch (_: Throwable) {} }
+        return true
+    }
+
     private fun toggleTranslate() {
         translateOn = !translateOn
         prefs.edit().putBoolean("translateEn", translateOn).apply()
@@ -7063,9 +7103,11 @@ return best}catch(e){return ''}})()
         try {
             if (translateOn) {
                 Toast.makeText(ctx, t("translating"), Toast.LENGTH_SHORT).show()
-                web.evaluateJavascript(TRANSLATE_JS, null)
+                val p = if (autoPlay) null else trProxyUrl(pageUrl)
+                if (p != null) web.loadUrl(p) else web.evaluateJavascript(TRANSLATE_JS, null)
             } else {
-                web.evaluateJavascript(TRANSLATE_OFF_JS, null)
+                val o = trOriginalUrl(pageUrl)
+                if (o != null) web.loadUrl(o) else web.evaluateJavascript(TRANSLATE_OFF_JS, null)
             }
         } catch (_: Throwable) {
         }
