@@ -6472,7 +6472,7 @@ class _VerifyState {
     _awaitingReturn.add(s.id);
     _bump();
     await browse('${s.base}/',
-        returnToCaller: true, verifyAutoClose: true);
+        returnToCaller: true, verifyAutoClose: false /* Ruposh 2026-12-31: no auto-back, user backs manually after ticking */);
   }
 
   /// Back from the Verify browser (app resumed): auto-recheck
@@ -12403,7 +12403,7 @@ class _JavDetailState extends State<JavDetailScreen>
     // Site home, fewest redirects; clearance is host-wide
     // and persists in the shared cookie jar.
     await browse('https://javfilms.com/',
-        returnToCaller: true, verifyAutoClose: true);
+        returnToCaller: true, verifyAutoClose: false /* Ruposh 2026-12-31: no auto-back, user backs manually after ticking */);
   }
   final Set<String> _selTags = <String>{};
   // Actress identity/photo (Ruposh 2026-12-29): the detail name
