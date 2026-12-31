@@ -972,8 +972,12 @@ class _LiquidGlassState extends State<LiquidGlass> {
     // nav (62dp) ~22, pill (42dp) ~15, sheet ~30, bubble ~18.
     final shortSide =
         rect.width < rect.height ? rect.width : rect.height;
+    // Thin bezel only: the thick band + strong bend compressed
+    // the backdrop into a sharp black/blue line along the
+    // bottom rim of search/Filter/Category/nav (Ruposh phone
+    // proof 2026-12-31, still there after the first soften).
     final bezel = widget.thickness ??
-        (shortSide * 0.36).clamp(9.0, 30.0).toDouble();
+        (shortSide * 0.22).clamp(6.0, 14.0).toDouble();
     shader
       ..setFloat(2, rect.left * dpr)
       ..setFloat(3, rect.top * dpr)
@@ -983,8 +987,8 @@ class _LiquidGlassState extends State<LiquidGlass> {
       ..setFloat(7, bezel * dpr)
       // Displacement: strong lens bend at the rim, scaled with
       // thickness (shader caps it under the fold limit).
-      ..setFloat(8, bezel * 0.32 * dpr) // gentler bend: strong displacement drew a black/blue line under the bottom rim (Ruposh 2026-12-31)
-      ..setFloat(9, widget.saturate ? 1.08 : 1.02);
+      ..setFloat(8, bezel * 0.05 * dpr) // near-zero bend: any real displacement + dispersion drew the black/blue bottom-rim line; frost + specular rim carry the glass now
+      ..setFloat(9, 1.0); // no saturation lift: it neon-ed the rim fringe
     // Light frost underneath, shader rim bend on top: centre
     // softly blurred (underlying text unreadable), not fog.
     return ClipRRect(
