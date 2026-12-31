@@ -1110,33 +1110,35 @@ private const val DESKTOP_UA =
 // this script collects, applies, watches new content, and restores.
 private const val TRANSLATE_JS = """(function(){try{
 if(window.__onairTr){var T0=window.__onairTr;T0.on=true;T0.watch();T0.scan();return;}
-var T={on:true,cache:{},pending:{},asked:{},tries:{},seq:0,orig:new WeakMap(),attrs:[],title0:document.title,timer:0,obs:null};
+var T={on:true,cjk:false,cache:{},pending:{},asked:{},tries:{},seq:0,orig:new WeakMap(),attrs:[],title0:document.title,timer:0,obs:null};
 window.__onairTr=T;
-function skipEl(e){return !e||/^(SCRIPT|STYLE|NOSCRIPT|CODE|PRE|TEXTAREA|SVG|CANVAS|IFRAME)$/.test(e.tagName)||e.isContentEditable;}
-function wanted(t){t=(t||'').trim();if(!t)return false;if(t.length<2&&!/[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(t))return false;if(!/[A-Za-z\u00C0-\u024F\u0370-\u1FFF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F]/.test(t))return false;if(/^(https?:\/\/|www\.)/i.test(t))return false;if(/^[A-Z]{2,8}[-_ ]?\d{2,5}$/.test(t))return false;return true;}
+function skipEl(e){if(!e)return true;if(e.id==='__onairTrPill')return true;return /^(SCRIPT|STYLE|NOSCRIPT|CODE|PRE|TEXTAREA|INPUT|SELECT|SVG|CANVAS|IFRAME|VIDEO|AUDIO|TRACK)$/.test(e.tagName)||e.isContentEditable;}
+function pill(show){try{var d=document.getElementById('__onairTrPill');if(show&&!d){d=document.createElement('div');d.id='__onairTrPill';d.textContent='Translating\u2026';d.style.cssText='position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:2147483647;background:rgba(20,20,24,.85);color:#fff;font:600 13px/1.4 sans-serif;padding:8px 16px;border-radius:999px;pointer-events:none;border:1px solid rgba(255,255,255,.35)';(document.body||document.documentElement).appendChild(d);}else if(!show&&d)d.remove();}catch(e){}}
+function wanted(t){t=(t||'').trim();if(!t||t.length>2000)return false;if(t.length<2&&!/[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(t))return false;if(!/[A-Za-z\u00C0-\u024F\u0370-\u1FFF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F]/.test(t))return false;if(/^(https?:\/\/|www\.)/i.test(t))return false;if(/^[A-Z]{2,8}[-_ ]?\d{2,5}$/.test(t))return false;return true;}
 function nonLatin(t){return /[^\x00-\x7F]/.test(t);}
 function applyText(n){var o=T.orig.get(n);if(o==null)return;var k=o.trim();var v=T.cache[k];if(v&&n.nodeValue!==o.replace(k,v))n.nodeValue=o.replace(k,v);}
 function applyAttr(a){var v=T.cache[a[2].trim()];if(v&&a[0].getAttribute(a[1])!==v)a[0].setAttribute(a[1],v);}
 function applyAll(){if(!T.on)return;var tw=document.createTreeWalker(document.body||document.documentElement,NodeFilter.SHOW_TEXT);var n;while(n=tw.nextNode())applyText(n);T.attrs.forEach(applyAttr);var tv=T.cache[(T.title0||'').trim()];if(tv&&document.title!==tv)document.title=tv;}
-window.__onairTrDone=function(id,json){try{var arr=JSON.parse(json);var src=T.pending[id]||[];delete T.pending[id];var failed=false;for(var i=0;i<src.length;i++){delete T.asked[src[i]];if(arr[i])T.cache[src[i]]=arr[i];else failed=true;}applyAll();if(failed&&T.on)setTimeout(function(){T.scan();},3000);}catch(e){}};
-T.scan=function(){if(!T.on)return;var need={},list=[];
-function ask(t){t=(t||'').trim();if(wanted(t)&&!T.cache[t]&&!T.asked[t]&&!need[t]&&(T.tries[t]||0)<4){need[t]=1;list.push(t);}}
-ask(T.title0);
+window.__onairTrDone=function(id,json){try{var arr=JSON.parse(json);var src=T.pending[id]||[];delete T.pending[id];var failed=false;for(var i=0;i<src.length;i++){delete T.asked[src[i]];if(arr[i])T.cache[src[i]]=arr[i];else failed=true;}applyAll();if(!Object.keys(T.pending).length)pill(false);if(failed&&T.on){setTimeout(function(){for(var q=0;q<src.length;q++)if(!T.cache[src[q]])T.tries[src[q]]=0;T.scan();},20000);}}catch(e){pill(false);}};
+T.scan=function(){if(!T.on)return;var need={},list=[],prio={};
+if(document.title&&document.title!==T.title0&&T.cache[(T.title0||'').trim()]!==document.title)T.title0=document.title;
+function ask(t,top){t=(t||'').trim();if(/[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(t))T.cjk=true;if(wanted(t)&&!T.cache[t]&&!T.asked[t]&&(T.tries[t]||0)<4){if(!need[t]){need[t]=1;list.push(t);prio[t]=(top==null?1e9:top);}else if(top!=null&&top<prio[t])prio[t]=top;}}
+ask(T.title0,-1);
 var root=document.body||document.documentElement;if(!root)return;
 var tw=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);var n;
-while(n=tw.nextNode()){if(skipEl(n.parentElement))continue;if(!T.orig.has(n))T.orig.set(n,n.nodeValue);ask(T.orig.get(n));}
+while(n=tw.nextNode()){if(skipEl(n.parentElement)||(n.parentElement&&n.parentElement.closest&&n.parentElement.closest('script,style,pre,code,textarea,svg,iframe,video,audio,[contenteditable]')))continue;var cur=n.nodeValue;if(!T.orig.has(n))T.orig.set(n,cur);else{var o0=T.orig.get(n);var tr0=T.cache[(o0||'').trim()];if(cur!==o0&&(!tr0||cur!==o0.replace((o0||'').trim(),tr0)))T.orig.set(n,cur);}var tp=1e9;var ok0=(T.orig.get(n)||'').trim();if(wanted(ok0)&&!T.cache[ok0]&&!T.asked[ok0]){try{var r=n.parentElement.getBoundingClientRect();tp=(!r.width&&!r.height)?2e6:((r.bottom<0||r.top>innerHeight)?1e6+Math.abs(r.top):r.top);}catch(e){}}ask(T.orig.get(n),tp);}
 var els=root.querySelectorAll('[placeholder],[title],[alt],[aria-label]');
-for(var i=0;i<els.length;i++){var e=els[i];if(skipEl(e))continue;['placeholder','title','alt','aria-label'].forEach(function(at){var v=e.getAttribute(at);if(v&&wanted(v)){var found=false;for(var j=0;j<T.attrs.length;j++)if(T.attrs[j][0]===e&&T.attrs[j][1]===at){found=true;break;}if(!found)T.attrs.push([e,at,v]);ask(v);}});}
+for(var i=0;i<els.length;i++){var e=els[i];if(/^(SCRIPT|STYLE|SVG|CANVAS|IFRAME|VIDEO|AUDIO)$/.test(e.tagName))continue;['placeholder','title','alt','aria-label'].forEach(function(at){var v=e.getAttribute(at);if(!v||!wanted(v))return;var rec=null;for(var j=0;j<T.attrs.length;j++)if(T.attrs[j][0]===e&&T.attrs[j][1]===at){rec=T.attrs[j];break;}if(!rec){rec=[e,at,v];T.attrs.push(rec);}else{var trv=T.cache[rec[2].trim()];if(v!==rec[2]&&v!==trv)rec[2]=v;}ask(rec[2],-0.5);});}
 applyAll();
-list.sort(function(a,b){return ((nonLatin(b)?1:0)-(nonLatin(a)?1:0))||(a.length-b.length);});list=list.slice(0,160);
+list.sort(function(a,b){return ((nonLatin(b)?1:0)-(nonLatin(a)?1:0))||((prio[a]||0)-(prio[b]||0))||(a.length-b.length);});list=list.slice(0,400);if(list.length)pill(true);
 var chunk=[],chars=0;
-function send(){if(!chunk.length)return;var id=++T.seq;T.pending[id]=chunk;for(var i=0;i<chunk.length;i++){T.asked[chunk[i]]=1;T.tries[chunk[i]]=(T.tries[chunk[i]]||0)+1;}try{OnairBr.translate(JSON.stringify(chunk),id);}catch(e){for(var j=0;j<chunk.length;j++)delete T.asked[chunk[j]];delete T.pending[id];}chunk=[];chars=0;}
-for(var c=0;c<list.length;c++){var t=list[c].length>900?list[c].slice(0,900):list[c];if(chunk.length>=8||(chars+t.length>900&&chunk.length))send();chunk.push(t);chars+=t.length;}
+function send(){if(!chunk.length)return;var id=++T.seq;T.pending[id]=chunk;for(var i=0;i<chunk.length;i++){T.asked[chunk[i]]=1;T.tries[chunk[i]]=(T.tries[chunk[i]]||0)+1;}try{OnairBr.translate(JSON.stringify(chunk),id);}catch(e){for(var j=0;j<chunk.length;j++)delete T.asked[chunk[j]];delete T.pending[id];if(!Object.keys(T.pending).length)pill(false);}chunk=[];chars=0;}
+for(var c=0;c<list.length;c++){var t=list[c];if(chunk.length>=30||(chars+t.length>6000&&chunk.length))send();chunk.push(t);chars+=t.length;}
 send();
 };
-T.off=function(){T.on=false;if(T.obs)T.obs.disconnect();var tw=document.createTreeWalker(document.body||document.documentElement,NodeFilter.SHOW_TEXT);var n;while(n=tw.nextNode()){var o=T.orig.get(n);if(o!=null)n.nodeValue=o;}T.attrs.forEach(function(a){a[0].setAttribute(a[1],a[2]);});document.title=T.title0;};
-T.watch=function(){if(T.obs)T.obs.disconnect();T.obs=new MutationObserver(function(){if(!T.on)return;clearTimeout(T.timer);T.timer=setTimeout(function(){T.scan();},900);});if(document.body)T.obs.observe(document.body,{childList:true,subtree:true});};
-T.watch();T.scan();setTimeout(function(){T.scan();},2000);setTimeout(function(){T.scan();},6000);setInterval(function(){if(T.on&&!Object.keys(T.pending).length)T.scan();},7000);
+T.off=function(){T.on=false;pill(false);if(T.obs)T.obs.disconnect();var tw=document.createTreeWalker(document.body||document.documentElement,NodeFilter.SHOW_TEXT);var n;while(n=tw.nextNode()){var o=T.orig.get(n);if(o!=null)n.nodeValue=o;}T.attrs.forEach(function(a){a[0].setAttribute(a[1],a[2]);});document.title=T.title0;};
+T.watch=function(){if(T.obs)T.obs.disconnect();T.obs=new MutationObserver(function(){if(!T.on)return;clearTimeout(T.timer);T.timer=setTimeout(function(){T.scan();},900);});if(document.body)T.obs.observe(document.body,{childList:true,subtree:true,characterData:true});};
+T.watch();T.scan();setTimeout(function(){T.scan();},2000);setTimeout(function(){T.scan();},6000);T.iv=setInterval(function(){if(!T.on){clearInterval(T.iv);return;}if(!Object.keys(T.pending).length){var before=Object.keys(T.cache).length;T.scan();if(!Object.keys(T.pending).length&&Object.keys(T.cache).length===before){T.idle=(T.idle||0)+1;if(T.idle>=2)clearInterval(T.iv);}else T.idle=0;}},7000);
 }catch(e){}})();"""
 private const val TRANSLATE_OFF_JS = "(function(){try{if(window.__onairTr)window.__onairTr.off();}catch(e){}})();"
 
@@ -3601,7 +3603,8 @@ class BrowserOverlay(
     private var translateOn = prefs.getBoolean("translateEn", false)
     private val trPool = Executors.newFixedThreadPool(6)
     private val trCache = java.util.concurrent.ConcurrentHashMap<String, String>()
-    private val trProxyFailed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var trRescueAt = 0L
+    @Volatile private var trRescueUrl = ""
     private val findBar = LinearLayout(ctx)
     private val findBox = EditText(ctx)
     private val findCount = TextView(ctx)
@@ -4856,8 +4859,11 @@ class BrowserOverlay(
                 refreshNav()
                 view.evaluateJavascript(SNIFF_JS, null)
                 translateOn = prefs.getBoolean("translateEn", translateOn)
-                if (translateOn && !isStart(u) && !maybeTrProxy(view, u) && !isTrProxy(u))
-                    view.postDelayed({ try { view.evaluateJavascript(TRANSLATE_JS, null) } catch (_: Throwable) {} }, 1200)
+                if (isTrProxy(u)) rescueFromProxy(view, u)
+                else if (translateOn && !autoPlay && !isStart(u)) {
+                    val trUrl = u
+                    view.postDelayed({ if (translateOn && !autoPlay && pageUrl == trUrl) try { view.evaluateJavascript(TRANSLATE_JS, null) } catch (_: Throwable) {} }, 1200)
+                }
                 runStepper(view)
                 view.evaluateJavascript(MEDIA_JS, null)
                 if (playingFrames.isNotEmpty() || mediaPlaying) {
@@ -4987,7 +4993,8 @@ class BrowserOverlay(
                 view.evaluateJavascript(DESKTOP_JS, null)
                 view.evaluateJavascript(AD_GUARD_JS.replace("__ONAIR_INTENT_TOKEN__", intentToken), null)
                 view.evaluateJavascript(ADB_POPUP_JS, null)
-                if (translateOn && !isStart(url ?: "") && !isTrProxy(url ?: "") && !maybeTrProxy(view, url ?: "")) view.evaluateJavascript(TRANSLATE_JS, null)
+                if (isTrProxy(url ?: "")) rescueFromProxy(view, url ?: "")
+                else if (translateOn && !autoPlay && !isStart(url ?: "")) view.evaluateJavascript(TRANSLATE_JS, null)
                 if (autoPlay && expectCode.isNotEmpty()) {
                     val _ttl = (view.title ?: "") + " " + (url ?: "")
                     val _m = Regex("(?i)\\b(?:\\d{2,4})?([a-z]{2,8})[-_ ]0*(\\d{2,5})(?!\\d)").find(_ttl)
@@ -5018,7 +5025,8 @@ class BrowserOverlay(
                 }
                 refreshNav()
                 translateOn = prefs.getBoolean("translateEn", translateOn)
-                if (translateOn && url != null && !isStart(url) && !isTrProxy(url) && !maybeTrProxy(view, url)) view.evaluateJavascript(TRANSLATE_JS, null)
+                if (url != null && isTrProxy(url)) rescueFromProxy(view, url)
+                else if (translateOn && !autoPlay && url != null && !isStart(url)) view.evaluateJavascript(TRANSLATE_JS, null)
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -5028,7 +5036,6 @@ class BrowserOverlay(
                     if (isTrProxy(failed)) {
                         val orig = trOriginalUrl(failed)
                         if (orig != null) {
-                            trProxyFailed.add(hostOf(orig).lowercase())
                             view.post { try { view.loadUrl(orig) } catch (_: Throwable) {} }
                             return
                         }
@@ -6982,30 +6989,66 @@ return best}catch(e){return ''}})()
     // ------------------------------------------------------------ menu
 
 
-    /** Batch translate, small chunks only: a 60-string GET URL is
-     *  ~18k chars and Google closes it, which left the whole page
-     *  untranslated. <=8 strings / <=900 chars per request, cached,
-     *  two endpoints, retry once; "" on failure so JS retries later
-     *  instead of caching the original as if translated. */
+    /** Batch translate via the Worker /translate-page route (one
+     *  POST per chunk, exact order preserved, KV-cached server
+     *  side). If the Worker route is not live yet / fails, fall
+     *  back to the direct per-string endpoints so the page still
+     *  translates; "" on total failure so JS retries later instead
+     *  of caching the original as if translated. */
     private fun translateBatch(list: List<String>): List<String> {
-        // Per-string only, in parallel. Joining with a separator let
-        // Google shift segments, so one node's text landed on another
-        // (phone: button read an actress name). Never join again.
         val missing = list.filter { !trCache.containsKey(it) }.distinct()
         if (missing.isNotEmpty()) {
-            val latch = java.util.concurrent.CountDownLatch(missing.size)
-            for (t in missing) {
-                Thread {
-                    try {
-                        val v = translateOne(t)?.trim() ?: ""
-                        if (v.isNotEmpty()) trCache[t] = v
-                    } catch (_: Throwable) {
-                    } finally { latch.countDown() }
-                }.start()
+            try { translateViaWorker(missing) } catch (_: Throwable) {}
+            val still = missing.filter { !trCache.containsKey(it) }
+            if (still.isNotEmpty()) {
+                val latch = java.util.concurrent.CountDownLatch(still.size)
+                for (t in still) {
+                    Thread {
+                        try {
+                            val v = translateOne(t)?.trim() ?: ""
+                            if (v.isNotEmpty()) trCache[t] = v
+                        } catch (_: Throwable) {
+                        } finally { latch.countDown() }
+                    }.start()
+                }
+                try { latch.await(25, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Throwable) {}
             }
-            try { latch.await(25, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Throwable) {}
         }
         return list.map { trCache[it] ?: "" }
+    }
+
+    private fun translateViaWorker(missing: List<String>) {
+        var i = 0
+        while (i < missing.size) {
+            val chunk = ArrayList<String>()
+            var chars = 0
+            while (i < missing.size && chunk.size < 30 && (chars + missing[i].length <= 6000 || chunk.isEmpty())) {
+                chunk.add(missing[i]); chars += missing[i].length; i++
+            }
+            var conn: HttpURLConnection? = null
+            try {
+                conn = URL("https://onair-ai.tausif01729.workers.dev/translate-page")
+                    .openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.connectTimeout = 8000
+                conn.readTimeout = 30000
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                val body = JSONObject().put("texts", JSONArray(chunk)).toString()
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                if (conn.responseCode !in 200..299) continue
+                val resp = JSONObject(conn.inputStream.bufferedReader(Charsets.UTF_8).readText())
+                val arr = resp.optJSONArray("texts") ?: continue
+                if (arr.length() != chunk.size) continue // count guard: never shift text
+                for (k in chunk.indices) {
+                    val v = arr.optString(k).trim()
+                    if (v.isNotEmpty()) trCache[chunk[k]] = v
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
+            }
+        }
     }
 
     private fun translateOne(text: String): String? {
@@ -7057,25 +7100,12 @@ return best}catch(e){return ''}})()
         return null
     }
 
-    /** Chrome-style whole-page translate: Google Translate proxy
-     *  (host.translate.goog). One navigation translates EVERYTHING
-     *  server-side; per-string endpoints were rate-limited/slow on
-     *  the phone and only a few nodes ever landed. */
+    /** Whole-page translate is IN-PAGE only (Ruposh 2027-01-01 phone
+     *  FAIL: the *.translate.goog proxy answered "Can't translate
+     *  this page" on merosoku.com). Never navigate to the proxy.
+     *  isTrProxy/trOriginalUrl remain only to rescue a page that is
+     *  already sitting on the proxy from the old build. */
     private fun isTrProxy(u: String): Boolean = hostOf(u).lowercase().endsWith(".translate.goog")
-    private fun trProxyUrl(u: String): String? {
-        return try {
-            if (!u.startsWith("http", true) || isStart(u) || isTrProxy(u)) return null
-            val uri = android.net.Uri.parse(u)
-            val host = (uri.host ?: return null).lowercase()
-            if (host.endsWith("google.com") || host.endsWith("youtube.com") ||
-                host.endsWith("facebook.com") || host.endsWith("instagram.com") ||
-                trProxyFailed.contains(host)) return null
-            val enc = host.replace("-", "--").replace(".", "-")
-            val q = uri.query?.let { if (it.isEmpty()) "" else "$it&" } ?: ""
-            "https://$enc.translate.goog" + (uri.encodedPath ?: "/") +
-                "?" + q + "_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en"
-        } catch (_: Throwable) { null }
-    }
     private fun trOriginalUrl(u: String): String? {
         return try {
             if (!isTrProxy(u)) return null
@@ -7087,13 +7117,12 @@ return best}catch(e){return ''}})()
             "https://$host" + (uri.encodedPath ?: "/") + if (params.isEmpty()) "" else "?$params"
         } catch (_: Throwable) { null }
     }
-    /** Returns true if it redirected to the proxy. Manual browsing
-     *  only: Play Now extraction must stay on the real site. */
-    private fun maybeTrProxy(view: WebView, u: String): Boolean {
-        if (!translateOn || autoPlay || isTrProxy(u)) return false
-        val p = trProxyUrl(u) ?: return false
-        view.post { try { view.loadUrl(p) } catch (_: Throwable) {} }
-        return true
+    private fun rescueFromProxy(view: WebView, u: String) {
+        val orig = trOriginalUrl(u) ?: return
+        val now = System.currentTimeMillis()
+        if (orig == trRescueUrl && now - trRescueAt < 8000) return // no loop
+        trRescueUrl = orig; trRescueAt = now
+        view.post { try { view.loadUrl(orig) } catch (_: Throwable) {} }
     }
 
     private fun toggleTranslate() {
@@ -7103,11 +7132,13 @@ return best}catch(e){return ''}})()
         try {
             if (translateOn) {
                 Toast.makeText(ctx, t("translating"), Toast.LENGTH_SHORT).show()
-                val p = if (autoPlay) null else trProxyUrl(pageUrl)
-                if (p != null) web.loadUrl(p) else web.evaluateJavascript(TRANSLATE_JS, null)
+                // On the old proxy page: go back to the real page first;
+                // onPageFinished then injects the in-page translator.
+                if (isTrProxy(pageUrl)) rescueFromProxy(web, pageUrl)
+                else if (!autoPlay && !isStart(pageUrl)) web.evaluateJavascript(TRANSLATE_JS, null)
             } else {
-                val o = trOriginalUrl(pageUrl)
-                if (o != null) web.loadUrl(o) else web.evaluateJavascript(TRANSLATE_OFF_JS, null)
+                if (isTrProxy(pageUrl)) rescueFromProxy(web, pageUrl)
+                else web.evaluateJavascript(TRANSLATE_OFF_JS, null)
             }
         } catch (_: Throwable) {
         }

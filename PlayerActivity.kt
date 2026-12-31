@@ -275,7 +275,7 @@ class PlayerActivity : Activity() {
             p.play()
         } else {
             errorText?.text =
-                "Stream সময়মতো সাড়া দেয়নি।"
+                uiText("The stream did not respond in time.", "Stream সময়মতো সাড়া দেয়নি।", "ストリームが時間内に応答しませんでした。")
             errorBox?.visibility = View.VISIBLE
         }
     }
@@ -285,6 +285,15 @@ class PlayerActivity : Activity() {
     // Int/Long): one bad key crashed onCreate/onStop/remember.
     private fun prefStr(p: android.content.SharedPreferences, k: String): String? =
         try { p.getString(k, null) } catch (e: Exception) { try { p.all[k]?.toString() } catch (_: Exception) { null } }
+
+    // App UI language ('lang' pref written by Dart settings):
+    // English UI = English, Bangla = Bangla, Japanese = Japanese.
+    private fun uiText(en: String, bn: String, ja: String): String =
+        when (prefStr(getSharedPreferences("onair", Context.MODE_PRIVATE), "lang")) {
+            "bn" -> bn
+            "ja" -> ja
+            else -> en
+        }
 
     // Landing/embed HTML (Vidara/LuluVid/FileMoon /e/… and the other
     // known embed hosts, /e|embed|player/ pages, .html/.php pages)
@@ -1377,20 +1386,20 @@ class PlayerActivity : Activity() {
             setPadding(dp(20), dp(16), dp(20), dp(16))
             addView(message)
             addView(LinearLayout(this@PlayerActivity).apply {
-                addView(glass("Try again") {
+                addView(glass(uiText("Try again", "আবার চেষ্টা করুন", "再試行")) {
                     fallbackGen++; failures = 0; stallRetries = 0; stallTicks = 0
                     fallbackTried.clear()
                     fallbackTried.add(p.currentMediaItemIndex)
                     errorBox?.visibility = View.GONE; p.prepare(); p.play(); showUi()
                 })
-                addView(glass("Next channel") {
+                addView(glass(uiText("Next channel", "পরের channel", "次のチャンネル")) {
                     fallbackGen++; failures = 0; stallRetries = 0; stallTicks = 0
                     fallbackTried.clear()
                     fallbackTried.add(p.currentMediaItemIndex)
                     errorBox?.visibility = View.GONE
                     if (p.hasNextMediaItem()) {
                         p.seekToNextMediaItem(); p.prepare(); p.play()
-                    } else toast("আর কোনো source নেই")
+                    } else toast(uiText("No more sources", "আর কোনো source নেই", "これ以上のソースはありません"))
                 })
             })
         }
@@ -1600,12 +1609,12 @@ class PlayerActivity : Activity() {
                 refreshOverlay()
                 val http = (error.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode
                 val why = when {
-                    http != null -> "এই সার্ভারটা এখন ভিডিও দিচ্ছে না।"
-                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> "Stream server-এ পৌঁছানো যাচ্ছে না। Internet দেখুন।"
-                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "Stream সময়মতো সাড়া দেয়নি।"
-                    error.errorCode / 1000 == 3 -> "এই source-এর file চালানো গেল না।"
-                    error.errorCode / 1000 == 4 -> "এই ফোন stream-টি decode করতে পারছে না।"
-                    else -> "Stream চালানো গেল না।"
+                    http != null -> uiText("This server is not giving video right now.", "এই সার্ভারটা এখন ভিডিও দিচ্ছে না।", "このサーバーは現在動画を配信していません。")
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> uiText("Could not reach the stream server. Check your internet.", "Stream server-এ পৌঁছানো যাচ্ছে না। Internet দেখুন।", "ストリームサーバーに接続できません。インターネットを確認してください。")
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> uiText("The stream did not respond in time.", "Stream সময়মতো সাড়া দেয়নি।", "ストリームが時間内に応答しませんでした。")
+                    error.errorCode / 1000 == 3 -> uiText("This source file could not be played.", "এই source-এর file চালানো গেল না।", "このソースのファイルは再生できませんでした。")
+                    error.errorCode / 1000 == 4 -> uiText("This phone cannot decode this stream.", "এই ফোন stream-টি decode করতে পারছে না।", "この端末ではこのストリームをデコードできません。")
+                    else -> uiText("The stream could not be played.", "Stream চালানো গেল না।", "ストリームを再生できませんでした。")
                 }
                 // Fallback: silently try the next source, capped so a dead
                 // list cannot loop forever. Only then show the error box.
