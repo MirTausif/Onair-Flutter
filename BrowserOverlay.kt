@@ -1128,7 +1128,7 @@ while(n=tw.nextNode()){if(skipEl(n.parentElement))continue;if(!T.orig.has(n))T.o
 var els=root.querySelectorAll('[placeholder],[title],[alt],[aria-label]');
 for(var i=0;i<els.length;i++){var e=els[i];if(skipEl(e))continue;['placeholder','title','alt','aria-label'].forEach(function(at){var v=e.getAttribute(at);if(v&&wanted(v)){var found=false;for(var j=0;j<T.attrs.length;j++)if(T.attrs[j][0]===e&&T.attrs[j][1]===at){found=true;break;}if(!found)T.attrs.push([e,at,v]);ask(v);}});}
 applyAll();
-list.sort(function(a,b){return (nonLatin(b)?1:0)-(nonLatin(a)?1:0);});
+list.sort(function(a,b){return ((nonLatin(b)?1:0)-(nonLatin(a)?1:0))||(a.length-b.length);});list=list.slice(0,160);
 var chunk=[],chars=0;
 function send(){if(!chunk.length)return;var id=++T.seq;T.pending[id]=chunk;for(var i=0;i<chunk.length;i++){T.asked[chunk[i]]=1;T.tries[chunk[i]]=(T.tries[chunk[i]]||0)+1;}try{OnairBr.translate(JSON.stringify(chunk),id);}catch(e){for(var j=0;j<chunk.length;j++)delete T.asked[chunk[j]];delete T.pending[id];}chunk=[];chars=0;}
 for(var c=0;c<list.length;c++){var t=list[c].length>900?list[c].slice(0,900):list[c];if(chunk.length>=8||(chars+t.length>900&&chunk.length))send();chunk.push(t);chars+=t.length;}
@@ -1136,7 +1136,7 @@ send();
 };
 T.off=function(){T.on=false;if(T.obs)T.obs.disconnect();var tw=document.createTreeWalker(document.body||document.documentElement,NodeFilter.SHOW_TEXT);var n;while(n=tw.nextNode()){var o=T.orig.get(n);if(o!=null)n.nodeValue=o;}T.attrs.forEach(function(a){a[0].setAttribute(a[1],a[2]);});document.title=T.title0;};
 T.watch=function(){if(T.obs)T.obs.disconnect();T.obs=new MutationObserver(function(){if(!T.on)return;clearTimeout(T.timer);T.timer=setTimeout(function(){T.scan();},900);});if(document.body)T.obs.observe(document.body,{childList:true,subtree:true});};
-T.watch();T.scan();setTimeout(function(){T.scan();},2000);setTimeout(function(){T.scan();},6000);
+T.watch();T.scan();setTimeout(function(){T.scan();},2000);setTimeout(function(){T.scan();},6000);setInterval(function(){if(T.on&&!Object.keys(T.pending).length)T.scan();},7000);
 }catch(e){}})();"""
 private const val TRANSLATE_OFF_JS = "(function(){try{if(window.__onairTr)window.__onairTr.off();}catch(e){}})();"
 
@@ -4854,6 +4854,8 @@ class BrowserOverlay(
                 refreshUrlUi()
                 refreshNav()
                 view.evaluateJavascript(SNIFF_JS, null)
+                translateOn = prefs.getBoolean("translateEn", translateOn)
+                if (translateOn && !isStart(u)) view.postDelayed({ try { view.evaluateJavascript(TRANSLATE_JS, null) } catch (_: Throwable) {} }, 1200)
                 runStepper(view)
                 view.evaluateJavascript(MEDIA_JS, null)
                 if (playingFrames.isNotEmpty() || mediaPlaying) {
@@ -5013,6 +5015,8 @@ class BrowserOverlay(
                     refreshUrlUi()
                 }
                 refreshNav()
+                translateOn = prefs.getBoolean("translateEn", translateOn)
+                if (translateOn && url != null && !isStart(url)) view.evaluateJavascript(TRANSLATE_JS, null)
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -7004,44 +7008,50 @@ return best}catch(e){return ''}})()
     }
 
     private fun translateOne(text: String): String? {
-        // Endpoint 1: gtx (rich segments). Endpoint 2: clients5 dict.
-        for (attempt in 0..1) {
-            val q = URLEncoder.encode(text, "UTF-8")
-            val urls = listOf(
-                "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=" + q,
-                "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=en&q=" + q
-            )
-            for ((idx, u) in urls.withIndex()) {
-                var conn: HttpURLConnection? = null
-                try {
-                    conn = URL(u).openConnection() as HttpURLConnection
-                    conn.connectTimeout = 8000
-                    conn.readTimeout = 8000
-                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
-                    if (conn.responseCode !in 200..299) continue
-                    val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
-                    val root = JSONArray(body)
-                    if (idx == 0) {
-                        val segs = root.optJSONArray(0) ?: continue
-                        val sb = StringBuilder()
-                        for (k in 0 until segs.length()) {
-                            val seg = segs.optJSONArray(k) ?: continue
-                            sb.append(seg.optString(0))
-                        }
-                        val v = sb.toString()
-                        if (v.isNotEmpty()) return v
-                    } else {
-                        // [["translated","ja"]] or ["translated",...]
-                        val first = root.optJSONArray(0)
-                        val v = if (first != null) first.optString(0) else root.optString(0)
-                        if (v.isNotEmpty()) return v
-                    }
-                } catch (_: Throwable) {
-                } finally {
-                    try { conn?.disconnect() } catch (_: Throwable) {}
+        val q = URLEncoder.encode(text, "UTF-8")
+        // Many independent endpoints: if one is blocked/slow on the
+        // user's network/VPN, the next still answers. One pass only,
+        // short timeouts, so a dead endpoint cannot stall the page.
+        val urls = listOf(
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=" + q,
+            "https://translate.google.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=" + q,
+            "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=en&q=" + q,
+            "https://api.mymemory.translated.net/get?q=" + q + "&langpair=autodetect|en"
+        )
+        for ((idx, u) in urls.withIndex()) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = URL(u).openConnection() as HttpURLConnection
+                conn.connectTimeout = 5000
+                conn.readTimeout = 5000
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+                conn.setRequestProperty("Accept", "application/json")
+                if (conn.responseCode !in 200..299) continue
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                if (idx == 3) {
+                    val v = JSONObject(body).optJSONObject("responseData")?.optString("translatedText") ?: ""
+                    if (v.isNotEmpty() && !v.contains("INVALID", true)) return v
+                    continue
                 }
+                val root = JSONArray(body)
+                if (idx == 2) {
+                    val first = root.optJSONArray(0)
+                    val v = if (first != null) first.optString(0) else root.optString(0)
+                    if (v.isNotEmpty()) return v
+                } else {
+                    val segs = root.optJSONArray(0) ?: continue
+                    val sb = StringBuilder()
+                    for (k in 0 until segs.length()) {
+                        val seg = segs.optJSONArray(k) ?: continue
+                        sb.append(seg.optString(0))
+                    }
+                    val v = sb.toString()
+                    if (v.isNotEmpty()) return v
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
             }
-            if (attempt == 0) try { Thread.sleep(600) } catch (_: Throwable) {}
         }
         return null
     }
