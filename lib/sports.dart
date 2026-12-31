@@ -1,9 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show StandardMessageCodec;
+import 'package:flutter/services.dart'
+    show MethodChannel, StandardMessageCodec;
 
-import 'bridge.dart' show browse, keepScreenOn, play;
+import 'bridge.dart' show keepScreenOn, play;
 import 'i18n.dart' show tr;
 import 'show.dart' show getJson;
 import 'voice_input.dart';
@@ -13,13 +14,15 @@ import 'voice_input.dart';
 /// DAMITV API via Onair Worker /sports (provider not in app):
 /// categories, Trending Today, Live Now, Upcoming Matches,
 /// Upcoming Fights, Browse by League, 24/7 Streams. No catalogue.
-/// Tapping a live card plays in Onair's own player: a Worker-
-/// verified playlist plays directly, otherwise the embed opens
-/// hidden (autoPlay) and the browser's stream detection hands
-/// the signed playlist it finds to the native player — the
-/// website itself is never the player (Ruposh 2026-12-29).
-/// Multiple sources get a source picker. Upcoming cards show
-/// the start time.
+/// Tapping a live card opens the Sports mini page and the
+/// match autoplays there in Onair's own inline player: every
+/// source plays through the Worker HLS proxy (/sports/hls),
+/// which does the embed handshake server-side — the website
+/// itself is never opened as the player (Ruposh 2027-01-01:
+/// no website detour, a dead server silently moves to the
+/// next, fullscreen hands the same stream to the main player
+/// with every server in its Source menu). Upcoming cards
+/// show the start time, never a fake play.
 // Worker proxies, provider API not in app. Two Workers carry the
 // same /sports route; whichever is deployed answers (2026-12-28:
 // onair-ai deploy was pending, so Sports loaded nothing).
@@ -29,12 +32,45 @@ const _apis = [
 ];
 
 String _s(dynamic v) => v == null ? '' : '$v';
+
+/// The one playable URL for a source. New Worker: play:"native"
+/// with m3u8 = the Worker HLS proxy. Embed-only source: build
+/// that same proxy URL here from the embed, on the origin of
+/// the API that actually answered this event's list (never a
+/// guessed first API), so autoplay never opens the website.
+/// This needs the new /sports/hls route live on that answering
+/// origin — an old Worker there has no such route and the
+/// proxy URL will 404; deploy the Worker before this build.
+/// A bare unverified m3u8 is never used directly (403 in our
+/// player, phone-proven).
+String _proxyUrl(Map s, String apiOrigin) {
+  final m = _s(s['m3u8']).trim();
+  if (_s(s['play']) == 'native' && m.startsWith('http')) return m;
+  final embed = _s(s['embed']).trim();
+  if (!embed.startsWith('http')) return '';
+  return '$apiOrigin/sports/hls?embed=${Uri.encodeComponent(embed)}';
+}
+
+String _srcName(Map s, int i) {
+  final n = _s(s['name']).trim();
+  return n.isEmpty ? 'Server ${i + 1}' : n;
+}
+
+/// Referer = this source's own embed page when known: the bare
+/// site root 403'd signed playlists (phone 2026-12-30).
+String _srcReferer(Map s) => _s(s['embed']).startsWith('http')
+    ? _s(s['embed'])
+    : 'https://ondemand.st/';
 int _n(dynamic v) => v is num ? v.toInt() : int.tryParse(_s(v)) ?? 0;
 
 class _Ev {
-  _Ev(this.raw, this.category);
+  _Ev(this.raw, this.category, this.apiOrigin);
   final Map raw;
   final String category;
+  // Origin of the /sports API that answered with this event:
+  // embed-only proxy URLs are built on it (see _proxyUrl).
+  final String apiOrigin;
+  List<Map>? _sourcesCache;
   String get name => _s(raw['name']);
   String get poster => _s(raw['poster']);
   String get league => _s(raw['league']);
@@ -43,7 +79,15 @@ class _Ev {
   int get viewers => _n(raw['viewers']);
   bool get live => status == 'live';
   bool get always => _n(raw['always_live']) == 1;
-  List<Map> get sources {
+  /// Computed ONCE per event and cached: Dart's sort is not
+  /// stable, so re-sorting on every access could order tied
+  /// servers differently between build / tick / chips /
+  /// fullscreen and _src would silently point at another
+  /// server (shared-player URL identity broke with it). The
+  /// original index breaks rank ties deterministically.
+  List<Map> get sources => _sourcesCache ??= _computeSources();
+
+  List<Map> _computeSources() {
     final out = <Map>[
       for (final x in (raw['sources'] as List? ?? const []))
         if (x is Map &&
@@ -52,13 +96,24 @@ class _Ev {
                     _s(x['m3u8']).startsWith('http'))))
           x
     ];
-    // Native verified first, then HD (Ruposh: best first).
-    out.sort((a, b) {
-      int rank(Map x) =>
-          (_s(x['play']) == 'native' ? 0 : 2) + (_n(x['hd']) == 1 ? 0 : 1);
-      return rank(a).compareTo(rank(b));
+    // Native verified first, then HD (Ruposh: best first);
+    // equal rank keeps the Worker's own order (index tiebreak).
+    int rank(Map x) =>
+        (_s(x['play']) == 'native' ? 0 : 2) + (_n(x['hd']) == 1 ? 0 : 1);
+    final order = List<int>.generate(out.length, (i) => i);
+    order.sort((a, b) {
+      final r = rank(out[a]).compareTo(rank(out[b]));
+      return r != 0 ? r : a.compareTo(b);
     });
-    return out;
+    // Same playable URL twice is one server: auto-next must
+    // not retry the identical stream as the "next" source.
+    final seen = <String>{};
+    final deduped = <Map>[];
+    for (final i in order) {
+      final url = _proxyUrl(out[i], apiOrigin);
+      if (url.isNotEmpty && seen.add(url)) deduped.add(out[i]);
+    }
+    return List<Map>.unmodifiable(deduped);
   }
   // Team crests (Worker-proxied like posters): ~50 basketball
   // events ship no poster, site draws a crest card instead.
@@ -152,7 +207,9 @@ class _SportsScreenState extends State<SportsScreen> {
               if (c is! Map) continue;
               final cat = _s(c['category']);
               for (final x in (c['streams'] as List? ?? const [])) {
-                if (x is Map) out.add(_Ev(x, cat));
+                if (x is Map) {
+                  out.add(_Ev(x, cat, Uri.parse(api).origin));
+                }
               }
             }
           }
@@ -202,36 +259,6 @@ class _SportsScreenState extends State<SportsScreen> {
     return pool;
   }
 
-  void _open(_Ev e, Map s) {
-    // Native only when the Worker verified this playlist just
-    // now (play:"native"): unverified DAMITV m3u8 403s in our
-    // player (phone-proven), embed page itself loads.
-    final m = _s(s['play']) == 'native' ? _s(s['m3u8']) : '';
-    if (m.isNotEmpty) {
-      // Referer = this source's own embed page when known: the
-      // bare site root 403'd signed playlists in the main
-      // player (phone 2026-12-30); the embed page is the page
-      // the playlist was issued for.
-      final ref = _s(s['embed']).startsWith('http')
-          ? _s(s['embed'])
-          : 'https://ondemand.st/';
-      play([m], ['${e.name} · ${_s(s['name'])}'], 0, referer: ref);
-    } else {
-      // In-app play (Ruposh 2026-12-29): the DAMITV playlist is
-      // handshake-bound (bare m3u8 403; the embed page fetches a
-      // ch/hls token and plays m3u8?ct=/tk=&e=), so the embed
-      // opens hidden with autoPlay: the browser runs the page,
-      // its stream detection catches the signed playlist on the
-      // phone's own IP, and Onair's native player plays it.
-      // Back returns here if detection finds nothing.
-      browse(_s(s['embed']),
-          hideBar: true,
-          returnToCaller: true,
-          autoPlay: true,
-          title: '${e.name} · ${_s(s['name'])}');
-    }
-  }
-
   // Match click opens the Sports-only mini page (Ruposh
   // 2026-12-30, inspiration screenshot): video on top, channel
   // chips under it, match list below, fullscreen from there.
@@ -250,7 +277,6 @@ class _SportsScreenState extends State<SportsScreen> {
         builder: (_) => _SportsMiniPage(
               event: e,
               matches: others,
-              open: _open,
               poster: _poster,
               when: _when,
             )));
@@ -834,78 +860,564 @@ class _LeaguePage extends StatelessWidget {
   }
 }
 
-/// Sports-only mini page (Ruposh 2026-12-30): video on top,
-/// channel chips under it, match list below — Onair style
-/// (black, orange accent), fullscreen from the video area.
-/// A Worker-verified native playlist plays inline here; an
-/// embed-only source (all of them on 2026-12-30) shows the
-/// match poster with Play — tapping runs the existing hidden
-/// embed detection, which hands the signed playlist to Onair's
-/// main player in-app (never the website as player). Upcoming
-/// matches show their start time, never a fake play button.
+/// Sports-only mini page (Ruposh 2026-12-30 layout, playback
+/// fixed 2027-01-01): video on top, channel chips under it,
+/// match list below — Onair style (black, orange accent).
+/// A live match autoplays inline here the moment the page
+/// opens, through the Worker HLS proxy; a server that errors
+/// or stalls silently moves to the next one, and the chip
+/// highlight always shows the server actually playing.
+/// Fullscreen hands the same shared player to Onair's main
+/// player with every server in its Source menu, exactly like
+/// movie/series mini -> main. The website is never opened.
+/// Upcoming matches show their start time, never a fake play.
 class _SportsMiniPage extends StatefulWidget {
   const _SportsMiniPage({
     required this.event,
     required this.matches,
-    required this.open,
     required this.poster,
     required this.when,
   });
   final _Ev event;
   final List<_Ev> matches;
-  final void Function(_Ev, Map) open;
   final Widget Function(_Ev) poster;
   final String Function(_Ev) when;
   @override
   State<_SportsMiniPage> createState() => _SportsMiniPageState();
 }
 
-class _SportsMiniPageState extends State<_SportsMiniPage> {
+class _SportsMiniPageState extends State<_SportsMiniPage>
+    with WidgetsBindingObserver {
   late _Ev _e;
   int _src = 0;
   int _nonce = 0;
   int _shown = 40;
   final _scroll = ScrollController();
 
+  // Inline playback state, polled from onair/inline_<id>.
+  MethodChannel? _viewCh;
+  Timer? _poll;
+  bool _ticking = false;
+  bool _playing = false;
+  bool _buffering = false;
+  // Has-frame is separate from playing: a match paused in the
+  // main player returns here with a real frame but not playing,
+  // and must show that frame + a play button — never the
+  // loading poster forever, and never stall-failover away.
+  bool _started = false; // current source reached a frame/playing
+  bool _hasFrame = false; // video size seen for current source
+  bool _paused = false; // deliberate pause (main or mini resume tap)
+  bool _pauseOnCreate = false; // remount must honour a main pause
+  DateTime _resumeGraceUntil = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _flipBusy = false; // upcoming -> live re-check in flight
+  DateTime _lastFlipCheck = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _failedAll = false;
+  bool _handedOff = false; // main player owns the shared player
+  bool _fullscreenBusy = false;
+  bool _bgPaused = false;
+  final Set<int> _tried = {};
+  DateTime _srcSince = DateTime.now();
+  DateTime _lastProgress = DateTime.now();
+  DateTime? _blackSince;
+  int _lastBufferedMs = -1;
+  int _lastPosMs = -1;
+
   @override
   void initState() {
     super.initState();
     _e = widget.event;
     keepScreenOn(true);
+    WidgetsBinding.instance.addObserver(this);
+    _arm(0);
+    _poll = Timer.periodic(
+        const Duration(milliseconds: 500), (_) => _tick());
   }
 
   @override
   void dispose() {
+    _poll?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     keepScreenOn(false);
     _scroll.dispose();
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Main player on top owns the shared ExoPlayer; pausing
+    // here would pause the fullscreen video itself. Flutter
+    // resumed = back from the main player: reattach it here.
+    if (_handedOff) {
+      if (state == AppLifecycleState.resumed) _returnFromMain();
+      return;
+    }
+    // Mid-handoff the shared player is being detached for the
+    // main player: a lifecycle pause here would pause the
+    // fullscreen video itself.
+    if (_fullscreenBusy) return;
+    if (state == AppLifecycleState.resumed) {
+      if (_bgPaused && _e.live && !_failedAll && !_paused) {
+        _bgPaused = false;
+        _srcSince = DateTime.now();
+        _lastProgress = DateTime.now();
+        _viewCh?.invokeMethod('play').catchError((_) => null);
+      }
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
+      // A deliberate pause stays paused across backgrounding:
+      // no bg-pause bookkeeping, no autoplay on return.
+      if (_e.live && !_failedAll && !_paused) {
+        _bgPaused = true;
+        _viewCh?.invokeMethod('pause').catchError((_) => null);
+      }
+    }
+  }
+
+  List<Map> get _sources => _e.sources;
+
   Map? get _source {
-    final src = _e.sources;
+    final src = _sources;
     if (src.isEmpty) return null;
     return src[_src.clamp(0, src.length - 1)];
   }
 
-  String get _nativeUrl {
+  String get _url {
     final s = _source;
     if (s == null || !_e.live) return '';
-    return _s(s['play']) == 'native' ? _s(s['m3u8']) : '';
+    return _proxyUrl(s, _e.apiOrigin);
+  }
+
+  /// Point the inline player at source [i] (fresh AndroidView,
+  /// so a fresh shared player) and restart its stall clocks.
+  /// Caller wraps in setState except from initState.
+  void _arm(int i) {
+    _src = i;
+    _nonce++;
+    _viewCh = null;
+    _playing = false;
+    _buffering = _e.live && _sources.isNotEmpty;
+    _started = false;
+    _hasFrame = false;
+    _paused = false;
+    _pauseOnCreate = false;
+    _failedAll = false;
+    _tried.add(i);
+    _srcSince = DateTime.now();
+    _lastProgress = DateTime.now();
+    _lastBufferedMs = -1;
+    _lastPosMs = -1;
+    _blackSince = null;
   }
 
   void _pick(_Ev e) {
+    // No match/chip switch while the shared player is being
+    // handed to the main player: remounting the inline view
+    // mid-handoff left double audio / a disposed inMain owner.
+    if (_fullscreenBusy || _handedOff) return;
     setState(() {
       _e = e;
-      _src = 0;
-      _nonce++;
+      _tried.clear();
+      _arm(0);
     });
     if (_scroll.hasClients) _scroll.jumpTo(0);
   }
 
-  void _fullscreen() {
-    final s = _source;
-    if (s == null || !_e.live) return;
-    widget.open(_e, s);
+  /// Resume a deliberate pause from the mini page itself.
+  /// Stall clocks restart, so a server that died while paused
+  /// still failovers — but only after the user asks to play.
+  void _resume() {
+    if (_fullscreenBusy || _handedOff || _failedAll) return;
+    setState(() {
+      _paused = false;
+      _pauseOnCreate = false;
+      // Play takes a tick or two to report playing; without
+      // this grace the tick would re-mark ready-not-playing
+      // as paused and flash the affordance back.
+      _resumeGraceUntil =
+          DateTime.now().add(const Duration(seconds: 2));
+      _srcSince = DateTime.now();
+      _lastProgress = DateTime.now();
+      _lastBufferedMs = -1;
+      _lastPosMs = -1;
+      _blackSince = null;
+    });
+    _viewCh?.invokeMethod('play').catchError((_) => null);
+  }
+
+  /// Upcoming match sitting open in the mini page flips to
+  /// live on its own: re-check the answering APIs near the
+  /// start time (throttled, one in flight), match the same
+  /// fixture by category+league+name, and autoplay it. A
+  /// user pick during the fetch wins (identity recheck).
+  Future<void> _maybeFlipLive() async {
+    if (_flipBusy || _fullscreenBusy || _handedOff) return;
+    final now = DateTime.now();
+    if (now.difference(_lastFlipCheck).inSeconds < 30) return;
+    // Far from kickoff there is nothing to flip yet.
+    if (_e.starts > 0 &&
+        now.millisecondsSinceEpoch < (_e.starts - 120) * 1000) {
+      return;
+    }
+    _lastFlipCheck = now;
+    _flipBusy = true;
+    final was = _e;
+    try {
+      for (final api in _apis) {
+        List<_Ev> found = const [];
+        try {
+          final j = await getJson(Uri.parse(api));
+          final cats = j is Map ? j['streams'] : null;
+          if (cats is List) {
+            found = [
+              for (final c in cats)
+                if (c is Map)
+                  for (final x in (c['streams'] as List? ?? const []))
+                    if (x is Map)
+                      _Ev(x, _s(c['category']), Uri.parse(api).origin)
+            ];
+          }
+        } catch (_) {}
+        if (!mounted || !identical(_e, was) || _e.live) return;
+        _Ev? live;
+        for (final e in found) {
+          if (e.live &&
+              e.category == was.category &&
+              e.league == was.league &&
+              e.name == was.name &&
+              e.sources.isNotEmpty) {
+            live = e;
+            break;
+          }
+        }
+        if (live != null) {
+          setState(() {
+            _e = live!;
+            _tried.clear();
+            _arm(0);
+          });
+          return;
+        }
+        if (found.isNotEmpty) break; // answered, just not live yet
+      }
+      // Refresh the countdown text while waiting.
+      if (mounted && identical(_e, was) && !_e.live) setState(() {});
+    } finally {
+      _flipBusy = false;
+    }
+  }
+
+  /// Current server is dead/stalled: silently try the next
+  /// untried one (wrapping), or show the plain error card.
+  void _failover() {
+    if (!mounted ||
+        _handedOff ||
+        _fullscreenBusy ||
+        _paused ||
+        _failedAll) {
+      return;
+    }
+    final len = _sources.length;
+    for (var k = 1; k < len; k++) {
+      final next = (_src + k) % len;
+      if (!_tried.contains(next)) {
+        setState(() => _arm(next));
+        return;
+      }
+    }
+    setState(() {
+      _failedAll = true;
+      _playing = false;
+      _buffering = false;
+    });
+  }
+
+  Future<void> _tick() async {
+    if (_ticking || !mounted || _handedOff || _fullscreenBusy) return;
+    if (!_e.live) {
+      _maybeFlipLive();
+      return;
+    }
+    if (_bgPaused || _sources.isEmpty || _failedAll) return;
+    _ticking = true;
+    try {
+      final gen = _nonce;
+      final ch = _viewCh;
+      final now = DateTime.now();
+      if (ch == null) {
+        // Platform view never came up: same first-frame budget.
+        if (now.difference(_srcSince).inSeconds >= 7) _failover();
+        return;
+      }
+      Map<dynamic, dynamic>? st;
+      try {
+        st = await ch.invokeMethod<Map<dynamic, dynamic>>('state');
+      } catch (_) {
+        return; // view disposed mid-call (switch / back)
+      }
+      if (!mounted ||
+          gen != _nonce ||
+          _handedOff ||
+          _fullscreenBusy ||
+          _failedAll) {
+        return;
+      }
+      final playing = st?['playing'] == true;
+      final buffering = st?['buffering'] == true;
+      // Live stream ended (server closed it / match feed
+      // stopped): not a deliberate pause — fail over below.
+      final ended = st?['ended'] == true;
+      final error = '${st?['error'] ?? ''}';
+      final bufferedMs = (st?['bufferedMs'] as num?)?.toInt() ?? 0;
+      final posMs = (st?['positionMs'] as num?)?.toInt() ?? 0;
+      final videoW = (st?['videoWidth'] as num?)?.toInt() ?? 0;
+      if (bufferedMs > _lastBufferedMs || posMs > _lastPosMs) {
+        _lastProgress = now;
+      }
+      _lastBufferedMs = bufferedMs;
+      _lastPosMs = posMs;
+      // A frame on screen counts as started even while paused
+      // (pause in main -> back to mini): loading poster ends,
+      // the play affordance takes over. Ready + not playing +
+      // no error is a deliberate pause: mark it so no
+      // stall/error failover steals the server or autoplays
+      // the next one; the user resumes from the mini page.
+      // Ended is NOT a pause: the live feed stopped, so the
+      // next server takes over (below) instead of sticking
+      // on the last frame behind a play button.
+      final hasFrame = videoW > 0;
+      final pausedNow = !ended &&
+          !playing &&
+          !buffering &&
+          error.isEmpty &&
+          (_started || hasFrame) &&
+          now.isAfter(_resumeGraceUntil);
+      if (playing != _playing ||
+          buffering != _buffering ||
+          hasFrame != _hasFrame ||
+          (pausedNow && !_paused) ||
+          (playing && _paused)) {
+        setState(() {
+          _playing = playing;
+          _buffering = buffering;
+          if (hasFrame) _hasFrame = true;
+          if (playing || hasFrame) _started = true;
+          if (playing) {
+            _paused = false;
+          } else if (pausedNow) {
+            _paused = true;
+          }
+        });
+      } else {
+        if (playing || hasFrame) _started = true;
+        if (hasFrame) _hasFrame = true;
+        if (pausedNow) _paused = true;
+      }
+      if (ended) {
+        // Feed ended: next server, even if a pause flag was
+        // somehow set — ended wins over deliberate pause.
+        if (_paused) setState(() => _paused = false);
+        _failover();
+        return;
+      }
+      if (_paused) return; // deliberate pause: hands off
+      if (error.isNotEmpty && !playing) {
+        _failover();
+        return;
+      }
+      // Playing audio on a black picture (undecodable track):
+      // give the video size a generous 8s, then next server.
+      if (playing && videoW == 0) {
+        _blackSince ??= now;
+        if (now.difference(_blackSince!).inSeconds >= 8) {
+          _failover();
+          return;
+        }
+      } else {
+        _blackSince = null;
+      }
+      if (!playing) {
+        final sinceStart = now.difference(_srcSince).inSeconds;
+        final sinceProgress =
+            now.difference(_lastProgress).inSeconds;
+        // First frame: ~7s budget, but a slow line whose
+        // buffered position keeps advancing gets grace (no
+        // progress for 4s is the dead signal), hard cap 20s.
+        // Mid-stream stall after a frame: 12s of no progress,
+        // so a brief network dip keeps a good server.
+        final stalled = _started
+            ? sinceProgress >= 12
+            : (sinceStart >= 7 && sinceProgress >= 4) ||
+                sinceStart >= 20;
+        if (stalled) _failover();
+      }
+    } finally {
+      _ticking = false;
+    }
+  }
+
+  /// Fullscreen = Onair's main player, like movie/series:
+  /// the shared inline player itself is handed over (same
+  /// stream, no reload), and the queue carries EVERY server
+  /// so the main player's Source button can switch, with
+  /// auto-next across all of them on error.
+  Future<void> _fullscreen() async {
+    final src = _sources;
+    // _viewCh null = inline view not created yet (first
+    // frames / just switched server): handing off then could
+    // leave a second inline player autoplaying under the
+    // main one. The button arms as soon as the view exists.
+    if (!_e.live ||
+        src.isEmpty ||
+        _failedAll ||
+        _handedOff ||
+        _fullscreenBusy ||
+        _viewCh == null) {
+      return;
+    }
+    // Busy from here to launch: pick/chip/back/tick/lifecycle
+    // all stand down (see guards), and the flag is reset in
+    // finally on EVERY path — an early return used to leak it
+    // and brick fullscreen/pick for the life of the page.
+    setState(() => _fullscreenBusy = true);
+    final gen = _nonce;
+    final ev = _e;
+    final ch = _viewCh;
+    try {
+      final urls = [for (final s in src) _proxyUrl(s, ev.apiOrigin)];
+      final index = _src.clamp(0, src.length - 1);
+      if (urls[index].isEmpty) return;
+      try {
+        // Detach the texture surface for the main PlayerView;
+        // SharedMiniPlayer.url stays urls[index] for adoption.
+        await ch?.invokeMethod('handoff');
+      } catch (_) {
+        // View gone mid-tap: main player starts its own player
+        // on the same queue item instead.
+      }
+      if (!mounted) return;
+      // Generation recheck: anything that still managed to
+      // switch match/server/view during the await aborts the
+      // launch and reattaches here instead of double audio /
+      // a disposed inMain owner.
+      if (gen != _nonce || !identical(ev, _e) || ch != _viewCh) {
+        try {
+          await ch?.invokeMethod('reattach');
+        } catch (_) {}
+        return;
+      }
+      _handedOff = true;
+      var launched = false;
+      try {
+        launched = await play(
+          urls,
+          [for (var i = 0; i < src.length; i++)
+            '${ev.name} · ${_srcName(src[i], i)}'],
+          index,
+          referers: [for (final s in src) _srcReferer(s)],
+          // site|audio|quality|label: server name is the Source
+          // row, HD its label; no invented resolution/audio.
+          metas: [
+            for (var i = 0; i < src.length; i++)
+              '${_srcName(src[i], i).replaceAll('|', ' ')}|||'
+                  '${_n(src[i]['hd']) == 1 ? 'HD' : ''}'
+          ],
+          shared: true,
+          maxFallbacks: src.length - 1,
+        );
+      } catch (_) {
+        launched = false;
+      }
+      // Main player never opened: take the shared player back
+      // instead of sitting handed-off on a frozen mini.
+      if (!launched && mounted && _handedOff) {
+        await _returnFromMain();
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _fullscreenBusy = false);
+      } else {
+        _fullscreenBusy = false;
+      }
+    }
+  }
+
+  /// Back from the main player: reattach the same ExoPlayer
+  /// here. If the main player switched server, the chip
+  /// highlight follows the server actually playing.
+  Future<void> _returnFromMain() async {
+    _handedOff = false;
+    Map<dynamic, dynamic>? st;
+    try {
+      st = await _viewCh
+          ?.invokeMethod<Map<dynamic, dynamic>>('reattach');
+    } catch (_) {
+      st = null;
+    }
+    if (!mounted) return;
+    final url = '${st?['url'] ?? ''}';
+    final i = url.isEmpty
+        ? -1
+        : _sources
+            .indexWhere((s) => _proxyUrl(s, _e.apiOrigin) == url);
+    if (st == null || (i >= 0 && st['adopted'] == false)) {
+      // Main played its own player elsewhere (or the view is
+      // gone): remount the mini on that server, live edge.
+      // A pause in the main player is honoured on remount too:
+      // the fresh inline view is paused on creation instead of
+      // autoplaying over the user's pause.
+      final wasPaused =
+          st != null && st['playing'] != true && st['buffering'] != true;
+      setState(() {
+        _tried.clear();
+        _arm(i >= 0 ? i : _src);
+        if (wasPaused) {
+          _pauseOnCreate = true;
+          _paused = true;
+          _started = true; // play affordance, not loading poster
+        }
+      });
+      return;
+    }
+    setState(() {
+      final sameServer = i < 0 || i == _src;
+      if (i >= 0 && i != _src) {
+        _src = i;
+        _tried
+          ..clear()
+          ..add(i);
+      }
+      _playing = st?['playing'] == true;
+      _buffering = st?['buffering'] == true;
+      // Paused in main -> back here: not playing, not
+      // buffering, but a frame exists. _started/_hasFrame stay
+      // true (no loading poster forever) and _paused blocks
+      // stall-failover until the mini play button is tapped.
+      // Buffering return keeps the frame it already had; the
+      // tick's videoWidth confirms it either way.
+      _paused = !_playing && !_buffering;
+      if (_playing || _paused) {
+        _started = true;
+        _hasFrame = true;
+      } else if (!sameServer) {
+        _started = false;
+        _hasFrame = false;
+      }
+      _failedAll = false;
+      _srcSince = DateTime.now();
+      _lastProgress = DateTime.now();
+      _lastBufferedMs = -1;
+      _lastPosMs = -1;
+      _blackSince = null;
+    });
+  }
+
+  _Ev? get _nextMatch {
+    for (final e in widget.matches) {
+      if (!identical(e, _e) && e.live && e.sources.isNotEmpty) {
+        return e;
+      }
+    }
+    return null;
   }
 
   Widget _badge(String side, double size) {
@@ -921,56 +1433,163 @@ class _SportsMiniPageState extends State<_SportsMiniPage> {
             Icon(Icons.shield, color: Colors.white38, size: size));
   }
 
+  Widget _errorCard(String title, String body) {
+    final next = _nextMatch;
+    return Stack(fit: StackFit.expand, children: [
+      widget.poster(_e),
+      const DecoratedBox(
+          decoration: BoxDecoration(color: Colors.black87)),
+      Center(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            const Icon(Icons.live_tv_outlined,
+                color: Colors.white70, size: 32),
+            const SizedBox(height: 8),
+            Text(title,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800)),
+            const SizedBox(height: 6),
+            Text(body,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                    color: Colors.white70, fontSize: 13)),
+            const SizedBox(height: 12),
+            Row(mainAxisSize: MainAxisSize.min, children: [
+              if (_sources.isNotEmpty)
+                FilledButton(
+                  onPressed: () {
+                    if (_fullscreenBusy || _handedOff) return;
+                    setState(() {
+                      _tried.clear();
+                      _arm(0);
+                    });
+                  },
+                  child: const Text('আবার চেষ্টা করুন'),
+                ),
+              // No next live match: no dead disabled button.
+              if (next != null) ...[
+                if (_sources.isNotEmpty) const SizedBox(width: 10),
+                OutlinedButton(
+                  onPressed: () => _pick(next),
+                  child: const Text('পরের ম্যাচ'),
+                ),
+              ],
+            ]),
+          ]),
+        ),
+      ),
+    ]);
+  }
+
   Widget _videoArea() {
-    final native = _nativeUrl;
+    final url = _url;
     return AspectRatio(
       aspectRatio: 16 / 9,
       child: ColoredBox(
         color: Colors.black,
         child: Stack(fit: StackFit.expand, children: [
-          if (native.isNotEmpty)
+          if (_e.live && _failedAll)
+            _errorCard(
+                'এই ম্যাচটা এখন চলছে না',
+                // Body matches the buttons actually shown:
+                // no next live match -> no "পরের ম্যাচ" text.
+                _nextMatch != null
+                    ? 'সব সার্ভার চেষ্টা করা হয়েছে। '
+                        'আবার চেষ্টা করুন, অথবা পরের ম্যাচ দেখুন।'
+                    : 'সব সার্ভার চেষ্টা করা হয়েছে। '
+                        'আবার চেষ্টা করুন।')
+          else if (_e.live && url.isEmpty)
+            _errorCard(
+                'এই ম্যাচের সার্ভার এখনো আসেনি',
+                _nextMatch != null
+                    ? 'একটু পরে আবার দেখুন, অথবা পরের ম্যাচ দেখুন।'
+                    : 'একটু পরে আবার দেখুন।')
+          else if (_e.live) ...[
             AndroidView(
-              key: ValueKey('sports-$native-$_nonce'),
+              key: ValueKey('sports-$url-$_nonce'),
               viewType: 'onair/inline',
               creationParams: <String, dynamic>{
-                'url': native,
-                'referer': _s(_source?['embed']).startsWith('http')
-                    ? _s(_source?['embed'])
-                    : 'https://ondemand.st/',
+                'url': url,
+                'referer': _srcReferer(_source!),
                 'muted': false,
                 'loop': false,
+                'aspect': 'fit',
                 'shared': true,
               },
               creationParamsCodec: const StandardMessageCodec(),
-            )
-          else ...[
+              onPlatformViewCreated: (id) {
+                _viewCh = MethodChannel('onair/inline_$id');
+                if (_pauseOnCreate) {
+                  _pauseOnCreate = false;
+                  _viewCh
+                      ?.invokeMethod('pause')
+                      .catchError((_) => null);
+                }
+              },
+            ),
+            // Poster + spinner only while loading; the match
+            // itself starts on its own, no play button.
+            if (!_started)
+              Positioned.fill(
+                child: Stack(fit: StackFit.expand, children: [
+                  widget.poster(_e),
+                  const DecoratedBox(
+                      decoration:
+                          BoxDecoration(color: Colors.black54)),
+                  const Center(
+                    child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          CircularProgressIndicator(
+                              color: Color(0xFFFF5A1F)),
+                          SizedBox(height: 12),
+                          Text('লাইভ লোড হচ্ছে…',
+                              style: TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w700)),
+                        ]),
+                  ),
+                ]),
+              )
+            else if (_buffering && !_playing && !_paused)
+              const Center(
+                  child: CircularProgressIndicator(
+                      color: Color(0xFFFF5A1F))),
+            // Deliberate pause: frame stays, play affordance
+            // resumes here (fullscreen button stays on top).
+            if (_paused && _started)
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _resume,
+                  child: const ColoredBox(
+                    color: Colors.black38,
+                    child: Center(
+                      child: Icon(Icons.play_arrow,
+                          color: Colors.white, size: 64),
+                    ),
+                  ),
+                ),
+              ),
+          ] else ...[
             widget.poster(_e),
             const DecoratedBox(
                 decoration: BoxDecoration(color: Colors.black38)),
             Center(
-              child: _e.live && _source != null
-                  ? GestureDetector(
-                      onTap: _fullscreen,
-                      child: Container(
-                        width: 72,
-                        height: 72,
-                        decoration: const BoxDecoration(
-                            color: Color(0xFFFF5A1F),
-                            shape: BoxShape.circle),
-                        child: const Icon(Icons.play_arrow,
-                            color: Colors.white, size: 42),
-                      ),
-                    )
-                  : Column(mainAxisSize: MainAxisSize.min, children: [
-                      const Icon(Icons.schedule,
-                          color: Colors.white70, size: 40),
-                      const SizedBox(height: 8),
-                      Text(widget.when(_e),
-                          style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 18,
-                              fontWeight: FontWeight.w800)),
-                    ]),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                const Icon(Icons.schedule,
+                    color: Colors.white70, size: 40),
+                const SizedBox(height: 8),
+                Text(widget.when(_e),
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 18,
+                        fontWeight: FontWeight.w800)),
+              ]),
             ),
           ],
           if (_e.live)
@@ -990,7 +1609,7 @@ class _SportsMiniPageState extends State<_SportsMiniPage> {
                         fontWeight: FontWeight.w800)),
               ),
             ),
-          if (_e.live && _source != null)
+          if (_e.live && _source != null && !_failedAll)
             Positioned(
               right: 8,
               bottom: 8,
@@ -1006,17 +1625,23 @@ class _SportsMiniPageState extends State<_SportsMiniPage> {
   }
 
   Widget _chips() {
-    final src = _e.sources;
+    final src = _sources;
     return SizedBox(
       height: 48,
       child: ListView(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 16),
         children: [
-          // Refresh: rebuild the inline player / re-arm the
-          // selected channel (screenshot's round arrow).
+          // Refresh: retry the current server from scratch
+          // (screenshot's round arrow).
           GestureDetector(
-            onTap: () => setState(() => _nonce++),
+            onTap: () {
+              if (_fullscreenBusy || _handedOff) return;
+              setState(() {
+                _tried.clear();
+                _arm(_src.clamp(0, src.isEmpty ? 0 : src.length - 1));
+              });
+            },
             child: Container(
               width: 44,
               height: 44,
@@ -1031,10 +1656,13 @@ class _SportsMiniPageState extends State<_SportsMiniPage> {
             Padding(
               padding: const EdgeInsets.only(right: 10),
               child: GestureDetector(
-                onTap: () => setState(() {
-                  _src = i;
-                  _nonce++;
-                }),
+                onTap: () {
+                  if (_fullscreenBusy || _handedOff) return;
+                  setState(() {
+                    _tried.clear();
+                    _arm(i);
+                  });
+                },
                 child: Container(
                   padding: const EdgeInsets.symmetric(
                       horizontal: 16, vertical: 12),
@@ -1053,7 +1681,7 @@ class _SportsMiniPageState extends State<_SportsMiniPage> {
                       const SizedBox(width: 6),
                     ],
                     Text(
-                        '${_s(src[i]['name'])}${_n(src[i]['hd']) == 1 ? '  HD' : ''}',
+                        '${_srcName(src[i], i)}${_n(src[i]['hd']) == 1 ? '  HD' : ''}',
                         style: const TextStyle(
                             color: Colors.white,
                             fontSize: 14,
@@ -1150,7 +1778,12 @@ class _SportsMiniPageState extends State<_SportsMiniPage> {
         if (!identical(e, _e)) e
     ];
     final others = all.take(_shown).toList();
-    return Scaffold(
+    // Back is blocked only for the handoff moment: popping
+    // mid-handoff disposed the inline owner under the main
+    // player. Normal back (incl. after return) is untouched.
+    return PopScope(
+      canPop: !_fullscreenBusy,
+      child: Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
         child: NotificationListener<ScrollNotification>(
@@ -1204,6 +1837,7 @@ class _SportsMiniPageState extends State<_SportsMiniPage> {
           const SizedBox(height: 30),
           ]),
         ),
+      ),
       ),
     );
   }

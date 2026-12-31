@@ -23,13 +23,299 @@ import 'manga.dart' show MangaScreen;
 import 'music.dart' show MusicScreen, registerMusicMenuHooks;
 import 'music_player.dart' show MusicMiniPlayer;
 import 'nav_logos.dart' show animeNavLogoPng, dramaRushLogoPng;
-import 'playlists.dart' show chooseGuest, onairAccentGradient, onairAccentInk;
+import 'playlists.dart' show chooseGuest;
 import 'settings.dart';
 import 'net_image.dart' show DiskImage;
 import 'show.dart';
 import 'show_fetch.dart' show ShowCatalogue;
 import 'sports.dart';
 import 'theme.dart';
+
+// ── Mono ink (Ruposh: black/white/grey only, no beige) ──
+// The theme's onSurface/onSurfaceVariant/surface are warm beige in
+// mono (F3F1EA / A29F97 / 6B6860). Shell text/icons/nav base paint
+// through these instead: mono = pure white / #131313 + pure greys,
+// colour themes keep the theme tokens unchanged.
+bool _shellMono(ColorScheme c) =>
+    c.primary == accents['mono']![c.brightness == Brightness.dark ? 0 : 1];
+
+Color _shellFg(ColorScheme c) => _shellMono(c)
+    ? (c.brightness == Brightness.dark
+        ? Colors.white
+        : const Color(0xFF131313))
+    : c.onSurface;
+
+Color _shellFgDim(ColorScheme c) => _shellMono(c)
+    ? (c.brightness == Brightness.dark
+        ? const Color(0xFFABABAB)
+        : const Color(0xFF5F5F5F))
+    : c.onSurfaceVariant;
+
+/// Nav-bar base surface, neutral in mono.
+Color _shellSurface(ColorScheme c) => _shellMono(c)
+    ? (c.brightness == Brightness.dark
+        ? const Color(0xFF161616)
+        : Colors.white)
+    : c.surface;
+
+/// Ink on a solid accent tab, neutral in mono.
+Color _shellOnAccent(ColorScheme c) => _shellMono(c)
+    ? (c.brightness == Brightness.dark
+        ? const Color(0xFF131313)
+        : Colors.white)
+    : _shellViolet(c)
+        ? Colors.white
+        : c.onPrimary;
+
+/// Theme accent readable on the white Google pill: the accent's
+/// light-mode (darker) variant, whichever brightness is active —
+/// dark-mode primaries are pastel and wash out on white. Mono
+/// resolves to #131313 (B/W) in both modes; no brand blue.
+Color _shellAccentOnWhite(ColorScheme c) {
+  for (final pair in accents.values) {
+    if (c.primary == pair[0] || c.primary == pair[1]) return pair[1];
+  }
+  return c.primary;
+}
+
+bool _shellViolet(ColorScheme c) =>
+    c.primary == accents['violet']![c.brightness == Brightness.dark ? 0 : 1];
+
+/// The one accent Shell paints with (Ruposh theme rule): vivid
+/// purple in the violet theme, the theme primary in other colour
+/// themes, neutral black/white in mono. The shared
+/// onairAccentGradient was violet-to-blue in EVERY theme, so
+/// Shell gradients/glows derive locally from this hue only.
+Color _shellAccent(ColorScheme c) => _shellMono(c)
+    ? _shellFg(c)
+    : _shellViolet(c)
+        ? const Color(0xFF7C3AED)
+        : c.primary;
+
+Color _shellShade(ColorScheme c, double lightness, [double? saturation]) {
+  final hsl = HSLColor.fromColor(_shellAccent(c));
+  return hsl
+      .withSaturation(_shellMono(c) ? 0 : (saturation ?? hsl.saturation))
+      .withLightness(lightness.clamp(0.0, 1.0))
+      .toColor();
+}
+
+/// Dialog/card base: accent hue near-black/near-white, pure
+/// neutral grey in mono (never the warm beige surface tokens).
+Color _shellBase(ColorScheme c, double lightness) =>
+    _shellShade(c, lightness, _shellMono(c) ? 0 : .32);
+
+/// Theme gradient: mono B/W, violet purple family, other themes
+/// their own accent hue at varied lightness (never hue-shifted).
+LinearGradient _shellGradient(ColorScheme c) {
+  final dark = c.brightness == Brightness.dark;
+  if (_shellMono(c)) {
+    return LinearGradient(
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      colors: dark
+          ? const [Color(0xFFF5F5F5), Color(0xFFCFCFCF)]
+          : const [Color(0xFF2A2A2A), Color(0xFF131313)],
+    );
+  }
+  if (_shellViolet(c)) {
+    return const LinearGradient(
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      colors: [Color(0xFF8B5CF6), Color(0xFF6D28D9)],
+    );
+  }
+  final hsl = HSLColor.fromColor(c.primary);
+  return LinearGradient(
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+    colors: [
+      _shellShade(c, hsl.lightness + .06),
+      _shellShade(c, hsl.lightness - .10),
+    ],
+  );
+}
+
+/// Ink on the theme gradient / solid accent. Violet's vivid
+/// purple takes white (the pastel primary's onPrimary is
+/// near-black); mono inverts B/W; other themes keep onPrimary.
+Color _shellOnGradient(ColorScheme c) => _shellViolet(c)
+    ? Colors.white
+    : _shellMono(c)
+        ? (c.brightness == Brightness.dark
+            ? const Color(0xFF131313)
+            : Colors.white)
+        : c.onPrimary;
+
+/// Local replacement for OnairGlass.glowShadow, whose colour
+/// came from the raw primary (beige in mono).
+List<BoxShadow> _shellGlowShadow(ColorScheme c) => [
+      BoxShadow(
+          color: _shellAccent(c)
+              .withValues(alpha: c.brightness == Brightness.dark ? .38 : .26),
+          blurRadius: 24,
+          offset: const Offset(0, 8),
+          blurStyle: BlurStyle.outer),
+    ];
+
+/// Full theme override for dialogs / external glass surfaces:
+/// every inherited token (primary, surface family, selection,
+/// buttons, spinner, tooltip, splash) resolves to the accent
+/// hue or neutral B/W in mono, so nothing beige leaks in.
+ThemeData _shellThemeData(BuildContext context) {
+  final theme = Theme.of(context);
+  final c = theme.colorScheme;
+  final dark = c.brightness == Brightness.dark;
+  final accent = _shellAccent(c);
+  final onAccent = _shellOnGradient(c);
+  final base = _shellBase(c, dark ? .10 : .99);
+  final fg = _shellFg(c);
+  final fgDim = _shellFgDim(c);
+  return theme.copyWith(
+    colorScheme: c.copyWith(
+      primary: accent,
+      onPrimary: onAccent,
+      primaryContainer: _shellBase(c, dark ? .18 : .92),
+      onPrimaryContainer: fg,
+      secondary: accent,
+      onSecondary: onAccent,
+      secondaryContainer: _shellBase(c, dark ? .18 : .92),
+      onSecondaryContainer: fg,
+      tertiary: accent,
+      onTertiary: onAccent,
+      tertiaryContainer: _shellBase(c, dark ? .18 : .92),
+      onTertiaryContainer: fg,
+      error: accent,
+      onError: onAccent,
+      errorContainer: _shellBase(c, dark ? .18 : .92),
+      onErrorContainer: fg,
+      surface: base,
+      onSurface: fg,
+      onSurfaceVariant: fgDim,
+      surfaceDim: _shellBase(c, dark ? .06 : .94),
+      surfaceBright: _shellBase(c, dark ? .14 : 1),
+      surfaceContainerLowest: _shellBase(c, dark ? .05 : 1),
+      surfaceContainerLow: _shellBase(c, dark ? .08 : .97),
+      surfaceContainer: base,
+      surfaceContainerHigh: _shellBase(c, dark ? .13 : .95),
+      surfaceContainerHighest: _shellBase(c, dark ? .16 : .92),
+      outline: fg.withValues(alpha: .28),
+      outlineVariant: fg.withValues(alpha: .16),
+      inverseSurface: fg,
+      onInverseSurface: base,
+      inversePrimary: onAccent,
+      shadow: Colors.black,
+      scrim: Colors.black,
+      surfaceTint: Colors.transparent,
+    ),
+    splashColor: accent.withValues(alpha: .14),
+    highlightColor: accent.withValues(alpha: .08),
+    hoverColor: accent.withValues(alpha: .06),
+    focusColor: accent.withValues(alpha: .10),
+    dividerColor: fg.withValues(alpha: .12),
+    progressIndicatorTheme: ProgressIndicatorThemeData(color: accent),
+    textSelectionTheme: TextSelectionThemeData(
+      cursorColor: accent,
+      selectionColor: accent.withValues(alpha: .35),
+      selectionHandleColor: accent,
+    ),
+    tooltipTheme: TooltipThemeData(
+      decoration: BoxDecoration(
+          color: _shellBase(c, dark ? .16 : .92),
+          borderRadius: BorderRadius.circular(8)),
+      textStyle: TextStyle(color: fg, fontSize: 12),
+    ),
+    snackBarTheme: SnackBarThemeData(
+      backgroundColor: accent,
+      contentTextStyle: TextStyle(color: onAccent),
+      actionTextColor: onAccent,
+      closeIconColor: onAccent,
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+          foregroundColor: accent,
+          overlayColor: accent.withValues(alpha: .12)),
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+          backgroundColor: accent, foregroundColor: onAccent),
+    ),
+    iconTheme: IconThemeData(color: fg),
+    inputDecorationTheme: InputDecorationTheme(
+      hintStyle: TextStyle(color: fgDim),
+      labelStyle: TextStyle(color: fgDim),
+      counterStyle: TextStyle(color: fgDim),
+      helperStyle: TextStyle(color: fgDim),
+      errorStyle: TextStyle(color: accent),
+      prefixIconColor: fgDim,
+      suffixIconColor: fgDim,
+    ),
+  );
+}
+
+/// Inherited-token guard that keeps the colour scheme itself
+/// (mono/violet detection reads c.primary): selection, splash,
+/// tooltip, spinner and snackbar tokens only.
+ThemeData _shellInheritedTheme(BuildContext context) {
+  final theme = Theme.of(context);
+  final c = theme.colorScheme;
+  final dark = c.brightness == Brightness.dark;
+  final accent = _shellAccent(c);
+  return theme.copyWith(
+    splashColor: accent.withValues(alpha: .14),
+    highlightColor: accent.withValues(alpha: .08),
+    hoverColor: accent.withValues(alpha: .06),
+    focusColor: accent.withValues(alpha: .10),
+    dividerColor: _shellFg(c).withValues(alpha: .12),
+    progressIndicatorTheme: ProgressIndicatorThemeData(color: accent),
+    textSelectionTheme: TextSelectionThemeData(
+      cursorColor: accent,
+      selectionColor: accent.withValues(alpha: .35),
+      selectionHandleColor: accent,
+    ),
+    tooltipTheme: TooltipThemeData(
+      decoration: BoxDecoration(
+          color: _shellBase(c, dark ? .16 : .92),
+          borderRadius: BorderRadius.circular(8)),
+      textStyle: TextStyle(color: _shellFg(c), fontSize: 12),
+    ),
+    snackBarTheme: SnackBarThemeData(
+      backgroundColor: accent,
+      contentTextStyle: TextStyle(color: _shellOnGradient(c)),
+      actionTextColor: _shellOnGradient(c),
+      closeIconColor: _shellOnGradient(c),
+    ),
+  );
+}
+
+/// AlertDialog with explicit themed bg/fg/buttons: the stock
+/// dialog inherited warm beige surface/onSurface/primary in
+/// mono. Buttons resolve inside the override theme.
+Widget _shellAlertDialog(
+  BuildContext context, {
+  Widget? title,
+  Widget? content,
+  List<Widget> actions = const [],
+}) {
+  final c = Theme.of(context).colorScheme;
+  final dark = c.brightness == Brightness.dark;
+  return Theme(
+    data: _shellThemeData(context),
+    child: AlertDialog(
+      backgroundColor: _shellBase(c, dark ? .10 : .99),
+      surfaceTintColor: Colors.transparent,
+      shadowColor: Colors.black.withValues(alpha: .35),
+      iconColor: _shellAccent(c),
+      titleTextStyle: TextStyle(
+          color: _shellFg(c), fontSize: 20, fontWeight: FontWeight.w700),
+      contentTextStyle:
+          TextStyle(color: _shellFg(c), fontSize: 15, height: 1.4),
+      title: title,
+      content: content,
+      actions: actions,
+    ),
+  );
+}
 
 /// First-launch login, like the old app: big Onair, Continue with
 /// Google (white pill), Continue as guest, guest note. Google runs
@@ -57,8 +343,10 @@ class _LoginScreenState extends State<LoginScreen> {
     if (code == 'ok' || code == 'cancelled') return;
     await showGlassDialog<void>(
       context: context,
-      builder: (d) => GlassSheet(
-          child: AlertDialog(
+      builder: (d) => Theme(
+          data: _shellThemeData(d),
+          child: GlassSheet(
+              child: _shellAlertDialog(d,
         title: Text(tr(code.startsWith('not_configured')
             ? 'Google login is not available yet'
             : 'Sign in')),
@@ -79,7 +367,7 @@ class _LoginScreenState extends State<LoginScreen> {
               onPressed: () => Navigator.pop(d),
               child: Text(tr('Got it'))),
         ],
-          )),
+              ))),
     );
   }
 
@@ -108,7 +396,7 @@ class _LoginScreenState extends State<LoginScreen> {
                   label: 'Onair',
                   child: CustomPaint(
                     size: const Size(220, 62),
-                    painter: _LoginBrand(onairAccentGradient(context)),
+                    painter: _LoginBrand(_shellGradient(c)),
                   ),
                 ),
                 const SizedBox(height: 16),
@@ -116,12 +404,12 @@ class _LoginScreenState extends State<LoginScreen> {
                     style: TextStyle(
                         fontSize: 26,
                         fontWeight: FontWeight.w800,
-                        color: c.onSurface)),
+                        color: _shellFg(c))),
                 const SizedBox(height: 8),
                 Text(
                     tr('Live TV, movies, series and much more — '
                         'all in one app.'),
-                    style: TextStyle(color: c.onSurfaceVariant)),
+                    style: TextStyle(color: _shellFgDim(c))),
                 const SizedBox(height: 40),
                 // Continue with Google: white pill like the old app.
                 Semantics(
@@ -137,7 +425,7 @@ class _LoginScreenState extends State<LoginScreen> {
                         gradient: const LinearGradient(
                             begin: Alignment.topCenter,
                             end: Alignment.bottomCenter,
-                            colors: [Colors.white, Color(0xFFE9E7E0)]),
+                            colors: [Colors.white, Color(0xFFF2F2F2)]),
                         borderRadius: BorderRadius.circular(28),
                         border: Border.all(color: Colors.white70, width: 1.2),
                         boxShadow: gfxOf(context) == 'lite'
@@ -153,11 +441,14 @@ class _LoginScreenState extends State<LoginScreen> {
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          const Text('G',
+                          Text('G',
                               style: TextStyle(
                                   fontSize: 20,
                                   fontWeight: FontWeight.w900,
-                                  color: Color(0xFF4285F4))),
+                                  // Theme accent only (Ruposh strict
+                                  // rule, no brand-blue exception);
+                                  // mono = #131313 on the white pill.
+                                  color: _shellAccentOnWhite(c))),
                           const SizedBox(width: 12),
                           Flexible(
                             child: Text(tr(_signingIn ? 'Signing in…' : 'Continue with Google'),
@@ -184,17 +475,17 @@ class _LoginScreenState extends State<LoginScreen> {
                       padding: const EdgeInsets.symmetric(
                           horizontal: 20, vertical: 16),
                       decoration: BoxDecoration(
-                        gradient: onairAccentGradient(context),
+                        gradient: _shellGradient(c),
                         borderRadius: BorderRadius.circular(28),
                         border: Border.all(color: Colors.white38),
-                        boxShadow: OnairGlass.glowShadow(context),
+                        boxShadow: _shellGlowShadow(c),
                       ),
                       child: Text(tr('Continue as guest'),
                           textAlign: TextAlign.center,
                           style: TextStyle(
                               fontSize: 16,
                               fontWeight: FontWeight.w800,
-                              color: onairAccentInk(context))),
+                              color: _shellOnGradient(c))),
                     ),
                   ),
                 ),
@@ -204,7 +495,7 @@ class _LoginScreenState extends State<LoginScreen> {
                         'Community chat needs sign-in.'),
                     textAlign: TextAlign.center,
                     style: TextStyle(
-                        fontSize: 13, color: c.onSurfaceVariant)),
+                        fontSize: 13, color: _shellFgDim(c))),
               ],
             ),
           ),
@@ -277,6 +568,29 @@ class Shell extends StatefulWidget {
 /// with no way to scroll it out (problems 3/37/87).
 const _navClearance = 62.0;
 
+/// Community (tab 8) is a full-screen chat (Ruposh): tapping it
+/// slides/fades the bottom nav away and the body's bottom
+/// clearance animates 62 -> 0, so the composer sits on the
+/// system inset alone. System Back returns to the previous tab
+/// (existing _backStep / tab history) and the nav slides back.
+/// The tween target follows _navIndex (the tap target, set at
+/// transition start), not `tab` (which swaps at the slide
+/// midpoint): the nav is already leaving as Community slides
+/// in, and already returning as it slides out, so neither page
+/// jumps. Only Community's own MediaQuery padding animates;
+/// every other tab keeps the constant _navClearance, so no
+/// heavy hidden page rebuilds per animation frame.
+const _communityTab = 8;
+
+/// Music mini-player clearance on Community: it must float
+/// above the composer (~68 tall) once the nav is gone, so its
+/// target is 76 (composer + 8 gap), not 0. Derived from the
+/// same clearance tween (62 -> 76 as clearance goes 62 -> 0),
+/// so nav, composer and mini-player move in sync.
+const _communityMiniClearance = 76.0;
+
+const _navHideDuration = Duration(milliseconds: 280);
+
 class _ShellState extends State<Shell>
     with SingleTickerProviderStateMixin {
   int tab = 0;
@@ -285,6 +599,15 @@ class _ShellState extends State<Shell>
   // midpoint. Equals tab whenever no transition is running.
   int _navIndex = 0;
   int? _pendingTab;
+  // How the in-flight transition started: a tap (recorded in
+  // history) vs Back itself (record: false). Back DURING the
+  // ~220ms transition must never be swallowed: tap-initiated =
+  // cancel back to the source tab; back-initiated = land on the
+  // previous tab at once. (Entering Community from Home used to
+  // eat the press: history top == still-current tab was
+  // discarded, then tab == 0 returned false while Community
+  // landed anyway with the nav hidden.)
+  bool _pendingRecorded = false;
   int _tabDir = 1; // +1 = moving right in display order
   late final AnimationController _tabAnim = AnimationController(
       vsync: this, duration: const Duration(milliseconds: 220))
@@ -536,6 +859,7 @@ class _ShellState extends State<Shell>
               (!AdultGate.enabled.value || AdultGate.familyMode.value))
           ? 0
           : pending;
+      _pendingRecorded = false;
       if (mounted) {
         setState(() {
           tab = land;
@@ -579,6 +903,7 @@ class _ShellState extends State<Shell>
       tab = _pendingTab!;
       _keepAlive(tab);
       _pendingTab = null;
+      _pendingRecorded = false;
       _tabAnim.stop();
       _tabAnim.value = 0;
     }
@@ -592,6 +917,7 @@ class _ShellState extends State<Shell>
     final int to = order.indexOf(i);
     _tabDir = (to >= 0 && from >= 0 && to < from) ? -1 : 1;
     _pendingTab = i;
+    _pendingRecorded = record;
     setState(() {
       _navIndex = i;
       _keepAlive(i); // build target during fade-out, no pop-in
@@ -623,7 +949,8 @@ class _ShellState extends State<Shell>
     _swipePointer = null;
     final at = _swipeAt;
     _swipeAt = null;
-    if (at == null || _innerHScroll || layerBackArmed.value) return;
+    if (at == null || _innerHScroll || layerBackArmed.value ||
+        layerBackHandler != null) return;
     final Offset d = e.localPosition - _swipeStart;
     final int ms = DateTime.now().difference(at).inMilliseconds;
     final double h = MediaQuery.sizeOf(context).height;
@@ -642,7 +969,7 @@ class _ShellState extends State<Shell>
 
   void _swipeMove(PointerMoveEvent e) {
     if (e.pointer != _swipePointer || _innerHScroll ||
-        layerBackArmed.value) {
+        layerBackArmed.value || layerBackHandler != null) {
       return;
     }
     final Offset d = e.localPosition - _swipeStart;
@@ -670,13 +997,49 @@ class _ShellState extends State<Shell>
   }
 
   /// One Back step at the shell root: an open in-tab layer (Show
-  /// search) consumes it first; else the previous tab; else Home.
+  /// search, voice card) consumes it FIRST — a registered
+  /// layerBackHandler always wins over tab history/Home, and tab
+  /// swipe is likewise blocked while one is registered/armed.
+  /// Registrants must also set layerBackArmed so PopScope rebuilds
+  /// with canPop=false; the handler alone cannot rebuild it.
+  /// Else the previous tab; else Home.
   /// False = nothing left, the press may leave the app. Pushed
   /// routes (detail/list/hub pages) never reach here — the
   /// Navigator pops those first, back to their exact parent.
   bool _backStep() {
     final bool Function()? layer = layerBackHandler;
     if (layer != null && layer()) return true;
+    final int? pending = _pendingTab;
+    if (pending != null) {
+      _tabAnim.stop();
+      _tabAnim.value = 0;
+      _pendingTab = null;
+      if (_pendingRecorded) {
+        // Cancel the tap transition: stay on the source tab,
+        // drop the history entry that tap added, nav restored
+        // (_navIndex back to the visible tab).
+        _pendingRecorded = false;
+        if (_tabHistory.isNotEmpty && _tabHistory.last == tab) {
+          _tabHistory.removeLast();
+        }
+        setState(() => _navIndex = tab);
+        setPref('shellTab', '3:$tab');
+      } else {
+        // This transition IS a Back return: land on the previous
+        // tab now instead of swallowing the press.
+        final int land = (pending == 10 &&
+                (!AdultGate.enabled.value || AdultGate.familyMode.value))
+            ? 0
+            : pending;
+        setState(() {
+          tab = land;
+          _navIndex = land;
+          _keepAlive(land);
+        });
+        setPref('shellTab', '3:$land');
+      }
+      return true;
+    }
     while (_tabHistory.isNotEmpty) {
       final int prev = _tabHistory.removeLast();
       if (prev != tab) {
@@ -715,13 +1078,16 @@ class _ShellState extends State<Shell>
     13: const MusicScreen(),
     12: ValueListenableBuilder<bool>(
       valueListenable: AdultGate.familyMode,
-      builder: (_, family, __) => family
+      builder: (ctx, family, __) => family
           ? Center(
               child: Padding(
                 padding: const EdgeInsets.all(24),
                 child: Text(
                     tr('Family Mode is ON. Turn it off in Settings to use Ai Slop.'),
-                    textAlign: TextAlign.center),
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                        color:
+                            _shellFg(Theme.of(ctx).colorScheme))),
               ),
             )
           : const AiSlopScreen(),
@@ -813,122 +1179,194 @@ class _ShellState extends State<Shell>
         valueListenable: layerBackArmed,
         builder: (BuildContext context, bool armed, Widget? child) =>
             PopScope(
-          canPop: tab == 0 && _tabHistory.isEmpty && !armed,
+          canPop: tab == 0 &&
+              _tabHistory.isEmpty &&
+              !armed &&
+              layerBackHandler == null &&
+              _pendingTab == null,
           onPopInvokedWithResult: (didPop, result) {
             if (!didPop) _backStep();
           },
           child: child!,
         ),
-        child: Scaffold(
-          extendBody: true,
-          // Transparent: the root navy gradient (main.dart) is
-          // the background for every tab, same as every page.
-          backgroundColor: Colors.transparent,
-          body: MediaQuery(
-            data: MediaQuery.of(context).copyWith(
-                padding: MediaQuery.paddingOf(context).copyWith(
-                    bottom:
-                        MediaQuery.paddingOf(context).bottom + _navClearance)),
-            child: NotificationListener<ScrollNotification>(
-              onNotification: (n) {
-                // An inner horizontal carousel moved during this
-                // pointer: that gesture belongs to the carousel,
-                // never to the tab swipe.
-                if (_swipePointer != null &&
-                    n is ScrollUpdateNotification &&
-                    n.metrics.axis == Axis.horizontal) {
-                  // Only a real carousel drag suppresses the tab
-                  // swipe; tiny/auto horizontal movement (marquee
-                  // rows) used to kill every swipe.
-                  _innerHDelta += (n.scrollDelta ?? 0).abs();
-                  if (_innerHDelta > 28) _innerHScroll = true;
-                }
-                return false;
-              },
-              child: Listener(
-                behavior: HitTestBehavior.translucent,
-                onPointerDown: _swipeDown,
-                onPointerMove: _swipeMove,
-                onPointerUp: _swipeUp,
-                onPointerCancel: _swipeCancel,
-                child: Stack(children: [
-                  // Content is cut at the status bar, the background is not.
-                  ClipRect(
-                    clipper: _BelowStatus(MediaQuery.paddingOf(context).top),
-                    // Slide + slight fade (Ruposh 2026-12-30): the
-                    // old page drifts out fading, the new page
-                    // drifts in at the midpoint, then rests fully
-                    // normal. Transform/Opacity only — the page
-                    // child is not rebuilt per frame, and
-                    // IndexedStack keeps only visited tabs alive
-                    // (hidden tickers off), so no lag/memory cost
-                    // of keeping all 13 heavy tabs in a PageView.
-                    child: AnimatedBuilder(
-                      animation: _tabAnim,
-                      builder: (context, child) {
-                        final double t = _tabAnim.value;
-                        if (t == 0 || t == 1) return child!;
-                        final double w = MediaQuery.sizeOf(context).width;
-                        final double p =
-                            Curves.easeOutCubic.transform(
-                                t < 0.5 ? t * 2 : (t - 0.5) * 2);
-                        final double dx = t < 0.5
-                            ? -_tabDir * w * 0.12 * p
-                            : _tabDir * w * 0.12 * (1 - p);
-                        // Transform only: Opacity over the whole
-                        // page forced a saveLayer every frame and
-                        // dropped frames on heavy tabs.
-                        return Transform.translate(
-                          offset: Offset(dx, 0),
-                          child: child,
-                        );
-                      },
-                      child: IndexedStack(index: tab, children: [
-                        // A tab is built (and loads data) only after
-                        // first opened, and each page repaints
-                        // independently of its neighbours.
-                        for (var i = 0; i < pages.length; i++)
-                          visited.contains(i)
-                              // TickerMode off for hidden tabs.
-                              ? RepaintBoundary(
-                                  child: TickerMode(
-                                      enabled: i == tab, child: pages[i]))
-                              : const SizedBox(),
-                      ]),
+        child: TweenAnimationBuilder<double>(
+          // One tween drives nav slide/fade, Community composer
+          // clearance and mini-player height together. Re-tapping
+          // / Back mid-flight reverses from the current value,
+          // never a jump. Keyboard open/close does not touch the
+          // target (tab only), so the nav cannot reappear over
+          // the Community composer.
+          tween: Tween<double>(
+              end: _navIndex == _communityTab ? 0 : _navClearance),
+          duration: _navHideDuration,
+          curve: Curves.easeOutCubic,
+          // Mini-player passed through: not rebuilt per frame.
+          child: const MusicMiniPlayer(),
+          builder: (context, clearance, miniPlayer) {
+            final mq = MediaQuery.of(context);
+            final systemBottom = mq.padding.bottom;
+            final double navVis =
+                (clearance / _navClearance).clamp(0.0, 1.0);
+            final double miniClearance = _navClearance +
+                (_communityMiniClearance - _navClearance) * (1 - navVis);
+            final bool communityTarget = _navIndex == _communityTab;
+            return Scaffold(
+              extendBody: true,
+              // Transparent: the root navy gradient (main.dart) is
+              // the background for every tab, same as every page.
+              backgroundColor: Colors.transparent,
+              body: NotificationListener<ScrollNotification>(
+                onNotification: (n) {
+                  // An inner horizontal carousel moved during this
+                  // pointer: that gesture belongs to the carousel,
+                  // never to the tab swipe.
+                  if (_swipePointer != null &&
+                      n is ScrollUpdateNotification &&
+                      n.metrics.axis == Axis.horizontal) {
+                    // Only a real carousel drag suppresses the tab
+                    // swipe; tiny/auto horizontal movement (marquee
+                    // rows) used to kill every swipe.
+                    _innerHDelta += (n.scrollDelta ?? 0).abs();
+                    if (_innerHDelta > 28) _innerHScroll = true;
+                  }
+                  return false;
+                },
+                child: Listener(
+                  behavior: HitTestBehavior.translucent,
+                  onPointerDown: _swipeDown,
+                  onPointerMove: _swipeMove,
+                  onPointerUp: _swipeUp,
+                  onPointerCancel: _swipeCancel,
+                  child: Stack(children: [
+                    // Content is cut at the status bar, the background is not.
+                    ClipRect(
+                      clipper: _BelowStatus(mq.padding.top),
+                      // Slide + slight fade (Ruposh 2026-12-30): the
+                      // old page drifts out fading, the new page
+                      // drifts in at the midpoint, then rests fully
+                      // normal. Transform/Opacity only — the page
+                      // child is not rebuilt per frame, and
+                      // IndexedStack keeps only visited tabs alive
+                      // (hidden tickers off), so no lag/memory cost
+                      // of keeping all 13 heavy tabs in a PageView.
+                      child: AnimatedBuilder(
+                        animation: _tabAnim,
+                        builder: (context, child) {
+                          final double t = _tabAnim.value;
+                          if (t == 0 || t == 1) return child!;
+                          final double w = MediaQuery.sizeOf(context).width;
+                          final double p =
+                              Curves.easeOutCubic.transform(
+                                  t < 0.5 ? t * 2 : (t - 0.5) * 2);
+                          final double dx = t < 0.5
+                              ? -_tabDir * w * 0.12 * p
+                              : _tabDir * w * 0.12 * (1 - p);
+                          // Transform only: Opacity over the whole
+                          // page forced a saveLayer every frame and
+                          // dropped frames on heavy tabs.
+                          return Transform.translate(
+                            offset: Offset(dx, 0),
+                            child: child,
+                          );
+                        },
+                        child: IndexedStack(index: tab, children: [
+                          // A tab is built (and loads data) only after
+                          // first opened, and each page repaints
+                          // independently of its neighbours.
+                          // Per-page bottom padding: Community gets
+                          // the animated clearance (its composer
+                          // SafeArea glides to the system inset),
+                          // every other tab keeps the constant
+                          // _navClearance. Their MediaQuery data is
+                          // unchanged per frame, so hidden heavy
+                          // pages are not rebuilt by the tween;
+                          // only Community dependents rebuild.
+                          for (var i = 0; i < pages.length; i++)
+                            visited.contains(i)
+                                // TickerMode off for hidden tabs.
+                                ? RepaintBoundary(
+                                    child: TickerMode(
+                                        enabled: i == tab,
+                                        child: MediaQuery(
+                                          data: mq.copyWith(
+                                              padding: mq.padding.copyWith(
+                                                  bottom: systemBottom +
+                                                      (i == _communityTab
+                                                          ? clearance
+                                                          : _navClearance))),
+                                          child: pages[i],
+                                        )))
+                                : const SizedBox(),
+                        ]),
+                      ),
+                    ),
+                    // Music mini player (Part 6): floats above the
+                    // nav on every tab, hidden when nothing plays.
+                    // On Community it rises to sit above the
+                    // composer instead (see _communityMiniClearance).
+                    // Its own MediaQuery keeps the old constant
+                    // clearance, so nothing inside it shifts.
+                    Positioned(
+                      left: 0, right: 0,
+                      bottom: systemBottom + miniClearance,
+                      child: MediaQuery(
+                        data: mq.copyWith(
+                            padding: mq.padding.copyWith(
+                                bottom: systemBottom + _navClearance)),
+                        child: miniPlayer!,
+                      ),
+                    ),
+                  ]),
+                ),
+              ),
+              // Nav stays mounted while hidden (scroll position and
+              // liquid bubble state survive the Community visit);
+              // it slides below the screen edge and fades out.
+              // IgnorePointer from the tap itself, so the leaving
+              // bar never steals a composer tap; ExcludeSemantics
+              // keeps it out of the a11y tree while hidden.
+              bottomNavigationBar: IgnorePointer(
+                ignoring: communityTarget,
+                child: ExcludeSemantics(
+                  excluding: communityTarget,
+                  child: Transform.translate(
+                    offset: Offset(
+                        0, (1 - navVis) * (_navClearance + systemBottom)),
+                    child: Opacity(
+                      opacity: navVis,
+                      child: ListenableBuilder(
+                        listenable: Listenable.merge(
+                            [AdultGate.enabled, AdultGate.familyMode]),
+                        builder: (_, __) {
+                          final bool adultVisible =
+                              AdultGate.enabled.value &&
+                                  !AdultGate.familyMode.value;
+                          if (!adultVisible && tab == 10) {
+                            WidgetsBinding.instance
+                                .addPostFrameCallback((_) {
+                              if (mounted && tab == 10) {
+                                _go(0, record: false);
+                              }
+                            });
+                          }
+                          return _NavBar(
+                            index: _navIndex,
+                            onTap: _go,
+                            order: adultVisible
+                                ? _navOrder
+                                : [
+                                    for (final i in _navOrder)
+                                      if (i != 10) i
+                                  ],
+                          );
+                        },
+                      ),
                     ),
                   ),
-                  // Music mini player (Part 6): floats above the
-                  // nav on every tab, hidden when nothing plays.
-                  Positioned(
-                    left: 0, right: 0,
-                    bottom: MediaQuery.paddingOf(context).bottom +
-                        _navClearance,
-                    child: const MusicMiniPlayer(),
-                  ),
-                ]),
+                ),
               ),
-            ),
-          ),
-          bottomNavigationBar: ListenableBuilder(
-            listenable:
-                Listenable.merge([AdultGate.enabled, AdultGate.familyMode]),
-            builder: (_, __) {
-              final bool adultVisible =
-                  AdultGate.enabled.value && !AdultGate.familyMode.value;
-              if (!adultVisible && tab == 10) {
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (mounted && tab == 10) _go(0, record: false);
-                });
-              }
-              return _NavBar(
-                index: _navIndex,
-                onTap: _go,
-                order: adultVisible
-                    ? _navOrder
-                    : [for (final i in _navOrder) if (i != 10) i],
-              );
-            },
-          ),
+            );
+          },
         ),
       ),
     );
@@ -1026,6 +1464,7 @@ class _DramaRushPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final pad = MediaQuery.paddingOf(context);
+    final c = Theme.of(context).colorScheme;
     // Slivers: only the posters on screen are built (lazy).
     return CustomScrollView(
       physics: const BouncingScrollPhysics(),
@@ -1035,8 +1474,10 @@ class _DramaRushPage extends StatelessWidget {
           sliver: SliverMainAxisGroup(slivers: [
             SliverToBoxAdapter(
               child: Text(tr('DramaRush'),
-                  style: const TextStyle(
-                      fontSize: 30, fontWeight: FontWeight.w800)),
+                  style: TextStyle(
+                      fontSize: 30,
+                      fontWeight: FontWeight.w800,
+                      color: _shellFg(c))),
             ),
             const DramaRushSection(),
           ]),
@@ -1101,7 +1542,7 @@ class _GatedPageState extends State<_GatedPage> {
   }
 
   Future<void> _askPinOnce() async {
-    final ok = await showAdultPinDialog(context, 'Adult PIN');
+    final ok = await showAdultPinDialog(context, tr('Adult PIN'));
     if (ok && mounted) setState(() {});
   }
 
@@ -1122,36 +1563,49 @@ class _GatedPageState extends State<_GatedPage> {
         final p = MediaQuery.paddingOf(context);
         final items = <Widget>[
           Text(tr(widget.title),
-              style:
-                  const TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
+              style: TextStyle(
+                  fontSize: 30,
+                  fontWeight: FontWeight.w800,
+                  color: _shellFg(c))),
           const SizedBox(height: 16),
           RepaintBoundary(
-            child: Glass(
+            // Glass paints from c.primary (beige in mono): run it
+            // under the override theme so its glow/tint resolve
+            // to the accent hue / neutral B/W.
+            child: Theme(
+              data: _shellThemeData(context),
+              child: Glass(
               glow: true,
               radius: 26,
               padding: const EdgeInsets.all(22),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  NavIcon(widget.icon, color: c.onSurface),
+                  NavIcon(widget.icon, color: _shellFg(c)),
                   const SizedBox(height: 14),
                   Text(
                       adult && _needsPin
-                          ? 'Enter your Adult PIN to continue.'
+                          ? tr('Enter your Adult PIN to continue.')
                           : adult
-                              ? '${tr(widget.title)} is on. This section opens here.'
-                              : 'This section is for adults only.',
-                      style: const TextStyle(
-                          fontSize: 17, fontWeight: FontWeight.w700)),
+                              ? tr('{title} is on. This section opens here.')
+                                  .replaceAll('{title}', tr(widget.title))
+                              : tr('This section is for adults only.'),
+                      style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w700,
+                          color: _shellFg(c))),
                   const SizedBox(height: 8),
                   Text(
                       adult
-                          ? 'Turn it off any time in Settings.'
-                          : 'Confirm you are above 18 to continue. You can turn this off any time in Settings.',
-                      style: TextStyle(color: c.onSurfaceVariant)),
+                          ? tr('Turn it off any time in Settings.')
+                          : tr('Confirm you are above 18 to continue. You can turn this off any time in Settings.'),
+                      style: TextStyle(color: _shellFgDim(c))),
                   const SizedBox(height: 18),
                   if (!adult)
                     FilledButton(
+                        style: FilledButton.styleFrom(
+                            backgroundColor: _shellAccent(c),
+                            foregroundColor: _shellOnGradient(c)),
                         onPressed: () async {
                           // Same PIN rule as Settings when turning ON.
                           if (AdultGate.hasPin && !AdultGate.unlocked) {
@@ -1163,8 +1617,12 @@ class _GatedPageState extends State<_GatedPage> {
                         child: Text(tr('I am above 18')))
                   else if (_needsPin)
                     FilledButton(
-                        onPressed: _askPin, child: const Text('Enter PIN')),
+                        style: FilledButton.styleFrom(
+                            backgroundColor: _shellAccent(c),
+                            foregroundColor: _shellOnGradient(c)),
+                        onPressed: _askPin, child: Text(tr('Enter PIN'))),
                 ],
+              ),
               ),
             ),
           ),
@@ -1436,13 +1894,13 @@ class _NavBarState extends State<_NavBar>
             decoration: BoxDecoration(
               borderRadius: r,
               color: style == 'liquid'
-                  ? c.surface.withValues(alpha: .94)
+                  ? _shellSurface(c).withValues(alpha: .94)
                   // Every style gets a near-opaque base: other
                   // styles had null here and poster art showed
                   // straight through the bar, labels unreadable
                   // (problem 37). A solid styleBox paints over
                   // this, so solid styles look unchanged.
-                  : c.surface.withValues(alpha: .92),
+                  : _shellSurface(c).withValues(alpha: .92),
             ),
             // Clip to the bar radius: without it the press light
             // and first/last item painted square corners past
@@ -1508,7 +1966,7 @@ class _NavBarState extends State<_NavBar>
                     // (problem 37). Blur sigma stays 12 (perf);
                     // opacity does the readability work, glass
                     // look kept.
-                    color: c.surface.withValues(alpha: dark ? .27 : .45), // glass fix2: tint down, centre sharp; icon shadow keeps bright-poster readability
+                    color: _shellSurface(c).withValues(alpha: dark ? .27 : .45), // glass fix2: tint down, centre sharp; icon shadow keeps bright-poster readability
                     gradient: LinearGradient(
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,
@@ -1616,12 +2074,13 @@ class _Capsule extends StatelessWidget {
     if (style != 'liquid') {
       final white = Colors.white;
       final black = Colors.black;
-      final tint = c.primary.withValues(alpha: dark ? .16 : .14);
+      final tint = _shellAccent(c).withValues(alpha: dark ? .16 : .14);
       return DecoratedBox(
         decoration: switch (style) {
-          'brut' => BoxDecoration(color: c.primary),
+          'brut' => BoxDecoration(color: _shellAccent(c)),
           'maxi' => BoxDecoration(
-              color: c.primary, borderRadius: BorderRadius.circular(12)),
+              color: _shellAccent(c),
+              borderRadius: BorderRadius.circular(12)),
           'spat' => BoxDecoration(
               color: dark
                   ? white.withValues(alpha: .2)
@@ -1756,15 +2215,15 @@ class _NavButtonState extends State<_NavButton> {
     final liquid = style == 'liquid';
     final color = widget.active
         ? (solidTab
-            ? c.onPrimary
+            ? _shellOnAccent(c)
             : liquid && widget.dark
                 ? Colors.white
-                : c.onSurface)
+                : _shellFg(c))
         : liquid
             ? (widget.dark
-                ? const Color(0xFFDCD9CF)
-                : const Color(0xFF3A3833))
-            : c.onSurfaceVariant;
+                ? const Color(0xFFDCDCDC)
+                : const Color(0xFF383838))
+            : _shellFgDim(c);
     final inkShadow = !liquid
         ? null
         : widget.dark
@@ -1930,7 +2389,7 @@ class _InitializingPageState extends State<_InitializingPage>
                     builder: (context, _) => CustomPaint(
                       size: const Size(190, 190),
                       painter: _InitOrb(_c.value,
-                          onairAccentGradient(context), c.onSurface),
+                          _shellGradient(c), _shellFg(c)),
                     ),
                   ),
                 ),
@@ -1939,7 +2398,7 @@ class _InitializingPageState extends State<_InitializingPage>
                   label: 'Onair',
                   child: CustomPaint(
                     size: const Size(180, 51),
-                    painter: _LoginBrand(onairAccentGradient(context)),
+                    painter: _LoginBrand(_shellGradient(c)),
                   ),
                 ),
                 const SizedBox(height: 22),
@@ -1964,7 +2423,7 @@ class _InitializingPageState extends State<_InitializingPage>
                     style: TextStyle(
                         fontSize: 17,
                         fontWeight: FontWeight.w700,
-                        color: c.onSurface),
+                        color: _shellFg(c)),
                   ),
                 ),
                 const SizedBox(height: 26),
@@ -1976,14 +2435,14 @@ class _InitializingPageState extends State<_InitializingPage>
                     child: Stack(children: [
                       Positioned.fill(
                         child: ColoredBox(
-                            color: c.onSurface.withValues(alpha: .12)),
+                            color: _shellFg(c).withValues(alpha: .12)),
                       ),
                       FractionallySizedBox(
                         alignment: Alignment.centerLeft,
                         widthFactor: widget.progress.clamp(0.0, 1.0),
                         child: DecoratedBox(
                           decoration: BoxDecoration(
-                              gradient: onairAccentGradient(context)),
+                              gradient: _shellGradient(c)),
                         ),
                       ),
                     ]),
@@ -1995,7 +2454,7 @@ class _InitializingPageState extends State<_InitializingPage>
                   style: TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.w600,
-                      color: c.onSurfaceVariant),
+                      color: _shellFgDim(c)),
                 ),
               ],
             ),
