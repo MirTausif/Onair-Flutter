@@ -96,6 +96,25 @@ jobs:
           print('Music manifest entries OK')
           PYEOF
           grep -q 'MusicService' "$M"
+          # Voice input (TinyASR, 2026-12-31): Dart component in lib/,
+          # Kotlin bridge + JNI shim at repo root. The native .so is
+          # built by the TinyASR step below into jniLibs/arm64-v8a.
+          test -f lib/voice_input.dart
+          test -f TinyAsrChannel.kt
+          test -f tinyasr_jni.c
+          cp TinyAsrChannel.kt android/app/src/main/kotlin/com/onair/tv/
+          sed -i 's|MusicChannel.register(flutterEngine, this)|&\n        TinyAsrChannel.register(flutterEngine, this)|' android/app/src/main/kotlin/com/onair/tv/MainActivity.kt
+          grep -q 'TinyAsrChannel.register' android/app/src/main/kotlin/com/onair/tv/MainActivity.kt
+          python3 - <<'PYEOF'
+          m = open('android/app/src/main/AndroidManifest.xml').read()
+          if 'android.permission.RECORD_AUDIO' not in m:
+              perm = '    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n'
+              m = m.replace('<application', perm + '    <application', 1)
+              open('android/app/src/main/AndroidManifest.xml', 'w').write(m)
+          print('TinyASR manifest entry OK')
+          PYEOF
+          grep -q 'android.permission.RECORD_AUDIO' "$M"
+          printf '%s\n' '-keep class com.onair.tv.TinyAsrNative { *; }' '-keep class com.onair.tv.TinyAsrChannel { *; }' >> android/app/proguard-rules.pro
       # Firebase config (Google login / My Shows / Community) comes only
       # from the GOOGLE_SERVICES_JSON GitHub secret, never from the repo:
       # secret -> android/app/google-services.json + google-services
@@ -122,6 +141,59 @@ jobs:
           grep -q 'com.google.gms.google-services' android/settings.gradle.kts
           sed -i 's|id("com.android.application")|&\n    id("com.google.gms.google-services")|' android/app/build.gradle.kts
           grep -q 'com.google.gms.google-services' android/app/build.gradle.kts
+      # TinyASR native engine: pinned Rust static lib + JNI shim.
+      # Upstream: github.com/dkaraush/tinyasr (Apache License 2.0).
+      # arm64 only, matching --target-platform android-arm64 below.
+      - name: Build TinyASR native
+        run: |
+          set -e
+          NDK=$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)
+          if [ -z "$NDK" ]; then echo "::error::Android NDK not found on runner"; exit 1; fi
+          echo "NDK: $NDK"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android
+          rustc --version
+          TINY="$RUNNER_TEMP/tinyasr"
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/dkaraush/tinyasr.git "$TINY"
+          cd "$TINY"
+          git sparse-checkout set src include
+          git fetch --depth 1 origin c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+          git checkout c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+          test -f include/tinyasr.h
+          grep -q 'Apache License' LICENSE
+          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          test -x "$CLANG"
+          export CC_aarch64_linux_android="$CLANG"
+          export CXX_aarch64_linux_android="${CLANG}++"
+          export AR_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
+          cargo build --release --features c-api --target aarch64-linux-android
+          test -f target/aarch64-linux-android/release/libtinyasr.a
+          cd "$GITHUB_WORKSPACE"
+          JNI_H=$(find "$NDK" -name jni.h | head -1)
+          test -n "$JNI_H"
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          "${CLANG}++" -shared -fPIC -O2 -static-libstdc++ \
+            -I"$TINY/include" -I"$(dirname "$JNI_H")" \
+            -x c tinyasr_jni.c -x none \
+            "$TINY/target/aarch64-linux-android/release/libtinyasr.a" \
+            -o android/app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so \
+            -llog -lm -ldl \
+            -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
+            -Wl,--gc-sections
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -l android/app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so | grep -A1 LOAD | head -8
+          EXPORTS=$("$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only android/app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so | grep -c ' T Java_com_onair_tv_TinyAsrNative_')
+          echo "JNI exports: $EXPORTS"
+          test "$EXPORTS" -eq 12
+          NEEDED=$("$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d android/app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so | grep NEEDED || true)
+          echo "$NEEDED"
+          echo "$NEEDED" | grep -vE 'libc\.so|libm\.so|libdl\.so|liblog\.so' | grep -q NEEDED && { echo "::error::libtinyasr_jni.so needs a non-system library"; exit 1; } || true
       - name: Build
         run: flutter build apk --release --obfuscate --split-debug-info="$RUNNER_TEMP/symbols" --target-platform android-arm64 --build-number=$((100000 + GITHUB_RUN_NUMBER))
       - name: Sign with Onair key (from secret, never from repo)
