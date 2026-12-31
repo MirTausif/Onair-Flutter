@@ -9133,6 +9133,32 @@ List<String>? _oldGalleryPics(String html, String url) {
     for (final String stem in order) {
       add(byStem[stem] ?? '');
     }
+  } else if (host.contains('japanhdv')) {
+    // JapanHDV (site-verified 2027-01-01): ul.frames 12 stills
+    // at cache/w1280 (full-size frame) + ul.photos free-photo
+    // w1280 hrefs deduped; related cards never enter. Shared
+    // here so a Cum Vault saved gallery reopens identically.
+    String jhSection(String cls) {
+      final RegExpMatch? m = RegExp(
+              '<ul[^>]*class=["\'][^"\']*\\b$cls\\b[^"\']*["\'][^>]*>([\\s\\S]*?)</ul>',
+              caseSensitive: false)
+          .firstMatch(html);
+      return m?.group(1) ?? '';
+    }
+
+    for (final RegExpMatch m in RegExp(
+            r'''<img\b[^>]*\bsrc=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(jhSection('frames'))) {
+      add((m.group(1) ?? '')
+          .replaceFirst(RegExp(r'/cache/\d+x\d+/'), '/cache/w1280/'));
+    }
+    for (final RegExpMatch m in RegExp(
+            r'''<a\b[^>]*\bhref=["']([^"']+\.(?:jpe?g|png|webp))["']''',
+            caseSensitive: false)
+        .allMatches(jhSection('photos'))) {
+      add(m.group(1) ?? '');
+    }
   } else {
     return null;
   }
@@ -9333,13 +9359,13 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     'All': <String>[
       'Western', 'JAV', 'Babepedia', 'Freeones', 'XMoviesForYou',
       'Mitaku',
-      'EroPuru', 'JavBus', 'CosplayTele', 'FoamGirl', 'CosBlay',
+      'EroPuru', 'JavBus', 'JapanHDV', 'CosplayTele', 'FoamGirl', 'CosBlay',
       'XXCosplay',
     ],
     'Global': <String>[
       'Western', 'Babepedia', 'Freeones', 'XMoviesForYou',
     ],
-    'JAV': <String>['JAV', 'EroPuru', 'JavBus'],
+    'JAV': <String>['JAV', 'EroPuru', 'JavBus', 'JapanHDV'],
     'Cosplay': <String>[
       'Mitaku', 'CosplayTele', 'FoamGirl', 'CosBlay',
       'XXCosplay',
@@ -9357,6 +9383,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     'Mitaku': <String>['Latest'],
     'EroPuru': <String>['Latest'],
     'JavBus': <String>['Latest'],
+    'JapanHDV': <String>['Latest'],
     'CosplayTele': <String>['Latest'],
     'FoamGirl': <String>['Latest'],
     'CosBlay': <String>['Latest'],
@@ -9372,6 +9399,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     'Mitaku': 'https://kiutaku.com',
     'EroPuru': 'https://www.eropuru.com',
     'JavBus': 'https://www.javbus.com',
+    'JapanHDV': 'https://japanhdv.com',
     'CosplayTele': 'https://cosplaytele.com',
     'FoamGirl': 'https://foamgirl.net',
     'CosBlay': 'https://cosblay.com',
@@ -9463,6 +9491,11 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
         // infinite scroll feeding NEW galleries.
         'JavBus' =>
           '$base/search/${Uri.encodeComponent(q)}${page > 0 ? '/${page + 1}' : ''}',
+        // JapanHDV search (site-verified 2027-01-01): WP ?s=
+        // answers one page of li.card videos; paged shapes 404
+        // into a related-cards page, so later pages repeat page
+        // 0 and the source exhausts honestly on duplicates.
+        'JapanHDV' => '$base/?s=${Uri.encodeQueryComponent(q)}',
         // WordPress cosplay sites: ?s= search, /page/N/ paging.
         // FoamGirl search stays inside its /cosplay shelf (root
         // ?s= searched the whole mixed site).
@@ -9493,6 +9526,11 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       // is a fresh set of codes (infinite scroll, Ruposh
       // 2026-12-31).
       'JavBus' => '$base/page/${page + 1}',
+      // JapanHDV videos shelf (site-verified 2027-01-01):
+      // /japan-porn/ + /japan-porn/page/N/, 42 li.card a page.
+      'JapanHDV' => page == 0
+          ? '$base/japan-porn/'
+          : '$base/japan-porn/page/${page + 1}/',
       // FoamGirl's cosplay index is /cosplay (its home mixes
       // other shelves); the rest are WP post grids at home.
       'FoamGirl' => page == 0
@@ -10013,6 +10051,65 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           add(code, 'https://www.javbus.com/$code', thumb);
           if (out.length >= 120) break;
         }
+      case 'JapanHDV':
+        // Cards (site-verified 2027-01-01): <li class="card">
+        // with a.thumb img (static.japanhdv.com cache still),
+        // p.who model link and h3 title link to the video page
+        // whose frames/free photos are the gallery. The 404
+        // page also carries related li.cards — never seat it.
+        if (html.contains('<title>Page not found')) break;
+        for (final RegExpMatch m in RegExp(
+                r'''<li[^>]*class=["'][^"']*\bcard\b[^"']*["'][^>]*>([\s\S]*?)</li>''',
+                caseSensitive: false)
+            .allMatches(html)) {
+          final String li = m.group(1) ?? '';
+          final RegExpMatch? h3 = RegExp(
+                  r'''<h3[^>]*>\s*<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)</a>''',
+                  caseSensitive: false)
+              .firstMatch(li);
+          if (h3 == null) continue;
+          final String href = _absUrl(h3.group(1) ?? '', base);
+          final Uri? uri = Uri.tryParse(href);
+          if (uri == null ||
+              !uri.host.toLowerCase().endsWith('japanhdv.com') ||
+              uri.pathSegments.where((String e) => e.isNotEmpty).length !=
+                  1) {
+            continue;
+          }
+          String thumb = '';
+          final RegExpMatch? img =
+              RegExp(r'<img\b([^>]*)>', caseSensitive: false)
+                  .firstMatch(li);
+          if (img != null) {
+            final String tag = img.group(1) ?? '';
+            // Largest srcset variant (720w) beats the 360 src.
+            int bestW = -1;
+            for (final String part in _attrOf(tag, 'srcset').split(',')) {
+              final List<String> bits =
+                  part.trim().split(RegExp(r'\s+'));
+              if (bits.isEmpty || bits.first.isEmpty) continue;
+              final int w = bits.length > 1
+                  ? int.tryParse(
+                          bits[1].replaceAll(RegExp(r'[^0-9]'), '')) ??
+                      0
+                  : 0;
+              if (w >= bestW) {
+                bestW = w;
+                thumb = bits.first;
+              }
+            }
+            if (thumb.isEmpty) thumb = _attrOf(tag, 'src');
+          }
+          if (!thumb.contains('static.japanhdv.com')) continue;
+          add(
+              _clean((h3.group(2) ?? '').replaceAllMapped(
+                  RegExp(r'&#(\d+);'),
+                  (Match e) => String.fromCharCode(
+                      int.tryParse(e.group(1) ?? '') ?? 32))),
+              href,
+              thumb);
+          if (out.length >= 120) break;
+        }
       case 'Western':
         for (final RegExpMatch m in RegExp(
                 r"""<li[^>]*class=['"][^'"]*thumbwook[^'"]*['"][^>]*>([\s\S]*?)</li>""",
@@ -10054,7 +10151,11 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       if (_cosplayWp.contains(src)) return specific;
       // XMoviesForYou: generic parse would seat video posts
       // as galleries — honest empty instead (Verify chip).
-      if (src == 'XMoviesForYou' || src == 'JavBus') return specific;
+      if (src == 'XMoviesForYou' ||
+          src == 'JavBus' ||
+          src == 'JapanHDV') {
+        return specific;
+      }
     }
     // PornPics search paging answers JSON (old phxJson), not HTML.
     final String trimmed = html.trim();
@@ -10422,7 +10523,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           (!r.ok ||
               challenge ||
               const <String>[
-                'EroPuru', 'JAV', 'Freeones', 'Mitaku', 'JavBus',
+                'EroPuru', 'JAV', 'Freeones', 'Mitaku', 'JavBus', 'JapanHDV',
               ].contains(src))) {
         await Future<void>.delayed(const Duration(milliseconds: 700));
         final AdultFetchResult r2 = await adultGet(
@@ -10495,8 +10596,18 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       // Cosplay home (page 0, no query) answering a real page
       // with zero parseable posts is a broken source/parser,
       // not a legit empty — surface Verify, don't hide it.
+      // JapanHDV listing end: /japan-porn/page/N/ 404s past
+      // the last page — that is exhausted, not failed, so
+      // bottom-scroll stops re-fetching the dead page.
+      if (src == 'JapanHDV' && page > 0 && r.status == 404) {
+        legitEmpty = true;
+        challenge = false;
+      }
       final bool brokenHome =
-          (cosplay || src == 'XMoviesForYou' || src == 'JavBus') &&
+          (cosplay ||
+              src == 'XMoviesForYou' ||
+              src == 'JavBus' ||
+              src == 'JapanHDV') &&
           cards.isEmpty &&
           page == 0 &&
           _q.trim().isEmpty &&
@@ -10728,6 +10839,48 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     return <String>[for (final String n in nums) byNum[n]!];
   }
 
+  /// JapanHDV gallery (site-verified 2027-01-01): the video
+  /// page's ul.frames carries the 12 video frames (360x200
+  /// cache stills; the same path at cache/w1280 answers the
+  /// full-size frame, GET-verified) and ul.photos.free carries
+  /// the free photos with cache/w1280 full-size hrefs (the
+  /// download anchor repeats the same URL — deduped). Only
+  /// those two lists seat: related-video cards below never
+  /// enter, member content is never touched.
+  List<String> _japanHdvPics(String html) {
+    final List<String> out = <String>[];
+    final Set<String> seen = <String>{};
+    void addPic(String u) {
+      u = u.replaceAll('&amp;', '&').trim();
+      if (u.startsWith('//')) u = 'https:$u';
+      if (u.startsWith('http') && seen.add(u)) out.add(u);
+    }
+
+    String section(String cls) {
+      final RegExpMatch? m = RegExp(
+              '<ul[^>]*class=["\'][^"\']*\\b$cls\\b[^"\']*["\'][^>]*>([\\s\\S]*?)</ul>',
+              caseSensitive: false)
+          .firstMatch(html);
+      return m?.group(1) ?? '';
+    }
+
+    for (final RegExpMatch m in RegExp(
+            r'''<img\b[^>]*\bsrc=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(section('frames'))) {
+      // Full-size frame: same still, w1280 cache variant.
+      addPic((m.group(1) ?? '').replaceFirst(
+          RegExp(r'/cache/\d+x\d+/'), '/cache/w1280/'));
+    }
+    for (final RegExpMatch m in RegExp(
+            r'''<a\b[^>]*\bhref=["']([^"']+\.(?:jpe?g|png|webp))["']''',
+            caseSensitive: false)
+        .allMatches(section('photos'))) {
+      addPic(m.group(1) ?? '');
+    }
+    return out;
+  }
+
   Future<void> _openGallery(_GalleryCard card) async {
     if (!AdultGate.open) return;
     _searchFocus.unfocus();
@@ -10768,12 +10921,16 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
               ? 'https://xmoviesforyou.com/pictures'
               : card.source == 'JavBus'
                   ? 'https://www.javbus.com/'
-                  : '',
+                  : card.source == 'JapanHDV'
+                      ? 'https://japanhdv.com/japan-porn/'
+                      : '',
           headers: card.source == 'JavBus'
               ? const <String, String>{'Cookie': 'existmag=mag; dv=1'}
               : const <String, String>{});
       if (r.ok) {
-        if (card.source == 'XMoviesForYou') {
+        if (card.source == 'JapanHDV') {
+          photos = _japanHdvPics(r.body);
+        } else if (card.source == 'XMoviesForYou') {
           photos = _xMoviesGalleryPics(r.body, card);
         } else if (_oldGalleryPics(r.body, card.url) != null) {
           photos = await _oldGalleryAll(r.body, card.url);
@@ -12468,6 +12625,7 @@ class _JavDetailState extends State<JavDetailScreen>
         returnToCaller: true, verifyAutoClose: false /* Ruposh 2026-12-31: no auto-back, user backs manually after ticking */);
   }
   final Set<String> _selTags = <String>{};
+  List<String> _collectedTags = const <String>[];
   // Actress identity/photo (Ruposh 2026-12-29): the detail name
   // is only a title-tail guess (actressOfTitle) and the card
   // never looked a photo up, so every actress showed a letter
@@ -12717,6 +12875,9 @@ class _JavDetailState extends State<JavDetailScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    collectedTagsFor(widget.item.code).then((List<String> t) {
+      if (mounted && t.isNotEmpty) setState(() => _collectedTags = t);
+    });
     // Site ON/OFF applies to catalogue sources too: an OFF site must
     // not appear in Where or be resolved in Source. Lane filter
     // too: catalogue rows merged with western sources must not
@@ -13827,6 +13988,13 @@ class _JavDetailState extends State<JavDetailScreen>
   /// Tags from evidence only: genre words actually present in the
   /// title (never invented). Multi-select + Search, old style.
   List<String> _tagsOf(JavItem item) {
+    if (_collectedTags.isNotEmpty) {
+      final Set<String> seen = <String>{};
+      return <String>[
+        for (final String t in _collectedTags)
+          if (t.trim().isNotEmpty && seen.add(t.toLowerCase())) t.trim(),
+      ];
+    }
     const List<String> genreWords = <String>[
       'Uncensored', 'Creampie', 'Blowjob', 'Big Tits', 'Schoolgirl',
       'Uniform', 'Cosplay', 'Nurse', 'Teacher', 'Office', 'Married',
@@ -13839,7 +14007,7 @@ class _JavDetailState extends State<JavDetailScreen>
     return <String>[
       for (final String g in genreWords)
         if (low.contains(g.toLowerCase())) g,
-    ].take(12).toList();
+    ].toList();
   }
 
   Widget _siteIcon(String url, String name) {
@@ -14364,7 +14532,7 @@ class _JavDetailState extends State<JavDetailScreen>
                             ),
                           ]),
                           const SizedBox(height: 10),
-                          Wrap(spacing: 8, runSpacing: 8, children: <Widget>[
+                          Wrap(spacing: 5, runSpacing: 5, children: <Widget>[
                             for (final String t in tags)
                               GestureDetector(
                                 onTap: () => setState(() {
@@ -14376,7 +14544,7 @@ class _JavDetailState extends State<JavDetailScreen>
                                 }),
                                 child: Container(
                                   padding: const EdgeInsets.symmetric(
-                                      horizontal: 16, vertical: 8),
+                                      horizontal: 9, vertical: 4),
                                   decoration: BoxDecoration(
                                     color: _selTags.contains(t)
                                         ? const Color(0xFFFF2E9A)
@@ -14390,7 +14558,8 @@ class _JavDetailState extends State<JavDetailScreen>
                                           color: _selTags.contains(t)
                                               ? Colors.white
                                               : const Color(0xFFFF7AC0),
-                                          fontWeight: FontWeight.w600)),
+                                          fontSize: 11.5,
+                                      fontWeight: FontWeight.w600)),
                                 ),
                               ),
                             if (_selTags.isNotEmpty)
@@ -14447,10 +14616,13 @@ class _JavDetailState extends State<JavDetailScreen>
                       style: TextStyle(
                           fontSize: 12, color: c.onSurfaceVariant)),
                   const SizedBox(height: 8),
-                  Wrap(spacing: 8, runSpacing: 8, children: <Widget>[
+                  Wrap(spacing: 5, runSpacing: 5, children: <Widget>[
                     for (final String t in tags)
                       FilterChip(
-                        label: Text(t),
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        labelPadding: const EdgeInsets.symmetric(horizontal: 2),
+                        label: Text(t, style: const TextStyle(fontSize: 11.5)),
                         selected: _selTags.contains(t),
                         onSelected: (bool on) => setState(() {
                           if (on) {

@@ -53,7 +53,7 @@ String _proxyUrl(Map s, String apiOrigin) {
 
 String _srcName(Map s, int i) {
   final n = _s(s['name']).trim();
-  return n.isEmpty ? 'Server ${i + 1}' : n;
+  return n.isEmpty ? '${tr('Server')} ${i + 1}' : n;
 }
 
 /// Referer = this source's own embed page when known: the bare
@@ -718,7 +718,7 @@ class _SportsScreenState extends State<SportsScreen> {
             ])),
             _rail('Trending Today', trending,
                 accent: tr('Popular')),
-            _rail('Live Now', live, accent: 'LIVE'),
+            _rail('Live Now', live, accent: tr('LIVE')),
             _rail('Upcoming Matches', upcoming),
             if (_cat.isEmpty || _cat == 'fight')
               _rail('Upcoming Fights', fights),
@@ -1468,14 +1468,14 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
                       _arm(0);
                     });
                   },
-                  child: const Text('আবার চেষ্টা করুন'),
+                  child: Text(tr('Try again')),
                 ),
               // No next live match: no dead disabled button.
               if (next != null) ...[
                 if (_sources.isNotEmpty) const SizedBox(width: 10),
                 OutlinedButton(
                   onPressed: () => _pick(next),
-                  child: const Text('পরের ম্যাচ'),
+                  child: Text(tr('Next match')),
                 ),
               ],
             ]),
@@ -1494,20 +1494,18 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
         child: Stack(fit: StackFit.expand, children: [
           if (_e.live && _failedAll)
             _errorCard(
-                'এই ম্যাচটা এখন চলছে না',
+                tr('This match is not playing right now'),
                 // Body matches the buttons actually shown:
-                // no next live match -> no "পরের ম্যাচ" text.
+                // no next live match -> no next-match text.
                 _nextMatch != null
-                    ? 'সব সার্ভার চেষ্টা করা হয়েছে। '
-                        'আবার চেষ্টা করুন, অথবা পরের ম্যাচ দেখুন।'
-                    : 'সব সার্ভার চেষ্টা করা হয়েছে। '
-                        'আবার চেষ্টা করুন।')
+                    ? tr('All servers were tried. Try again, or watch the next match.')
+                    : tr('All servers were tried. Try again.'))
           else if (_e.live && url.isEmpty)
             _errorCard(
-                'এই ম্যাচের সার্ভার এখনো আসেনি',
+                tr('Servers for this match have not arrived yet'),
                 _nextMatch != null
-                    ? 'একটু পরে আবার দেখুন, অথবা পরের ম্যাচ দেখুন।'
-                    : 'একটু পরে আবার দেখুন।')
+                    ? tr('Check again in a little while, or watch the next match.')
+                    : tr('Check again in a little while.'))
           else if (_e.live) ...[
             AndroidView(
               key: ValueKey('sports-$url-$_nonce'),
@@ -1540,15 +1538,15 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
                   const DecoratedBox(
                       decoration:
                           BoxDecoration(color: Colors.black54)),
-                  const Center(
+                  Center(
                     child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          CircularProgressIndicator(
+                          const CircularProgressIndicator(
                               color: Color(0xFFFF5A1F)),
-                          SizedBox(height: 12),
-                          Text('লাইভ লোড হচ্ছে…',
-                              style: TextStyle(
+                          const SizedBox(height: 12),
+                          Text(tr('Loading live…'),
+                              style: const TextStyle(
                                   color: Colors.white,
                                   fontWeight: FontWeight.w700)),
                         ]),
@@ -1602,7 +1600,7 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
                 decoration: BoxDecoration(
                     color: const Color(0xFFE50914),
                     borderRadius: BorderRadius.circular(6)),
-                child: const Text('● LIVE',
+                child: Text('● ${tr('LIVE')}',
                     style: TextStyle(
                         color: Colors.white,
                         fontSize: 11,
