@@ -1109,17 +1109,18 @@ private const val DESKTOP_UA =
 // Native side does the network call (no CSP block, no key in app);
 // this script collects, applies, watches new content, and restores.
 private const val TRANSLATE_JS = """(function(){try{
-if(window.__onairTr){window.__onairTr.scan();return;}
-var T={on:true,cache:{},pending:{},seq:0,orig:new WeakMap(),attrs:[],title0:document.title,timer:0};
+if(window.__onairTr){var T0=window.__onairTr;T0.on=true;T0.watch();T0.scan();return;}
+var T={on:true,cache:{},pending:{},asked:{},tries:{},seq:0,orig:new WeakMap(),attrs:[],title0:document.title,timer:0,obs:null};
 window.__onairTr=T;
 function skipEl(e){return !e||/^(SCRIPT|STYLE|NOSCRIPT|CODE|PRE|TEXTAREA|SVG|CANVAS|IFRAME)$/.test(e.tagName)||e.isContentEditable;}
-function wanted(t){t=(t||'').trim();if(t.length<2)return false;if(!/[A-Za-z\u00C0-\u024F\u0370-\u1FFF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F]/.test(t))return false;if(/^(https?:\/\/|www\.)/i.test(t))return false;if(/^[A-Z]{2,8}[-_ ]?\d{2,5}$/.test(t))return false;return true;}
+function wanted(t){t=(t||'').trim();if(!t)return false;if(t.length<2&&!/[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(t))return false;if(!/[A-Za-z\u00C0-\u024F\u0370-\u1FFF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F]/.test(t))return false;if(/^(https?:\/\/|www\.)/i.test(t))return false;if(/^[A-Z]{2,8}[-_ ]?\d{2,5}$/.test(t))return false;return true;}
+function nonLatin(t){return /[^\x00-\x7F]/.test(t);}
 function applyText(n){var o=T.orig.get(n);if(o==null)return;var k=o.trim();var v=T.cache[k];if(v&&n.nodeValue!==o.replace(k,v))n.nodeValue=o.replace(k,v);}
 function applyAttr(a){var v=T.cache[a[2].trim()];if(v&&a[0].getAttribute(a[1])!==v)a[0].setAttribute(a[1],v);}
 function applyAll(){if(!T.on)return;var tw=document.createTreeWalker(document.body||document.documentElement,NodeFilter.SHOW_TEXT);var n;while(n=tw.nextNode())applyText(n);T.attrs.forEach(applyAttr);var tv=T.cache[(T.title0||'').trim()];if(tv&&document.title!==tv)document.title=tv;}
-window.__onairTrDone=function(id,json){try{var arr=JSON.parse(json);var src=T.pending[id]||[];delete T.pending[id];for(var i=0;i<src.length;i++){if(arr[i])T.cache[src[i]]=arr[i];}applyAll();}catch(e){}};
+window.__onairTrDone=function(id,json){try{var arr=JSON.parse(json);var src=T.pending[id]||[];delete T.pending[id];var failed=false;for(var i=0;i<src.length;i++){delete T.asked[src[i]];if(arr[i])T.cache[src[i]]=arr[i];else failed=true;}applyAll();if(failed&&T.on)setTimeout(function(){T.scan();},3000);}catch(e){}};
 T.scan=function(){if(!T.on)return;var need={},list=[];
-function ask(t){t=(t||'').trim();if(wanted(t)&&!T.cache[t]&&!need[t]){need[t]=1;list.push(t);}}
+function ask(t){t=(t||'').trim();if(wanted(t)&&!T.cache[t]&&!T.asked[t]&&!need[t]&&(T.tries[t]||0)<4){need[t]=1;list.push(t);}}
 ask(T.title0);
 var root=document.body||document.documentElement;if(!root)return;
 var tw=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);var n;
@@ -1127,12 +1128,15 @@ while(n=tw.nextNode()){if(skipEl(n.parentElement))continue;if(!T.orig.has(n))T.o
 var els=root.querySelectorAll('[placeholder],[title],[alt],[aria-label]');
 for(var i=0;i<els.length;i++){var e=els[i];if(skipEl(e))continue;['placeholder','title','alt','aria-label'].forEach(function(at){var v=e.getAttribute(at);if(v&&wanted(v)){var found=false;for(var j=0;j<T.attrs.length;j++)if(T.attrs[j][0]===e&&T.attrs[j][1]===at){found=true;break;}if(!found)T.attrs.push([e,at,v]);ask(v);}});}
 applyAll();
-for(var c=0;c<list.length;c+=60){var chunk=list.slice(c,c+60);var id=++T.seq;T.pending[id]=chunk;try{OnairBr.translate(JSON.stringify(chunk),id);}catch(e){}}
+list.sort(function(a,b){return (nonLatin(b)?1:0)-(nonLatin(a)?1:0);});
+var chunk=[],chars=0;
+function send(){if(!chunk.length)return;var id=++T.seq;T.pending[id]=chunk;for(var i=0;i<chunk.length;i++){T.asked[chunk[i]]=1;T.tries[chunk[i]]=(T.tries[chunk[i]]||0)+1;}try{OnairBr.translate(JSON.stringify(chunk),id);}catch(e){for(var j=0;j<chunk.length;j++)delete T.asked[chunk[j]];delete T.pending[id];}chunk=[];chars=0;}
+for(var c=0;c<list.length;c++){var t=list[c].length>900?list[c].slice(0,900):list[c];if(chunk.length>=8||(chars+t.length>900&&chunk.length))send();chunk.push(t);chars+=t.length;}
+send();
 };
 T.off=function(){T.on=false;if(T.obs)T.obs.disconnect();var tw=document.createTreeWalker(document.body||document.documentElement,NodeFilter.SHOW_TEXT);var n;while(n=tw.nextNode()){var o=T.orig.get(n);if(o!=null)n.nodeValue=o;}T.attrs.forEach(function(a){a[0].setAttribute(a[1],a[2]);});document.title=T.title0;};
-T.obs=new MutationObserver(function(){if(!T.on)return;clearTimeout(T.timer);T.timer=setTimeout(function(){T.scan();},700);});
-if(document.body)T.obs.observe(document.body,{childList:true,subtree:true,characterData:true});
-T.scan();setTimeout(function(){T.scan();},1500);setTimeout(function(){T.scan();},4000);
+T.watch=function(){if(T.obs)T.obs.disconnect();T.obs=new MutationObserver(function(){if(!T.on)return;clearTimeout(T.timer);T.timer=setTimeout(function(){T.scan();},900);});if(document.body)T.obs.observe(document.body,{childList:true,subtree:true});};
+T.watch();T.scan();setTimeout(function(){T.scan();},2000);setTimeout(function(){T.scan();},6000);
 }catch(e){}})();"""
 private const val TRANSLATE_OFF_JS = "(function(){try{if(window.__onairTr)window.__onairTr.off();}catch(e){}})();"
 
@@ -3595,6 +3599,8 @@ class BrowserOverlay(
     private val intentToken = kotlin.random.Random.nextLong().toString(16) + kotlin.random.Random.nextLong().toString(16)   // page script cannot forge a trusted-tap intent without it
     private var darkOn = prefs.getBoolean("dark", false)
     private var translateOn = prefs.getBoolean("translateEn", false)
+    private val trPool = Executors.newFixedThreadPool(6)
+    private val trCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val findBar = LinearLayout(ctx)
     private val findBox = EditText(ctx)
     private val findCount = TextView(ctx)
@@ -3971,7 +3977,7 @@ class BrowserOverlay(
         /** Page text -> English, native HTTP so site CSP cannot block it. */
         @JavascriptInterface
         fun translate(json: String, id: Int) {
-            io.execute {
+            trPool.execute {
                 val out = JSONArray()
                 try {
                     val src = JSONArray(json)
@@ -6962,44 +6968,82 @@ return best}catch(e){return ''}})()
     // ------------------------------------------------------------ menu
 
 
-    /** Batch translate via Google Translate free endpoint (no key).
-     *  Separator lines survive translation; if a batch shape breaks,
-     *  fall back to one-by-one so nothing is silently left. */
+    /** Batch translate, small chunks only: a 60-string GET URL is
+     *  ~18k chars and Google closes it, which left the whole page
+     *  untranslated. <=8 strings / <=900 chars per request, cached,
+     *  two endpoints, retry once; "" on failure so JS retries later
+     *  instead of caching the original as if translated. */
     private fun translateBatch(list: List<String>): List<String> {
         if (list.isEmpty()) return emptyList()
-        val sep = "\n---ONAIR---\n"
-        val joined = translateOne(list.joinToString(sep))
-        if (joined != null) {
-            val parts = joined.split(Regex("\\s*-{2,}\\s*ONAIR\\s*-{2,}\\s*"))
-            if (parts.size == list.size) return parts.map { it.trim() }
+        val out = ArrayList<String>(list.size)
+        var i = 0
+        while (i < list.size) {
+            val chunk = ArrayList<String>()
+            var chars = 0
+            while (i < list.size && chunk.size < 8 && (chunk.isEmpty() || chars + list[i].length <= 900)) {
+                chunk.add(list[i]); chars += list[i].length; i++
+            }
+            val missing = chunk.filter { !trCache.containsKey(it) }
+            if (missing.isNotEmpty()) {
+                val sep = "\n---ONAIR---\n"
+                var parts: List<String>? = null
+                val joined = translateOne(missing.joinToString(sep))
+                if (joined != null) {
+                    val split = joined.split(Regex("\\s*-{2,}\\s*ONAIR\\s*-{2,}\\s*"))
+                    if (split.size == missing.size) parts = split.map { it.trim() }
+                }
+                if (parts == null) parts = missing.map { translateOne(it)?.trim() ?: "" }
+                for (j in missing.indices) {
+                    val v = parts?.getOrNull(j) ?: ""
+                    if (v.isNotEmpty()) trCache[missing[j]] = v
+                }
+            }
+            for (t in chunk) out.add(trCache[t] ?: "")
         }
-        return list.map { translateOne(it)?.trim() ?: it }
+        return out
     }
 
     private fun translateOne(text: String): String? {
-        var conn: HttpURLConnection? = null
-        return try {
+        // Endpoint 1: gtx (rich segments). Endpoint 2: clients5 dict.
+        for (attempt in 0..1) {
             val q = URLEncoder.encode(text, "UTF-8")
-            conn = URL(
-                "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=" + q
-            ).openConnection() as HttpURLConnection
-            conn.connectTimeout = 12000
-            conn.readTimeout = 12000
-            conn.setRequestProperty("User-Agent", ua)
-            if (conn.responseCode !in 200..299) return null
-            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
-            val segs = JSONArray(body).optJSONArray(0) ?: return null
-            val sb = StringBuilder()
-            for (i in 0 until segs.length()) {
-                val seg = segs.optJSONArray(i) ?: continue
-                sb.append(seg.optString(0))
+            val urls = listOf(
+                "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=" + q,
+                "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=en&q=" + q
+            )
+            for ((idx, u) in urls.withIndex()) {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = URL(u).openConnection() as HttpURLConnection
+                    conn.connectTimeout = 8000
+                    conn.readTimeout = 8000
+                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+                    if (conn.responseCode !in 200..299) continue
+                    val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                    val root = JSONArray(body)
+                    if (idx == 0) {
+                        val segs = root.optJSONArray(0) ?: continue
+                        val sb = StringBuilder()
+                        for (k in 0 until segs.length()) {
+                            val seg = segs.optJSONArray(k) ?: continue
+                            sb.append(seg.optString(0))
+                        }
+                        val v = sb.toString()
+                        if (v.isNotEmpty()) return v
+                    } else {
+                        // [["translated","ja"]] or ["translated",...]
+                        val first = root.optJSONArray(0)
+                        val v = if (first != null) first.optString(0) else root.optString(0)
+                        if (v.isNotEmpty()) return v
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    try { conn?.disconnect() } catch (_: Throwable) {}
+                }
             }
-            sb.toString().ifEmpty { null }
-        } catch (_: Throwable) {
-            null
-        } finally {
-            try { conn?.disconnect() } catch (_: Throwable) {}
+            if (attempt == 0) try { Thread.sleep(600) } catch (_: Throwable) {}
         }
+        return null
     }
 
     private fun toggleTranslate() {
