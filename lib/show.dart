@@ -4341,12 +4341,6 @@ class _PlatformPage extends StatefulWidget {
 class _PlatformPageState extends State<_PlatformPage> {
   final _voiceCtl = TextEditingController();
   late List<ShowItem> items;
-
-  @override
-  void dispose() {
-    _voiceCtl.dispose();
-    super.dispose();
-  }
   bool loadingMore = false;
   // Catalogue continuation (2026-12-31): platformItems seats
   // at most its default limit 1500 and the grid ended there
@@ -4418,6 +4412,7 @@ class _PlatformPageState extends State<_PlatformPage> {
 
   @override
   void dispose() {
+    _voiceCtl.dispose();
     _scroll.removeListener(_saveOffset);
     _scroll.dispose();
     super.dispose();
