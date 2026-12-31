@@ -3904,11 +3904,10 @@ class _VoiceNoteRecorderState extends State<_VoiceNoteRecorder> {
               children: [
                 Flexible(
                   fit: FlexFit.loose,
+                  // Flexible(loose) + min-size Column: sheet keeps
+                  // its natural height when space allows, scrolls
+                  // only when the keyboard cap squeezes it.
                   child: SingleChildScrollView(
-                    // Shrink-wrap: sheet keeps its natural height
-                    // when space allows, scrolls only when the
-                    // keyboard cap squeezes it.
-                    shrinkWrap: true,
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.stretch,

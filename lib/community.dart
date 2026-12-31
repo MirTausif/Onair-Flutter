@@ -615,8 +615,8 @@ Future<T?> _commCovered<T>(Future<T?> Function() run) async {
 /// ambient pauses for exactly its lifetime (cover depth), and
 /// the content runs under the themed override so no inherited
 /// beige token leaks in.
-Future<T?> _showCommDialog<T>(
-  BuildContext context, {
+Future<T?> _showCommDialog<T>({
+  required BuildContext context,
   required WidgetBuilder builder,
 }) =>
     _commCovered(() => showGlassDialog<T>(
