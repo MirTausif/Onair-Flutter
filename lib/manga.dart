@@ -38,6 +38,7 @@
 // MangaScreen(); Adult 10 PIN-gated, Manga 11 no PIN, Ai Slop
 // 12 last. No new pubspec asset/dependency is needed.
 import 'net_image.dart';
+import 'voice_input.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -3425,21 +3426,6 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
     });
   }
 
-  Future<void> _mic() async {
-    if (_busy) return;
-    final String? said = await speechText();
-    if (!mounted) return;
-    if (said == null || said.trim().isEmpty) {
-      _note(_mt('Voice was not heard, please type.',
-          'Voice শোনা যায়নি, লিখে দাও।',
-          '音声が聞き取れませんでした。入力してください。'));
-      return;
-    }
-    _box.text = said.trim();
-    _box.selection =
-        TextSelection.collapsed(offset: _box.text.length);
-  }
-
   /// Send button: pending image wins (vision), else plain chat.
   Future<void> _submit() async {
     final String q = _box.text.trim();
@@ -4190,12 +4176,7 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
                         const TextStyle(color: _edMuted),
                     filled: true,
                     fillColor: _edCard,
-                    suffixIcon: IconButton(
-                      icon: const Icon(Icons.mic_none,
-                          color: _edMuted),
-                      tooltip: 'Voice',
-                      onPressed: _busy ? null : _mic,
-                    ),
+                    suffixIcon: VoiceMicButton(controller: _box),
                     border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(24),
                       borderSide: const BorderSide(
@@ -6204,6 +6185,20 @@ class _MangaState extends State<MangaScreen> {
                                             },
                                           ),
                                         ),
+                                        VoiceMicButton(
+                                            controller: _box,
+                                            mode: VoiceMode.search,
+                                            size: 34,
+                                            iconSize: 19,
+                                            onSearch: (String q) {
+                                              _searchDebounce?.cancel();
+                                              _typed = q.trim();
+                                              if (q.trim() != _query) {
+                                                _load(q);
+                                              }
+                                              _closeSearch(
+                                                  keepQuery: true);
+                                            }),
                                         if (_box.text.isNotEmpty)
                                           IconButton(
                                             icon: const Icon(

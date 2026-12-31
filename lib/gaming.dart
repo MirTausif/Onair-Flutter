@@ -9,6 +9,7 @@ import 'bridge.dart';
 import 'channel.dart';
 import 'theme.dart';
 import 'i18n.dart' show tr;
+import 'voice_input.dart';
 
 const _base = 'https://onair-sport-live.tausif01729.workers.dev/kick';
 
@@ -954,9 +955,22 @@ class _GamingState extends State<GamingScreen> {
                     prefixIcon: const Icon(Icons.search),
                     suffixIcon: ValueListenableBuilder<String>(
                       valueListenable: _find,
-                      builder: (_, find, __) => find.isEmpty
-                          ? const SizedBox(width: 8)
-                          : IconButton(
+                      builder: (_, find, __) => Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            VoiceMicButton(
+                                controller: _searchCtl,
+                                mode: VoiceMode.search,
+                                size: 34,
+                                iconSize: 19,
+                                onSearch: (v) {
+                                  _saveSearch(v);
+                                  _find.value = v.trim().toLowerCase();
+                                  _catDebounce?.cancel();
+                                  _searchCategories(v);
+                                }),
+                            if (find.isNotEmpty)
+                              IconButton(
                               tooltip: 'Clear search',
                               icon: const Icon(Icons.close),
                               onPressed: () {
@@ -971,6 +985,7 @@ class _GamingState extends State<GamingScreen> {
                                   foundChannels = [];
                                 });
                               }),
+                          ]),
                     ),
                     isDense: true),
               ),

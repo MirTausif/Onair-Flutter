@@ -31,6 +31,7 @@ import 'mini_player.dart';
 import 'show_fetch.dart';
 import 'theme.dart';
 import 'i18n.dart' show tr;
+import 'voice_input.dart';
 
 /// Plain JSON GET (sports.dart uses this). No token parameter: none
 /// was ever attached, and API keys live in the Worker, not in the
@@ -3484,9 +3485,21 @@ class _ShowScreenState extends State<ShowScreen> {
                     _ => 'Search movies, series…',
                   },
                   prefixIcon: const Icon(Icons.search),
-                  suffixIcon: searchBox.text.isEmpty
-                      ? null
-                      : IconButton(
+                  suffixIcon: Row(mainAxisSize: MainAxisSize.min, children: [
+                    VoiceMicButton(
+                        controller: searchBox,
+                        mode: VoiceMode.search,
+                        size: 34,
+                        iconSize: 19,
+                        onSearch: (v) {
+                          _searchDebounce?.cancel();
+                          setState(() {
+                            _pendingQuery = v.trim();
+                            query = v.trim();
+                          });
+                        }),
+                    if (searchBox.text.isNotEmpty)
+                      IconButton(
                           icon: const Icon(Icons.close),
                           onPressed: () {
                             _searchDebounce?.cancel();
@@ -3496,6 +3509,7 @@ class _ShowScreenState extends State<ShowScreen> {
                               searchBox.clear();
                             });
                           }),
+                  ]),
                 ),
               ),
             ),
@@ -4111,6 +4125,13 @@ class _RowPage extends StatefulWidget {
 
 class _RowPageState extends State<_RowPage> {
   String filter = '';
+  final _voiceCtl = TextEditingController();
+
+  @override
+  void dispose() {
+    _voiceCtl.dispose();
+    super.dispose();
+  }
   late List<ShowItem> items = List.of(widget.items);
   late int _skip = widget.initialSkip;
   // Even a short first page tries one continuation fetch
@@ -4268,6 +4289,7 @@ class _RowPageState extends State<_RowPage> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: TextField(
+                    controller: _voiceCtl,
                     onChanged: (v) => setState(() => filter = v.trim()),
                     decoration: InputDecoration(
                       hintText: 'Search in ${widget.title}',
@@ -4280,6 +4302,13 @@ class _RowPageState extends State<_RowPage> {
                     ),
                   ),
                 ),
+                VoiceMicButton(
+                    controller: _voiceCtl,
+                    mode: VoiceMode.search,
+                    size: 34,
+                    iconSize: 19,
+                    onSearch: (v) =>
+                        setState(() => filter = v.trim())),
               ]),
             ),
           ),
@@ -4310,7 +4339,14 @@ class _PlatformPage extends StatefulWidget {
 }
 
 class _PlatformPageState extends State<_PlatformPage> {
+  final _voiceCtl = TextEditingController();
   late List<ShowItem> items;
+
+  @override
+  void dispose() {
+    _voiceCtl.dispose();
+    super.dispose();
+  }
   bool loadingMore = false;
   // Catalogue continuation (2026-12-31): platformItems seats
   // at most its default limit 1500 and the grid ended there
@@ -4762,6 +4798,7 @@ class _PlatformPageState extends State<_PlatformPage> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: TextField(
+                      controller: _voiceCtl,
                       onChanged: (v) =>
                           setState(() => filter = v.trim()),
                       decoration: InputDecoration(
@@ -4777,6 +4814,13 @@ class _PlatformPageState extends State<_PlatformPage> {
                       ),
                     ),
                   ),
+                  VoiceMicButton(
+                      controller: _voiceCtl,
+                      mode: VoiceMode.search,
+                      size: 34,
+                      iconSize: 19,
+                      onSearch: (v) =>
+                          setState(() => filter = v.trim())),
                 ]),
               ),
             ),

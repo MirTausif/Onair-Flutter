@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'bridge.dart';
 import 'i18n.dart';
 import 'theme.dart';
+import 'voice_input.dart';
 
 const _ch = MethodChannel('onair');
 
@@ -31,6 +32,8 @@ class CommunityScreen extends StatefulWidget {
 
 class _CommunityState extends State<CommunityScreen> {
   final input = TextEditingController();
+  final _gifCtl = TextEditingController();
+  final _chatSearchCtl = TextEditingController();
   // Own messenger: the root messenger only presents snackbars on
   // the ROOT (shell) scaffold, so they landed on top of this
   // screen's composer. With a local messenger the snackbar sits
@@ -421,6 +424,8 @@ class _CommunityState extends State<CommunityScreen> {
     // (empty box) used to overwrite the tab copy's draft.
     if (_draftEdited) setPref('communityDraft', input.text);
     input.removeListener(_saveDraft);
+    _gifCtl.dispose();
+    _chatSearchCtl.dispose();
     _live.remove(this);
     if (_live.isEmpty) {
       // Restore the bridge handler so sharedSites/hides pushes
@@ -692,12 +697,120 @@ class _CommunityState extends State<CommunityScreen> {
     }
   }
 
+
+  /// Voice message (TinyASR era): record AAC on the phone, upload
+  /// through the same Worker route as images, send as [voice]<url>.
+  /// The Worker must accept audio/mp4 (<=8 MB) for this to land;
+  /// until then the failure is shown honestly, nothing fake-sent.
+  Future<void> _sendVoiceNote() async {
+    if (_blocked() || uploading) return;
+    final note = await showVoiceNoteRecorder(context);
+    if (note == null || !mounted) return;
+    final file = File(note.path);
+    Future<void> drop() async {
+      try {
+        await file.delete();
+      } catch (_) {}
+    }
+
+    final size = await file.length().catchError((_) => 0);
+    if (size == 0 || size > 8 * 1024 * 1024) {
+      await drop();
+      if (mounted) {
+        _showSnack(SnackBar(
+            content: Text(tr('Voice message failed. Try again.'))));
+      }
+      return;
+    }
+    setState(() => uploading = true);
+    try {
+      String? token;
+      try {
+        token = await _ch.invokeMethod<String>('chatToken');
+      } catch (_) {}
+      if (token == null || token.isEmpty) {
+        throw const HttpException('sign-in required for upload');
+      }
+      final boundary = 'onair-${DateTime.now().microsecondsSinceEpoch}';
+      final head = utf8.encode('--$boundary\r\n'
+          'Content-Disposition: form-data; name="file"; '
+          'filename="voice.m4a"\r\nContent-Type: audio/mp4\r\n\r\n');
+      final tail = utf8.encode('\r\n--$boundary--\r\n');
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 15);
+      try {
+        final req = await client.postUrl(Uri.parse(_uploadUrl));
+        req.followRedirects = false;
+        req.headers
+            .set('content-type', 'multipart/form-data; boundary=$boundary');
+        req.headers.set('authorization', 'Bearer $token');
+        (await appCheckHeaders(_uploadUrl)).forEach(req.headers.set);
+        req.contentLength = head.length + size + tail.length;
+        req.add(head);
+        await req.addStream(file.openRead());
+        req.add(tail);
+        final res = await req.close().timeout(const Duration(seconds: 60));
+        final buf = StringBuffer();
+        var replyBytes = 0;
+        await for (final chunk in res
+            .transform(utf8.decoder)
+            .timeout(const Duration(seconds: 30))) {
+          buf.write(chunk);
+          replyBytes += utf8.encode(chunk).length;
+          if (replyBytes > 65536) {
+            throw const HttpException('upload reply too large');
+          }
+        }
+        if (res.statusCode != 200) {
+          throw HttpException('upload ${res.statusCode}');
+        }
+        final url = '${(jsonDecode(buf.toString()) as Map)['url'] ?? ''}';
+        final uri = Uri.tryParse(url);
+        final host = uri?.host ?? '';
+        if (!url.startsWith('https://') ||
+            uri == null ||
+            uri.userInfo.isNotEmpty ||
+            url.contains(RegExp(r'\s')) ||
+            host != 'res.cloudinary.com' ||
+            url.length > 490) {
+          throw const HttpException('upload url');
+        }
+        _fire('chatSend', {'value': '[voice]$url'});
+      } finally {
+        client.close();
+      }
+    } catch (e) {
+      if (mounted) {
+        final msg = '$e';
+        _showSnack(SnackBar(
+            content: Text(tr(msg.contains('upload 415') ||
+                    msg.contains('upload 404')
+                ? 'Voice upload is not live yet. Try again later.'
+                : msg.contains('sign-in required') ||
+                        msg.contains('upload 401')
+                    ? 'Sign in to send voice messages.'
+                    : 'Voice message failed. Try again.'))));
+      }
+    } finally {
+      await drop();
+      if (mounted) setState(() => uploading = false);
+    }
+  }
+
   void _attach() {
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
       builder: (sheet) => SafeArea(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(
+            leading: const Icon(Icons.mic_none_rounded),
+            title: Text(tr('Voice message')),
+            onTap: () {
+              Navigator.pop(sheet);
+              _sendVoiceNote();
+            },
+          ),
           ListTile(
             leading: const Icon(Icons.photo_library_outlined),
             title: Text(tr('Photo or video')),
@@ -1006,7 +1119,7 @@ class _CommunityState extends State<CommunityScreen> {
   }
 
   /// Picture, GIF, sticker or video link, from the same hosts the old app used.
-  static final _mediaRe = RegExp(r'^\[(img|gif|sticker|vid)\](https://\S+)$');
+  static final _mediaRe = RegExp(r'^\[(img|gif|sticker|vid|voice)\](https://\S+)$');
 
   (String, String)? _media(String text) {
     final m = _mediaRe.firstMatch(text);
@@ -1293,6 +1406,7 @@ class _CommunityState extends State<CommunityScreen> {
   void _gifSheet(String startTab) {
     var tab = startTab; // gif | sticker
     var queryText = '';
+    _gifCtl.clear();
     List<({String preview, String url})>? items;
     var loading = true;
     var routeOff = false;
@@ -1398,9 +1512,20 @@ class _CommunityState extends State<CommunityScreen> {
                     ),
                   Expanded(
                     child: TextField(
+                      controller: _gifCtl,
                       style: TextStyle(color: c.onSurface),
-                      decoration:
-                          InputDecoration(hintText: tr('Search GIPHY')),
+                      decoration: InputDecoration(
+                          hintText: tr('Search GIPHY'),
+                          suffixIcon: VoiceMicButton(
+                              controller: _gifCtl,
+                              mode: VoiceMode.search,
+                              size: 34,
+                              iconSize: 19,
+                              onSearch: (v) {
+                                queryText = v;
+                                debounce?.cancel();
+                                load();
+                              })),
                       onChanged: (v) {
                         queryText = v;
                         debounce?.cancel();
@@ -1507,6 +1632,15 @@ class _CommunityState extends State<CommunityScreen> {
       return Text(text, style: TextStyle(fontSize: 16, color: color));
     }
     final (kind, url) = media;
+    if (kind == 'voice') {
+      // Voice note: play on tap, transcript only when asked
+      // (TinyASR on this phone, cached, original kept).
+      return VoiceNotePlayer(
+        audioUrl: url,
+        cacheId: '${m['id'] ?? url}',
+        color: color,
+      );
+    }
     if (kind == 'vid') {
       return TextButton.icon(
           // _media only trusts direct-media hosts (Cloudinary/Giphy/
@@ -1747,7 +1881,10 @@ class _CommunityState extends State<CommunityScreen> {
                 ),
               ),
               _circle(query == null ? Icons.search : Icons.search_off, tr('Search'),
-                  () => setState(() => query = query == null ? '' : null)),
+                  () => setState(() {
+                        query = query == null ? '' : null;
+                        _chatSearchCtl.clear();
+                      })),
               const SizedBox(width: 6),
               _circle(Icons.people_outline, tr('Members'), _members),
               const SizedBox(width: 6),
@@ -1794,11 +1931,18 @@ class _CommunityState extends State<CommunityScreen> {
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
               child: TextField(
+                  controller: _chatSearchCtl,
                   autofocus: true,
                   style: TextStyle(color: c.onSurface),
                   onChanged: (v) => setState(() => query = v),
-                  decoration:
-                      InputDecoration(hintText: tr('Search in chat'))),
+                  decoration: InputDecoration(
+                      hintText: tr('Search in chat'),
+                      suffixIcon: VoiceMicButton(
+                          controller: _chatSearchCtl,
+                          mode: VoiceMode.search,
+                          size: 34,
+                          iconSize: 19,
+                          onSearch: (v) => setState(() => query = v)))),
             ),
           if (pins.isNotEmpty)
             Padding(
@@ -1911,6 +2055,7 @@ class _CommunityState extends State<CommunityScreen> {
             ),
           ),
         ),
+        VoiceMicButton(controller: input),
         OutlinedButton(
           onPressed: () => _gifSheet('gif'),
           child: const Text('GIF'),

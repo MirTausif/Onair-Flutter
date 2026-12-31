@@ -13,6 +13,7 @@ import 'music_player.dart' show MusicPlayer, showMusicSongMenu,
     MusicHistoryEntry, MusicDownload, musicDownloadsWithState,
     deleteMusicDownload;
 import 'theme.dart' show LiquidGlass;
+import 'voice_input.dart';
 
 /// Music Parts 2–11 (Ruposh 2026-12-31): home rails/boxes,
 /// Search, Playlist/Album, Artist, song … menus, device
@@ -537,13 +538,22 @@ class _MusicSearchState extends State<MusicSearchScreen> {
                   filled: false,
                   contentPadding: const EdgeInsets.symmetric(
                       horizontal: 16, vertical: 13),
-                  suffixIcon: _text.text.isEmpty ? null : IconButton(
-                    icon: const Icon(Icons.close, size: 20),
-                    onPressed: () {
-                      _text.clear();
-                      _onChanged('');
-                    },
-                  ),
+                  suffixIcon: Row(mainAxisSize: MainAxisSize.min, children: [
+                    VoiceMicButton(
+                        controller: _text,
+                        mode: VoiceMode.search,
+                        size: 34,
+                        iconSize: 19,
+                        onSearch: _onChanged),
+                    if (_text.text.isNotEmpty)
+                      IconButton(
+                        icon: const Icon(Icons.close, size: 20),
+                        onPressed: () {
+                          _text.clear();
+                          _onChanged('');
+                        },
+                      ),
+                  ]),
                 ),
               ))),
           ]),
@@ -793,6 +803,7 @@ class MusicCollectionScreen extends StatefulWidget {
 
 class _MusicCollectionState extends State<MusicCollectionScreen> {
   final _scroll = ScrollController();
+  final _filterCtl = TextEditingController();
   MusicDetail? _d;
   String _filter = '';
   bool _loading = true, _more = false, _failed = false, _saved = false;
@@ -806,7 +817,7 @@ class _MusicCollectionState extends State<MusicCollectionScreen> {
   }
 
   @override
-  void dispose() { _scroll.dispose(); super.dispose(); }
+  void dispose() { _scroll.dispose(); _filterCtl.dispose(); super.dispose(); }
 
   void _onScroll() {
     if (!_scroll.hasClients || _more || _d?.continuation == null) return;
@@ -1028,10 +1039,17 @@ class _MusicCollectionState extends State<MusicCollectionScreen> {
   Widget _filterBar(BuildContext context) => Padding(
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 6),
         child: LiquidGlass(radius: 999, blur: 8, child: TextField(
+          controller: _filterCtl,
           onChanged: (v) => setState(() => _filter = v.trim()),
           decoration: InputDecoration(
             hintText: tr('Filter'),
             prefixIcon: const Icon(Icons.search, size: 20),
+            suffixIcon: VoiceMicButton(
+                controller: _filterCtl,
+                mode: VoiceMode.search,
+                size: 34,
+                iconSize: 19,
+                onSearch: (v) => setState(() => _filter = v.trim())),
             border: InputBorder.none,
             filled: false,
             contentPadding: const EdgeInsets.symmetric(
@@ -1730,6 +1748,7 @@ class MusicLibraryScreen extends StatefulWidget {
 }
 
 class _MusicLibraryState extends State<MusicLibraryScreen> {
+  final _filterCtl = TextEditingController();
   String _tab = 'playlists'; // playlists|songs|albums|artists
   String _filter = '';
   bool _az = false; // false = Recently added
@@ -1742,6 +1761,9 @@ class _MusicLibraryState extends State<MusicLibraryScreen> {
 
   @override
   void initState() { super.initState(); _load(); }
+
+  @override
+  void dispose() { _filterCtl.dispose(); super.dispose(); }
 
   Future<void> _load() async {
     final playlists = await loadMusicPlaylists();
@@ -1905,11 +1927,19 @@ class _MusicLibraryState extends State<MusicLibraryScreen> {
           Row(children: [
             Expanded(child: LiquidGlass(radius: 999, blur: 8,
                 child: TextField(
+              controller: _filterCtl,
               onChanged: (v) =>
                   setState(() => _filter = v.trim().toLowerCase()),
               decoration: InputDecoration(
                 hintText: tr('Filter library'),
                 prefixIcon: const Icon(Icons.search, size: 20),
+                suffixIcon: VoiceMicButton(
+                    controller: _filterCtl,
+                    mode: VoiceMode.search,
+                    size: 34,
+                    iconSize: 19,
+                    onSearch: (v) => setState(
+                        () => _filter = v.trim().toLowerCase())),
                 border: InputBorder.none,
                 filled: false,
                 contentPadding: const EdgeInsets.symmetric(
@@ -2057,12 +2087,16 @@ class MusicLocalPlaylistScreen extends StatefulWidget {
 }
 
 class _MusicLocalPlaylistState extends State<MusicLocalPlaylistScreen> {
+  final _filterCtl = TextEditingController();
   MusicLocalPlaylist? _pl;
   String _filter = '';
   bool _loading = true;
 
   @override
   void initState() { super.initState(); _load(); }
+
+  @override
+  void dispose() { _filterCtl.dispose(); super.dispose(); }
 
   Future<void> _load() async {
     final all = await loadMusicPlaylists();
@@ -2179,11 +2213,19 @@ class _MusicLocalPlaylistState extends State<MusicLocalPlaylistScreen> {
                   ]),
                 const SizedBox(height: 12),
                 LiquidGlass(radius: 999, blur: 8, child: TextField(
+                  controller: _filterCtl,
                   onChanged: (v) =>
                       setState(() => _filter = v.trim().toLowerCase()),
                   decoration: InputDecoration(
                     hintText: tr('Filter'),
                     prefixIcon: const Icon(Icons.search, size: 20),
+                    suffixIcon: VoiceMicButton(
+                        controller: _filterCtl,
+                        mode: VoiceMode.search,
+                        size: 34,
+                        iconSize: 19,
+                        onSearch: (v) => setState(
+                            () => _filter = v.trim().toLowerCase())),
                     border: InputBorder.none,
                     filled: false,
                     contentPadding: const EdgeInsets.symmetric(

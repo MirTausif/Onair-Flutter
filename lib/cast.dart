@@ -12,6 +12,7 @@ import 'bridge.dart'
 import 'show.dart' show ShowDetail;
 import 'show_fetch.dart' show ShowCatalogue, ShowItem, showCleanKey, tmdbViaWorker;
 import 'theme.dart';
+import 'voice_input.dart';
 
 /// Cast section — old app nf-cast / nf-person, same to same:
 /// popular grid (person/popular, photo required), search
@@ -581,15 +582,25 @@ class _CastScreenState extends State<CastScreen> {
             isDense: true,
             contentPadding:
                 const EdgeInsets.symmetric(vertical: 10),
-            suffixIcon: _q.text.isEmpty
-                ? null
-                : IconButton(
+            suffixIcon: Row(mainAxisSize: MainAxisSize.min, children: [
+              VoiceMicButton(
+                  controller: _q,
+                  mode: VoiceMode.search,
+                  size: 34,
+                  iconSize: 19,
+                  onSearch: (v) {
+                    _debounce?.cancel();
+                    _load(v);
+                  }),
+              if (_q.text.isNotEmpty)
+                IconButton(
                     icon: const Icon(Icons.close, size: 18),
                     onPressed: () {
                       _debounce?.cancel();
                       _q.clear();
                       _load('');
                     }),
+            ]),
             border: InputBorder.none,
           ),
         ),

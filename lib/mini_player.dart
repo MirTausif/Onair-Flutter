@@ -12,6 +12,7 @@ import 'bridge.dart'
     show adminVerified, browse, getPref, keepScreenOn, miniPlaybackActive, play;
 import 'i18n.dart' show tr;
 import 'show_fetch.dart' show DownloadEntry, addDownload;
+import 'voice_input.dart';
 
 /// One external subtitle track a resolver proved exists (label +
 /// SRT/VTT URL). Carried on the variant so the gear menu can offer
@@ -3003,6 +3004,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
                         fillColor: Colors.white.withValues(alpha: .10),
                         contentPadding: const EdgeInsets.symmetric(
                             horizontal: 16, vertical: 10),
+                        suffixIcon: VoiceMicButton(
+                            controller: input,
+                            mode: VoiceMode.search,
+                            size: 34,
+                            iconSize: 19,
+                            onSearch: (_) => go(false)),
                         border: OutlineInputBorder(
                             borderRadius: BorderRadius.circular(20),
                             borderSide: BorderSide(

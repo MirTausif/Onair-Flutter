@@ -9,6 +9,7 @@ import 'live.dart' show LiveScreen;
 import 'show.dart';
 import 'show_fetch.dart';
 import 'theme.dart';
+import 'voice_input.dart';
 
 const _tiers = <(String, double, Color)>[
   ('GOAT', 10, Color(0xFFFFD54A)),
@@ -38,6 +39,7 @@ class _ShowsState extends State<ShowsScreen> {
   List<Map>? all;
   bool offline = false; // native/Firebase unavailable: local mode
   String query = '';
+  final _voiceCtl = TextEditingController();
   String view = 'list';
   String filter = 'all';
 
@@ -45,6 +47,12 @@ class _ShowsState extends State<ShowsScreen> {
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void dispose() {
+    _voiceCtl.dispose();
+    super.dispose();
   }
 
   int _loadGen = 0;
@@ -282,8 +290,18 @@ class _ShowsState extends State<ShowsScreen> {
                 child: Row(children: [
                   Expanded(
                     child: TextField(
-                      decoration:
-                          InputDecoration(hintText: tr('Search my shows')),
+                      controller: _voiceCtl,
+                      decoration: InputDecoration(
+                          hintText: tr('Search my shows'),
+                          suffixIcon: VoiceMicButton(
+                              controller: _voiceCtl,
+                              mode: VoiceMode.search,
+                              size: 34,
+                              iconSize: 19,
+                              onSearch: (v) => setState(() => query = v
+                                  .trim()
+                                  .toLowerCase()
+                                  .replaceAll(RegExp(r'\s+'), ' ')))),
                       onChanged: (v) => setState(() => query = v
                           .trim()
                           .toLowerCase()

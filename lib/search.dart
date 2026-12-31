@@ -9,6 +9,7 @@ import 'i18n.dart';
 import 'show.dart';
 import 'show_fetch.dart';
 import 'theme.dart' show pushOnce;
+import 'voice_input.dart';
 
 final _adultChannel = RegExp(
     r'xxx|mycam|\bmilf|porn|\badult|18\s*\+|\+\s*18|hentai|erotic|\bsex|\bjav|playboy|brazzers|redlight',
@@ -243,6 +244,10 @@ class _SearchScreenState extends State<SearchScreen> {
             ),
             contentPadding:
                 const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            suffixIcon: VoiceMicButton(
+                controller: input,
+                mode: VoiceMode.search,
+                onSearch: (_) => _search()),
           ),
         ),
         actions: [

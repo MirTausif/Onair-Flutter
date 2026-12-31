@@ -25,6 +25,7 @@ import 'bridge.dart'
         setPref;
 import 'icons.dart';
 import 'theme.dart' show LiquidGlass;
+import 'voice_input.dart';
 
 /// Ai Slop — Perchance photo generator in Onair's own interface
 /// (Ruposh layout 2026-12-26: dark purple glass, prompt card,
@@ -1642,6 +1643,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
                   ),
                 ),
               ),
+              VoiceMicButton(controller: _prompt),
               Material(
                 color: Colors.white,
                 shape: const CircleBorder(),
@@ -1759,12 +1761,13 @@ class _AiSlopScreenState extends State<AiSlopScreen>
                   minLines: 1,
                   maxLines: 3,
                   style: const TextStyle(color: Colors.white),
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     hintText: "What you don't want in the image...",
-                    hintStyle: TextStyle(color: Colors.white38),
+                    hintStyle: const TextStyle(color: Colors.white38),
                     border: InputBorder.none,
                     enabledBorder: InputBorder.none,
                     focusedBorder: InputBorder.none,
+                    suffixIcon: VoiceMicButton(controller: _negative),
                   ),
                 ),
             ]),

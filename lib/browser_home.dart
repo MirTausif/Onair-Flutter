@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'bridge.dart';
 import 'theme.dart';
 import 'youtube.dart';
+import 'voice_input.dart';
 
 const _ch = MethodChannel('onair');
 // Screenshot 47-50 shortcuts. YouTube opens the native screen, not web.
@@ -683,7 +684,14 @@ class _BrowserHomeState extends State<BrowserHome>
           controller: ctl,
           onChanged: (v) => text = v,
           onSubmitted: (v) => Navigator.pop(d, v),
-          decoration: const InputDecoration(hintText: 'Find shortcut…'),
+          decoration: InputDecoration(
+              hintText: 'Find shortcut…',
+              suffixIcon: VoiceMicButton(
+                  controller: ctl,
+                  mode: VoiceMode.search,
+                  size: 34,
+                  iconSize: 19,
+                  onSearch: (v) => text = v)),
         ),
         actions: [
           TextButton(
@@ -937,7 +945,7 @@ class _BrowserHomeState extends State<BrowserHome>
   }
 
   Widget _field(TextEditingController c, String hint,
-          {bool mic = false, ValueChanged<String>? onSubmit}) =>
+          {ValueChanged<String>? onSubmit}) =>
       Glass(
         radius: 30,
         padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -949,15 +957,14 @@ class _BrowserHomeState extends State<BrowserHome>
           decoration: InputDecoration(
               hintText: hint,
               icon: const Icon(Icons.search, size: 20),
-              // Voice search (old mic): BrowserActivity opens the
-              // phone's speech screen and searches what was said.
-              suffixIcon: mic
-                  ? IconButton(
-                      icon: const Icon(Icons.mic, size: 20),
-                      tooltip: 'Voice search',
-                      onPressed: () => browse('onair://voice'),
-                    )
-                  : null,
+              // Voice search: TinyASR on-device dictation fills the
+              // field, then the same submit path as typing runs.
+              suffixIcon: VoiceMicButton(
+                  controller: c,
+                  mode: VoiceMode.search,
+                  size: 34,
+                  iconSize: 19,
+                  onSearch: (v) => (onSubmit ?? _go)(v)),
               border: InputBorder.none),
         ),
       );
@@ -1116,7 +1123,7 @@ class _BrowserHomeState extends State<BrowserHome>
                       child: Column(children: [
                         SizedBox(height: 220, width: double.infinity, child: CustomPaint(painter: _Orb())),
                         _field(smart, 'Smart search',
-                            mic: true, onSubmit: _smartGo),
+                            onSubmit: _smartGo),
                       ]),
                     ),
                   ]),
@@ -1988,10 +1995,18 @@ class _SmartSearchState extends State<_SmartSearch> {
                   onSubmitted: (v) {
                     if (v.trim().isNotEmpty) _run(v.trim(), 1);
                   },
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                       hintText: 'Smart search',
-                      icon: Icon(Icons.search, size: 20),
-                      border: InputBorder.none),
+                      icon: const Icon(Icons.search, size: 20),
+                      border: InputBorder.none,
+                      suffixIcon: VoiceMicButton(
+                          controller: ctl,
+                          mode: VoiceMode.search,
+                          size: 34,
+                          iconSize: 19,
+                          onSearch: (v) {
+                            if (v.trim().isNotEmpty) _run(v.trim(), 1);
+                          })),
                 ),
               ),
             ),

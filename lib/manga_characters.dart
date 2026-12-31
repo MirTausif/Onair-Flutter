@@ -16,6 +16,7 @@ import 'i18n.dart' show language;
 import 'adult_fetch.dart' show workerTranslateBangla;
 import 'anime_characters.dart';
 import 'theme.dart' show gridCols, pushOnce;
+import 'voice_input.dart';
 
 String _ct(String en, String bn, String ja) =>
     language.value == 'bn' ? bn : language.value == 'ja' ? ja : en;
@@ -566,6 +567,12 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
                 hintText: _ct('Search characters — Luffy, Gojo, Mikasa…', 'Character খোঁজো — Luffy, Gojo, Mikasa…', 'キャラクター検索 — Luffy, Gojo, Mikasa…'),
                 hintStyle: const TextStyle(color: _cMuted),
                 prefixIcon: const Icon(Icons.search, color: _cMuted),
+                suffixIcon: VoiceMicButton(
+                    controller: _box,
+                    mode: VoiceMode.search,
+                    size: 34,
+                    iconSize: 19,
+                    onSearch: _onQuery),
                 filled: true,
                 fillColor: _cCard,
                 border: OutlineInputBorder(

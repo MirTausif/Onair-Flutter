@@ -9,6 +9,7 @@ import 'bridge.dart';
 import 'data.dart';
 import 'theme.dart';
 import 'i18n.dart' show tr;
+import 'voice_input.dart';
 
 /// Channel name key -> programmes as [start, stop, title].
 final guide = ValueNotifier<Map<String, List>>({});
@@ -237,6 +238,7 @@ class EpgGuideScreen extends StatefulWidget {
 
 class _EpgGuideState extends State<EpgGuideScreen> {
   String find = '';
+  final _voiceCtl = TextEditingController();
   // Base list (has-guide + gate) cached per library/guide/gate:
   // every keystroke and every library/guide rebuild re-scanned
   // ~16k channels with name-key + lowercase + adult regex. The
@@ -255,6 +257,7 @@ class _EpgGuideState extends State<EpgGuideScreen> {
   @override
   void dispose() {
     _tick?.cancel();
+    _voiceCtl.dispose();
     super.dispose();
   }
 
@@ -310,10 +313,18 @@ class _EpgGuideState extends State<EpgGuideScreen> {
               Padding(
                 padding: const EdgeInsets.all(14),
                 child: TextField(
-                  decoration: const InputDecoration(
+                  controller: _voiceCtl,
+                  decoration: InputDecoration(
                     hintText: 'Search channel',
-                    prefixIcon: Icon(Icons.search),
+                    prefixIcon: const Icon(Icons.search),
                     isDense: true,
+                    suffixIcon: VoiceMicButton(
+                        controller: _voiceCtl,
+                        mode: VoiceMode.search,
+                        size: 34,
+                        iconSize: 19,
+                        onSearch: (v) => setState(
+                            () => find = v.trim().toLowerCase())),
                   ),
                   onChanged: (v) =>
                       setState(() => find = v.trim().toLowerCase()),

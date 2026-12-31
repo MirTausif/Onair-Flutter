@@ -6,6 +6,7 @@ import 'package:flutter/services.dart' show StandardMessageCodec;
 import 'bridge.dart' show browse, keepScreenOn, play;
 import 'i18n.dart' show tr;
 import 'show.dart' show getJson;
+import 'voice_input.dart';
 
 /// Sports, rebuilt from scratch (Ruposh 2026-12-28): the old
 /// "Onair Live Sports" UI is gone. Everything comes live from the
@@ -567,15 +568,22 @@ class _SportsScreenState extends State<SportsScreen> {
                   hintText: tr('Search'),
                   hintStyle: const TextStyle(color: Colors.white54),
                   prefixIcon: const Icon(Icons.search, color: Colors.white70, size: 20),
-                  suffixIcon: _q.isEmpty
-                      ? null
-                      : IconButton(
+                  suffixIcon: Row(mainAxisSize: MainAxisSize.min, children: [
+                    VoiceMicButton(
+                        controller: _searchCtl,
+                        mode: VoiceMode.search,
+                        size: 34,
+                        iconSize: 19,
+                        onSearch: (v) => setState(() => _q = v)),
+                    if (_q.isNotEmpty)
+                      IconButton(
                           icon: const Icon(Icons.close, color: Colors.white70, size: 20),
                           onPressed: () => setState(() {
                             _q = '';
                             _searchCtl.clear();
                           }),
                         ),
+                  ]),
                   filled: true, fillColor: const Color(0xFF161616),
                   contentPadding: EdgeInsets.zero,
                   border: OutlineInputBorder(borderRadius: BorderRadius.circular(22), borderSide: const BorderSide(color: Color(0xFF333333))),

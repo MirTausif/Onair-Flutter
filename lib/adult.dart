@@ -46,6 +46,7 @@ import 'theme.dart'
         fontGrow,
         gridCols,
         pushOnce, showGlassDialog;
+import 'voice_input.dart';
 
 /// Main Settings builder for the JAV hub gear (old jvsetGo exited
 /// the hub overlays to the main Settings tab and back restored the
@@ -5390,6 +5391,35 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                     suffixIcon: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
+                        VoiceMicButton(
+                            controller: _search,
+                            mode: VoiceMode.search,
+                            size: 36,
+                            iconSize: 19,
+                            contextHint:
+                                'JAV actress studio code',
+                            onSearch: (String v) {
+                              _searchWasEmpty = v.isEmpty;
+                              _debounce?.cancel();
+                              _liveGen++;
+                              _liveRunning = false;
+                              setState(() {
+                                _catNames = <String>[];
+                                _catAliases = <String>[];
+                                _catSel = 'All';
+                                _query = v.trim();
+                                _liveBusy = _query.isNotEmpty;
+                                _liveDone = false;
+                                _verify = <AdultSite>[];
+                                _verifyOpened.clear();
+                                _resetHub();
+                              });
+                              if (_query.isNotEmpty) {
+                                _runLive();
+                              } else {
+                                _runBrowseLive(refresh: true);
+                              }
+                            }),
                         if (_search.text.isNotEmpty)
                           IconButton(
                             tooltip: 'Clear',
@@ -6215,15 +6245,22 @@ class _JavCategoriesState extends State<_JavCategoriesScreen> {
                 hintText: tr('Search categories'),
                 hintStyle: const TextStyle(color: Colors.white54),
                 prefixIcon: const Icon(Icons.search, color: Colors.white70),
-                suffixIcon: _q.text.isEmpty
-                    ? null
-                    : IconButton(
-                        icon: const Icon(Icons.close, color: Colors.white70),
-                        onPressed: () {
-                          _q.clear();
-                          _filter('');
-                        },
-                      ),
+                suffixIcon: Row(mainAxisSize: MainAxisSize.min, children: [
+                  VoiceMicButton(
+                      controller: _q,
+                      mode: VoiceMode.search,
+                      size: 34,
+                      iconSize: 19,
+                      onSearch: _filter),
+                  if (_q.text.isNotEmpty)
+                    IconButton(
+                      icon: const Icon(Icons.close, color: Colors.white70),
+                      onPressed: () {
+                        _q.clear();
+                        _filter('');
+                      },
+                    ),
+                ]),
                 filled: true,
                 fillColor: const Color(0xFF1E0A2A),
                 border: OutlineInputBorder(
@@ -7472,6 +7509,12 @@ class _AdultHubState extends State<AdultHubScreen>
                       onSubmitted: (_) => _search(),
                     ),
                   ),
+                  VoiceMicButton(
+                      controller: _box,
+                      mode: VoiceMode.search,
+                      size: 36,
+                      iconSize: 19,
+                      onSearch: (_) => _search()),
                   if (_box.text.isNotEmpty)
                     IconButton(
                       tooltip: tr('Clear'),
@@ -8692,6 +8735,15 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
                             },
                           ),
                         ),
+                        VoiceMicButton(
+                            controller: _box,
+                            mode: VoiceMode.search,
+                            size: 34,
+                            iconSize: 19,
+                            onSearch: (String v) {
+                              _queryOverride = v.trim();
+                              _load();
+                            }),
                         if (_box.text.isNotEmpty)
                           IconButton(
                             tooltip: tr('Clear'),
@@ -11069,6 +11121,16 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                                   _searchFocus.unfocus(),
                             ),
                           ),
+                          VoiceMicButton(
+                              controller: _searchCtl,
+                              mode: VoiceMode.search,
+                              size: 34,
+                              iconSize: 19,
+                              onSearch: (String v) {
+                                _q = v;
+                                _searchFocus.unfocus();
+                                _load();
+                              }),
                           if (_q.isNotEmpty)
                             pillButton('Clear search', Icons.close, () {
                               _searchCtl.clear();
@@ -14887,6 +14949,7 @@ class JavStudiosScreen extends StatefulWidget {
 
 class _JavStudiosState extends State<JavStudiosScreen> with _GateLoad {
   String _q = '';
+  final TextEditingController _voiceCtl = TextEditingController();
   final ScrollController _gridScroll = ScrollController();
   final ValueNotifier<double> _collapse = ValueNotifier<double>(0);
 
@@ -14914,6 +14977,7 @@ class _JavStudiosState extends State<JavStudiosScreen> with _GateLoad {
     _gridScroll.removeListener(_onScroll);
     _gridScroll.dispose();
     _collapse.dispose();
+    _voiceCtl.dispose();
     super.dispose();
   }
 
@@ -14966,11 +15030,19 @@ class _JavStudiosState extends State<JavStudiosScreen> with _GateLoad {
               title: 'Studios (${cat.javStudios.length})',
               field: (double t) => TextField(
                 key: const ValueKey<String>('jav-studio-search'),
+                controller: _voiceCtl,
                 style: TextStyle(fontSize: ui.lerpDouble(16, 14, t)),
                 decoration: InputDecoration(
                   hintText: 'Search studios…',
                   prefixIcon: Icon(Icons.search,
                       size: ui.lerpDouble(24, 20, t)),
+                  suffixIcon: VoiceMicButton(
+                      controller: _voiceCtl,
+                      mode: VoiceMode.search,
+                      size: 34,
+                      iconSize: 19,
+                      onSearch: (String v) =>
+                          setState(() => _q = v)),
                   border: InputBorder.none,
                   isDense: true,
                   contentPadding:
@@ -15477,6 +15549,21 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
               suffixIcon: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
+                    VoiceMicButton(
+                        controller: _box,
+                        mode: VoiceMode.search,
+                        size: 34,
+                        iconSize: 19,
+                        onSearch: (String v) {
+                          setState(() {
+                            _q = v;
+                            _searchGen++;
+                            _busy = false;
+                            _searched = false;
+                            _western = <JavItem>[];
+                          });
+                          _studioSearch();
+                        }),
                     if (_q.isNotEmpty)
                       IconButton(
                         tooltip: 'Clear',
@@ -16018,6 +16105,13 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
             prefixIcon: Icon(Icons.search,
                 color: Colors.white70,
                 size: ui.lerpDouble(24, 20, t)),
+            suffixIcon: VoiceMicButton(
+                controller: _searchCtl,
+                mode: VoiceMode.search,
+                size: 34,
+                iconSize: 19,
+                onSearch: (String v) =>
+                    setState(() => _q = v.trim().toLowerCase())),
             border: InputBorder.none,
             isDense: true,
             contentPadding:
@@ -20446,7 +20540,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                           ),
                         ),
                       ),
-                      const SizedBox(width: 8),
+                      VoiceMicButton(controller: tc),
                       FilledButton(
                         style: FilledButton.styleFrom(
                             backgroundColor: _red,
@@ -22151,6 +22245,13 @@ class _JavShortsSearchState extends State<JavShortsSearchScreen>
                   hintText: 'Search shorts, actress, code…',
                   hintStyle: const TextStyle(color: Color(0xFF9A9A9A)),
                   prefixIcon: const Icon(Icons.search, color: Colors.white70),
+                  suffixIcon: VoiceMicButton(
+                      controller: _box,
+                      mode: VoiceMode.search,
+                      size: 34,
+                      iconSize: 19,
+                      contextHint: 'JAV actress code',
+                      onSearch: _onQuery),
                   filled: true,
                   fillColor: const Color(0xFF1E1E1E),
                   contentPadding:
@@ -23531,9 +23632,14 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
                 hintText: _uiText('Ask in English…', 'বাংলায় জিজ্ঞেস করো…',
                     '日本語で聞いて…'),
                 border: const OutlineInputBorder(),
-                suffixIcon: IconButton(
-                    icon: const Icon(Icons.send),
-                    onPressed: () => _send(_box.text)),
+                suffixIcon: Row(mainAxisSize: MainAxisSize.min, children: [
+                  VoiceMicButton(
+                      controller: _box,
+                      contextHint: 'JAV actress studio code'),
+                  IconButton(
+                      icon: const Icon(Icons.send),
+                      onPressed: () => _send(_box.text)),
+                ]),
               ),
               onSubmitted: _send,
             ),
@@ -24138,6 +24244,12 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
                 suffixIcon: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
+                      VoiceMicButton(
+                          controller: _box,
+                          mode: VoiceMode.search,
+                          size: 34,
+                          iconSize: 19,
+                          onSearch: (_) => _search()),
                       if (_box.text.isNotEmpty)
                         IconButton(
                           tooltip: 'Clear',
@@ -24994,6 +25106,12 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                                   onSubmitted: _submitSearch,
                                 ),
                               ),
+                              VoiceMicButton(
+                                  controller: _box,
+                                  mode: VoiceMode.search,
+                                  size: 34,
+                                  iconSize: 19,
+                                  onSearch: _submitSearch),
                               Stack(
                                 clipBehavior: Clip.none,
                                 children: <Widget>[
@@ -25293,6 +25411,12 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
               decoration: InputDecoration(
                 hintText: 'Search ${widget.title}…',
                 prefixIcon: const Icon(Icons.search),
+                suffixIcon: VoiceMicButton(
+                    controller: _box,
+                    mode: VoiceMode.search,
+                    size: 34,
+                    iconSize: 19,
+                    onSearch: _submitSearch),
                 border: const OutlineInputBorder(),
               ),
               onSubmitted: _submitSearch,
@@ -25784,6 +25908,12 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
               decoration: InputDecoration(
                 hintText: 'Search ${widget.title}…',
                 prefixIcon: const Icon(Icons.search),
+                suffixIcon: VoiceMicButton(
+                    controller: _box,
+                    mode: VoiceMode.search,
+                    size: 34,
+                    iconSize: 19,
+                    onSearch: _search),
                 border: const OutlineInputBorder(),
               ),
               onSubmitted: _search,
@@ -29920,6 +30050,15 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                   decoration: InputDecoration(
                     hintText: 'Search ${_all.length} profiles…',
                     prefixIcon: const Icon(Icons.search),
+                    suffixIcon: VoiceMicButton(
+                        controller: _searchCtl,
+                        mode: VoiceMode.search,
+                        size: 34,
+                        iconSize: 19,
+                        onSearch: (String v) {
+                          setState(() => _q = v);
+                          _queueSrvSearch(v);
+                        }),
                     border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(24)),
                     isDense: true,
@@ -32963,6 +33102,7 @@ class _ExCommentsState extends State<_ExCommentsSheet> {
                       ),
                     ),
                   ),
+                  VoiceMicButton(controller: _ctl),
                   IconButton(
                     icon: const Icon(Icons.send),
                     onPressed: _post,
@@ -34030,6 +34170,7 @@ class _ExChatState extends State<_ExChatSheet> {
                       ),
                     ),
                   ),
+                  VoiceMicButton(controller: _ctl),
                   IconButton(
                       icon: const Icon(Icons.send), onPressed: _send),
                 ],
@@ -35273,7 +35414,15 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
         content: TextField(
           controller: box,
           autofocus: true,
-          decoration: const InputDecoration(hintText: 'Search…'),
+          decoration: InputDecoration(
+              hintText: 'Search…',
+              suffixIcon: VoiceMicButton(
+                  controller: box,
+                  mode: VoiceMode.search,
+                  size: 34,
+                  iconSize: 19,
+                  onSearch: (String v) =>
+                      Navigator.pop(c, v.trim()))),
           onSubmitted: (String v) => Navigator.pop(c, v.trim()),
         ),
         actions: <Widget>[

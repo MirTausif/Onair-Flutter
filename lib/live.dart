@@ -37,6 +37,7 @@ import 'adult_fetch.dart'
         resolveJavAirEntry,
         resolveServers,
         setLearnedDurationsJson;
+import 'voice_input.dart';
 
 final gridLayout = ValueNotifier(true);
 final dataSaver = ValueNotifier(false);
@@ -246,6 +247,7 @@ class LiveScreen extends StatefulWidget {
 
 class _LiveScreenState extends State<LiveScreen> {
   final search = TextEditingController();
+  final _filterSearch = TextEditingController();
   String _q = '';
   bool showCategories = false, favOnly = false;
   bool ok18 = false, onairTv = false;
@@ -376,6 +378,7 @@ class _LiveScreenState extends State<LiveScreen> {
     _debounce?.cancel();
     _epgTick?.cancel();
     search.dispose();
+    _filterSearch.dispose();
     super.dispose();
   }
 
@@ -531,6 +534,22 @@ class _LiveScreenState extends State<LiveScreen> {
                                     hintText: 'Search channels',
                                     prefixIcon: const Icon(Icons.search),
                                     isDense: true,
+                                    suffixIcon: VoiceMicButton(
+                                        controller: search,
+                                        mode: VoiceMode.search,
+                                        size: 34,
+                                        iconSize: 19,
+                                        onSearch: (v) {
+                                          _debounce?.cancel();
+                                          final next =
+                                              v.trim().toLowerCase();
+                                          if (mounted && next != _q) {
+                                            setState(() {
+                                              _q = next;
+                                              showCategories = false;
+                                            });
+                                          }
+                                        }),
                                   ),
                                 ),
                               ),
@@ -725,12 +744,12 @@ class _LiveScreenState extends State<LiveScreen> {
               ListTile(
                 title: const Text('Country'),
                 trailing: Text(co == null ? 'All' : countryName(co!)),
-                onTap: () => set(() { page = 1; find = ''; }),
+                onTap: () => set(() { page = 1; find = ''; _filterSearch.clear(); }),
               ),
               ListTile(
                 title: const Text('Language'),
                 trailing: Text(la ?? 'All'),
-                onTap: () => set(() { page = 2; find = ''; }),
+                onTap: () => set(() { page = 2; find = ''; _filterSearch.clear(); }),
               ),
               showPill(),
             ]),
@@ -754,8 +773,17 @@ class _LiveScreenState extends State<LiveScreen> {
             ]),
             const SizedBox(height: 8),
             TextField(
+              controller: _filterSearch,
               decoration: InputDecoration(
-                  hintText: isCountry ? 'Search country' : 'Search language', isDense: true),
+                  hintText: isCountry ? 'Search country' : 'Search language',
+                  isDense: true,
+                  suffixIcon: VoiceMicButton(
+                      controller: _filterSearch,
+                      mode: VoiceMode.search,
+                      size: 34,
+                      iconSize: 19,
+                      onSearch: (v) =>
+                          set(() => find = v.trim().toLowerCase()))),
               onChanged: (v) => set(() => find = v.trim().toLowerCase()),
             ),
             Expanded(

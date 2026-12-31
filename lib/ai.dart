@@ -9,6 +9,7 @@ import 'i18n.dart';
 import 'show.dart';
 import 'show_fetch.dart';
 import 'theme.dart' show PosterSemantics, fontGrow, pushOnce;
+import 'voice_input.dart';
 
 /// Show AI (part 28): answers come from the owner's Worker
 /// (kShowWorkerBase in show_fetch.dart). No API key is asked for, stored,
@@ -510,9 +511,14 @@ class _AiState extends State<AiScreen> {
                     hintText: 'Ask about movies, series, anime…',
                     border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(999)),
-                    suffixIcon: IconButton.filled(
-                        icon: const Icon(Icons.arrow_upward),
-                        onPressed: _send)),
+                    suffixIcon: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          VoiceMicButton(controller: box),
+                          IconButton.filled(
+                              icon: const Icon(Icons.arrow_upward),
+                              onPressed: _send),
+                        ])),
               ),
             ),
           ]),

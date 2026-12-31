@@ -7,6 +7,7 @@ import 'package:flutter/services.dart' show MethodChannel;
 import 'bridge.dart';
 import 'theme.dart';
 import 'i18n.dart' show tr;
+import 'voice_input.dart';
 
 /// YouTube without any API key in the app.
 ///
@@ -1976,10 +1977,23 @@ class _YouTubeState extends State<YouTubeScreen> {
         TextField(
           controller: searchBox,
           textInputAction: TextInputAction.search,
-          decoration: const InputDecoration(
+          decoration: InputDecoration(
             hintText: 'Search YouTube',
-            prefixIcon: Icon(Icons.search),
+            prefixIcon: const Icon(Icons.search),
             isDense: true,
+            suffixIcon: VoiceMicButton(
+                controller: searchBox,
+                mode: VoiceMode.search,
+                size: 34,
+                iconSize: 19,
+                onSearch: (v) {
+                  find = v.trim();
+                  if (find.isNotEmpty && (tab == 'Subs' || tab == 'You')) {
+                    tab = 'Home';
+                    chip = 'All';
+                  }
+                  _load();
+                }),
           ),
           onSubmitted: (v) {
             find = v.trim();

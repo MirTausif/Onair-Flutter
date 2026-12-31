@@ -15,6 +15,7 @@ import 'playlists.dart';
 import 'scanner.dart';
 import 'subtitle_settings.dart';
 import 'theme.dart';
+import 'voice_input.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
@@ -1070,6 +1071,10 @@ class _SettingsState extends State<SettingsScreen> {
             ),
             _subHead(tr('Program guide (EPG)')),
             const EpgSettings(),
+          ]),
+      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            _head(tr('Voice input')),
+            const VoicePacksSettings(),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _head(tr('Appearance and data')),
