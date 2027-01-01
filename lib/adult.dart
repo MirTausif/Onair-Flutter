@@ -20,7 +20,7 @@ import 'dart:typed_data' show ByteData, BytesBuilder, Uint8List;
 import 'package:flutter/foundation.dart' show compute, kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart'
-    show RenderBox, RenderSliverMultiBoxAdaptor, SliverConstraints, SliverGeometry, SliverMultiBoxAdaptorParentData;
+    show RenderBox, RenderSliverMultiBoxAdaptor, ScrollDirection, SliverConstraints, SliverGeometry, SliverMultiBoxAdaptorParentData;
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -2602,8 +2602,14 @@ class _ChainImageState extends State<_ChainImage> {
       return widget.placeholder(context, true);
     }
     if (_mkBytes != null) {
-      return Image.memory(
-        _mkBytes!,
+      return Image(
+        // ResizeImage+fit, not cacheWidth/cacheHeight: giving
+        // both cache dims decodes exact-size and squashes the
+        // poster into the box (dummy recheck 2027-01-02).
+        image: ResizeImage(MemoryImage(_mkBytes!),
+            width: widget.cacheWidth,
+            height: widget.cacheWidth * 3,
+            policy: ResizeImagePolicy.fit),
         fit: widget.fit,
         alignment: widget.alignment,
         filterQuality: widget.filterQuality ??
@@ -2613,7 +2619,11 @@ class _ChainImageState extends State<_ChainImage> {
         width: double.infinity,
         height: widget.naturalHeight ? null : double.infinity,
         gaplessPlayback: true,
-        cacheWidth: widget.cacheWidth,
+        // Height cap in the ResizeImage above (black-screen bug
+        // 2027-01-02): width-only decode left a tall-strip poster
+        // an unbounded bitmap (360 x several thousand px) in the
+        // image cache. 3x the width still covers every clamped
+        // card ratio (<=1.82x) and normal portrait photos.
         errorBuilder: (BuildContext c, Object e, StackTrace? st) {
           // Magic bytes passed but decode failed: evict and
           // release the normal chain instead of a placeholder
@@ -2646,6 +2656,13 @@ class _ChainImageState extends State<_ChainImage> {
             ],
             hedge: widget.hedge),
         width: widget.cacheWidth,
+        // Same height cap as the memory path above: a width-only
+        // ResizeImage decodes a tall poster at full strip height.
+        // policy fit is REQUIRED: the default exact policy would
+        // squash every poster into the 1:3 box instead of
+        // bounding it (dummy recheck 2027-01-02).
+        height: widget.cacheWidth * 3,
+        policy: ResizeImagePolicy.fit,
       ),
       fit: widget.fit,
       alignment: widget.alignment,
@@ -3370,20 +3387,36 @@ class _JavCardState extends State<JavCard> {
   // ?w=300&h=450): seed the box ratio from that evidence so a
   // portrait poster opens tall at once instead of growing from
   // 16:9 after decode. Decoded size still wins when it lands.
+  // Memoised (black-screen bug 2027-01-02): the masonry
+  // performLayout estimates EVERY item in the list on every
+  // layout pass, and this used to build a fresh RegExp + parse
+  // the Uri for poster AND posterAlt of every never-built card,
+  // every scroll frame. As infinite scroll grew the list that
+  // alone saturated the UI thread. URL -> aspect never changes.
+  static final RegExp _urlAspectRe =
+      RegExp(r'(?:^|[/_-])(\d{2,4})x(\d{2,4})(?:[/_.-]|$)');
+  static final Map<String, double?> _urlAspectCache =
+      <String, double?>{};
+
   static double? _urlAspect(String url) {
-    final RegExpMatch? m =
-        RegExp(r'(?:^|[/_-])(\d{2,4})x(\d{2,4})(?:[/_.-]|$)')
-            .firstMatch(url);
+    if (url.isEmpty) return null;
+    if (_urlAspectCache.containsKey(url)) return _urlAspectCache[url];
+    double? out;
+    final RegExpMatch? m = _urlAspectRe.firstMatch(url);
     if (m != null) {
       final double w = double.parse(m.group(1)!);
       final double h = double.parse(m.group(2)!);
-      if (w > 0 && h > 0) return w / h;
+      if (w > 0 && h > 0) out = w / h;
     }
-    final Uri? u = Uri.tryParse(url);
-    final double? w = double.tryParse(u?.queryParameters['w'] ?? '');
-    final double? h = double.tryParse(u?.queryParameters['h'] ?? '');
-    if (w != null && h != null && w > 0 && h > 0) return w / h;
-    return null;
+    if (out == null) {
+      final Uri? u = Uri.tryParse(url);
+      final double? w = double.tryParse(u?.queryParameters['w'] ?? '');
+      final double? h = double.tryParse(u?.queryParameters['h'] ?? '');
+      if (w != null && h != null && w > 0 && h > 0) out = w / h;
+    }
+    if (_urlAspectCache.length > 4000) _urlAspectCache.clear();
+    _urlAspectCache[url] = out;
+    return out;
   }
 
   double? _seedAspect() =>
@@ -3709,7 +3742,21 @@ class _RestoreScroll {
   final ScrollController controller;
 
   void _save() {
-    if (controller.hasClients) _offsets[key] = controller.offset;
+    if (!controller.hasClients) return;
+    final double off = controller.offset;
+    // Black-screen bug 2027-01-02: a transient extent collapse
+    // (grid remount / estimate shrink) clamped the position to
+    // 0 with no user gesture, and saving that 0 destroyed the
+    // restore point — the screen then stayed at the top. Only a
+    // real user scroll (direction != idle) may save a near-top
+    // offset over a deep saved one; jumpTop() writes 0 itself.
+    if (off < 1 &&
+        (_offsets[key] ?? 0) > 1 &&
+        controller.position.userScrollDirection ==
+            ScrollDirection.idle) {
+      return;
+    }
+    _offsets[key] = off;
   }
 
   /// Prefetch trigger (62 batch late): ~9 rows before the end,
@@ -3851,14 +3898,32 @@ Widget _grid(BuildContext context, List<JavItem> items,
 Widget _masonrySliver(List<JavItem> shown,
     {bool portrait = false, bool loadingMore = false}) {
   final int total = shown.length + (loadingMore ? 2 : 0);
+  // Portrait/wide in the key: the same card's laid-out height
+  // differs by mode, so its cached height must never cross over.
+  String itemKey(int i) => i < shown.length
+      ? '${portrait ? 'p' : 'w'}:${shown[i].code}|${shown[i].url}'
+      : 'more:$i';
+  // Key -> index for findChildIndexCallback, built once per
+  // shown list (first occurrence wins for a duplicate card).
+  final Map<String, int> indexByKey = <String, int>{};
+  for (int i = 0; i < shown.length; i++) {
+    indexByKey.putIfAbsent(itemKey(i), () => i);
+  }
   return _MasonrySliver(
-    // Height cache is per-index: a new list (filter/search)
-    // must not inherit it; infinite append keeps the first
-    // item, so scroll/heights survive loading more.
-    key: ValueKey<String>(
-        shown.isEmpty ? 'masonry-empty' : shown.first.url),
+    // STABLE identity (black-screen bug 2027-01-02, Ruposh:
+    // "Scroll korle shob gayeb hoye jacche"): the key used to be
+    // shown.first.url, but live merge PREPENDS fresh cards and
+    // _sortHubItems reorders after every batch, so the first
+    // item changed mid-scroll and the whole sliver element +
+    // render object (height cache, every visible card, every
+    // poster) was discarded and remounted — placeholders
+    // reloading, extent collapse, jump to top. Heights are now
+    // cached per item key (below), so a new list/filter cannot
+    // inherit wrong heights and the sliver never remounts.
+    key: const ValueKey<String>('masonry'),
     estimatedHeight: (int i, double w) =>
         _estCardHeight(i < shown.length ? shown[i] : null, portrait) * w,
+    itemKeyAt: itemKey,
     delegate: SliverChildBuilderDelegate(
       (BuildContext context, int i) {
         if (i >= shown.length) {
@@ -3866,12 +3931,18 @@ Widget _masonrySliver(List<JavItem> shown,
         }
         _prefetchGridPosters(shown, i);
         return RepaintBoundary(
-            key: ValueKey<String>('${shown[i].code}|${shown[i].url}'),
+            key: ValueKey<String>(itemKey(i)),
             child: JavCard(item: shown[i], wide: true, portrait: portrait));
       },
       childCount: total,
       addRepaintBoundaries: false,
       addAutomaticKeepAlives: false,
+      // Without this, keyed children cannot be matched across an
+      // index shift (live prepend / badge re-sort): the framework
+      // remounted every shifted card instead of moving its
+      // element, dropping its poster frame mid-scroll.
+      findChildIndexCallback: (Key key) =>
+          key is ValueKey<String> ? indexByKey[key.value] : null,
     ),
   );
 }
@@ -3905,10 +3976,17 @@ class _MasonrySliver extends SliverMultiBoxAdaptorWidget {
     super.key,
     required super.delegate,
     required this.estimatedHeight,
+    required this.itemKeyAt,
   });
   final double crossAxisSpacing = 6;
   final double mainAxisSpacing = 4;
   final double Function(int index, double columnWidth) estimatedHeight;
+  // Stable per-item key (code|url): laid-out heights are cached
+  // under this, never under the index, so a live prepend /
+  // badge re-sort / filter change cannot hand one card another
+  // card's height (the old per-index cache forced the
+  // first-item key that remounted the whole grid mid-scroll).
+  final String Function(int index) itemKeyAt;
   @override
   __RenderMasonrySliver createRenderObject(BuildContext context) =>
       __RenderMasonrySliver(
@@ -3916,6 +3994,7 @@ class _MasonrySliver extends SliverMultiBoxAdaptorWidget {
         crossAxisSpacing: crossAxisSpacing,
         mainAxisSpacing: mainAxisSpacing,
         estimatedHeight: estimatedHeight,
+        itemKeyAt: itemKeyAt,
       );
   @override
   void updateRenderObject(
@@ -3923,7 +4002,8 @@ class _MasonrySliver extends SliverMultiBoxAdaptorWidget {
     renderObject
       ..crossAxisSpacing = crossAxisSpacing
       ..mainAxisSpacing = mainAxisSpacing
-      ..estimatedHeight = estimatedHeight;
+      ..estimatedHeight = estimatedHeight
+      ..itemKeyAt = itemKeyAt;
   }
 }
 
@@ -3933,6 +4013,7 @@ class __RenderMasonrySliver extends RenderSliverMultiBoxAdaptor {
     required double crossAxisSpacing,
     required double mainAxisSpacing,
     required this.estimatedHeight,
+    required this.itemKeyAt,
   })  : _crossAxisSpacing = crossAxisSpacing,
         _mainAxisSpacing = mainAxisSpacing;
   double _crossAxisSpacing;
@@ -3952,8 +4033,10 @@ class __RenderMasonrySliver extends RenderSliverMultiBoxAdaptor {
   }
 
   double Function(int index, double columnWidth) estimatedHeight;
+  String Function(int index) itemKeyAt;
 
-  final Map<int, double> _heights = <int, double>{};
+  // Per item key, not per index (see _MasonrySliver.itemKeyAt).
+  final Map<String, double> _heights = <String, double>{};
   final Map<int, double> _crossOffsets = <int, double>{};
   double _lastColumnWidth = 0;
 
@@ -3993,6 +4076,14 @@ class __RenderMasonrySliver extends RenderSliverMultiBoxAdaptor {
       geometry = SliverGeometry.zero;
       return;
     }
+    // Bound the per-key height cache across filter/search list
+    // swaps: only when it has clearly outgrown the live list.
+    if (_heights.length > count * 2 + 512 && _heights.length > 1024) {
+      final Set<String> live = <String>{
+        for (int i = 0; i < count; i++) itemKeyAt(i),
+      };
+      _heights.removeWhere((String k, double v) => !live.contains(k));
+    }
     final double startBound = c.scrollOffset + c.cacheOrigin;
     final double endBound =
         c.scrollOffset + c.remainingCacheExtent;
@@ -4009,7 +4100,7 @@ class __RenderMasonrySliver extends RenderSliverMultiBoxAdaptor {
       cols[i] = col;
       tops[i] = ends[col];
       final double h =
-          _heights[i] ?? estimatedHeight(i, columnWidth);
+          _heights[itemKeyAt(i)] ?? estimatedHeight(i, columnWidth);
       ends[col] = tops[i] + h + _mainAxisSpacing;
       if (firstNeeded == count && ends[col] > startBound) {
         firstNeeded = i;
@@ -4066,7 +4157,7 @@ class __RenderMasonrySliver extends RenderSliverMultiBoxAdaptor {
     final List<double> runEnds = <double>[0, 0];
     for (int i = 0; i < firstNeeded; i++) {
       final double h =
-          _heights[i] ?? estimatedHeight(i, columnWidth);
+          _heights[itemKeyAt(i)] ?? estimatedHeight(i, columnWidth);
       runEnds[cols[i]] = tops[i] + h + _mainAxisSpacing;
     }
     RenderBox? child = firstChild;
@@ -4079,7 +4170,7 @@ class __RenderMasonrySliver extends RenderSliverMultiBoxAdaptor {
       child!.layout(BoxConstraints.tightFor(width: columnWidth),
           parentUsesSize: true);
       final double h = child.size.height;
-      _heights[index] = h;
+      _heights[itemKeyAt(index)] = h;
       final double cross =
           col == 0 ? 0 : columnWidth + _crossAxisSpacing;
       _crossOffsets[index] = cross;
@@ -4995,7 +5086,21 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
 
   void _onHubScroll() {
     if (!_hubScroll.hasClients) return;
-    if (!_hubCovered) _hubSavedOffset = _hubScroll.offset;
+    if (!_hubCovered) {
+      // Black-screen bug 2027-01-02: a transient extent collapse
+      // clamped the hub to 0 with no user gesture; saving that 0
+      // destroyed the restore point, so the hub stayed at the
+      // top (Studios/Actresses/Shorts) after the grid returned.
+      // Only a real user scroll may save near-top over a deep
+      // saved offset; _resetHub writes 0 itself on purpose.
+      final double off = _hubScroll.offset;
+      if (!(off < 1 &&
+          _hubSavedOffset > 1 &&
+          _hubScroll.position.userScrollDirection ==
+              ScrollDirection.idle)) {
+        _hubSavedOffset = off;
+      }
+    }
     if (_loadMoreQueued) return;
     final ScrollPosition pos = _hubScroll.position;
     if (pos.pixels < pos.maxScrollExtent - 1600) return;
@@ -5054,19 +5159,28 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   /// list. Dedupe (_hubSeen) is untouched.
   void _sortHubItems() {
     if (_hubItems.length < 2) return;
-    final List<(int, JavItem)> decorated = <(int, JavItem)>[
-      for (int i = 0; i < _hubItems.length; i++) (i, _hubItems[i]),
+    // Tier/uploaded precomputed once per item (black-screen bug
+    // 2027-01-02): this runs after EVERY hub mutation (each
+    // 60-card fill, each live site batch) over a list infinite
+    // scroll keeps growing, and the comparator used to recompute
+    // _freshTierOf (DateTime.now + age maths) on every one of
+    // the O(n log n) comparisons. Order is identical: tier,
+    // then newest upload inside a badge tier, then stable index.
+    final List<(int, int, int, JavItem)> decorated =
+        <(int, int, int, JavItem)>[
+      for (int i = 0; i < _hubItems.length; i++)
+        (i, _freshTierOf(_hubItems[i]), _hubItems[i].uploadedAtMs,
+            _hubItems[i]),
     ];
-    decorated.sort(((int, JavItem) a, (int, JavItem) b) {
-      final int ta = _freshTierOf(a.$2);
-      final int tb = _freshTierOf(b.$2);
-      if (ta != tb) return ta.compareTo(tb);
-      if (ta < 3 && a.$2.uploadedAtMs != b.$2.uploadedAtMs) {
-        return b.$2.uploadedAtMs.compareTo(a.$2.uploadedAtMs);
-      }
+    decorated.sort(((int, int, int, JavItem) a,
+        (int, int, int, JavItem) b) {
+      if (a.$2 != b.$2) return a.$2.compareTo(b.$2);
+      if (a.$2 < 3 && a.$3 != b.$3) return b.$3.compareTo(a.$3);
       return a.$1.compareTo(b.$1);
     });
-    _hubItems = <JavItem>[for (final (int, JavItem) e in decorated) e.$2];
+    _hubItems = <JavItem>[
+      for (final (int, int, int, JavItem) e in decorated) e.$4
+    ];
   }
 
   /// Live items land at the TOP: appending behind the first
@@ -5329,27 +5443,32 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       {bool appendOnly = false}) {
     final List<JavItem> landed = <JavItem>[];
     final Set<String> landedKeys = <String>{};
+    // Shown-card lookup by key, built once (black-screen bug
+    // 2027-01-02): the duplicate branch used to linear-scan
+    // landed + the whole hub list (allocating a key string per
+    // entry) for EVERY duplicate in EVERY live site batch, over
+    // a list infinite scroll keeps growing. Landed entries are
+    // added as they land and win over hub entries, last match
+    // wins — exactly the old scan's outcome.
+    final Map<String, JavItem> shownByKey = <String, JavItem>{
+      for (final JavItem e in _hubItems) _hubKeyOf(e): e,
+    };
     for (final JavItem i in items) {
       JavItem? card = _foldLiveItem(i);
       if (card == null) continue;
       final String key = _hubKeyOf(card);
       if (_hubSeen.add(key)) {
-        if (landedKeys.add(key)) landed.add(card);
+        if (landedKeys.add(key)) {
+          landed.add(card);
+          shownByKey[key] = card;
+        }
       } else {
         // Already seated (or landed earlier in this batch):
         // fold this listing's date/sources into the SHOWN
         // card — a live-only duplicate object must never
         // become a second card, and its fresh date must
         // badge the card already on screen.
-        JavItem? shown;
-        for (final JavItem e in landed) {
-          if (_hubKeyOf(e) == key) shown = e;
-        }
-        if (shown == null) {
-          for (final JavItem e in _hubItems) {
-            if (_hubKeyOf(e) == key) shown = e;
-          }
-        }
+        final JavItem? shown = shownByKey[key];
         if (shown != null && !identical(shown, card)) {
           _foldLiveIntoCard(shown, i);
           card = shown;
@@ -5362,6 +5481,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
           // below, never a copy.
           _hubItems.remove(card);
           landed.add(card);
+          shownByKey[key] = card;
         }
       }
     }
@@ -12826,7 +12946,11 @@ List<JavSource> _dedupeSources(List<JavSource> list) {
     for (final JavSource x in list)
       if (x.url.startsWith('http') &&
           !isHiddenUrl(x.url) &&
-          seen.add('${x.site.toLowerCase()}|${_rowUrlKey(x.url)}'))
+          // GetAV variants share one detail URL: variant is
+          // part of row identity (Uncensored + Original both
+          // seat, Ruposh 2027-01-02).
+          seen.add(
+              '${x.site.toLowerCase()}|${_rowUrlKey(x.url)}|${x.variant}'))
         x,
   ];
 }
@@ -13015,7 +13139,10 @@ List<AdultServer> _dedupeServers(List<AdultServer> listIn) {
     if (isAdStreamUrl(x.streamUrl) || isAdStreamUrl(x.embedUrl)) continue;
     if (x.playUrl.startsWith('http')) {
       // Same file under another label/site is still one row.
-      if (!seen.add(_rowUrlKey(x.playUrl))) {
+      // GetAV exception: Uncensored/Original/4K variants share
+      // the embed URL and are separate Source rows by order.
+      if (!seen.add(
+          '${_rowUrlKey(x.playUrl)}${x.site == 'getav' ? '|getav|${x.name}' : ''}')) {
         continue;
       }
     } else {
@@ -13130,6 +13257,12 @@ class _JavDetailState extends State<JavDetailScreen>
   /// server at all once resolve finished — the old row said
   /// Found forever in exactly that case).
   int _whereStatus(JavSource src) {
+    // GetAV counted verified by Ruposh's order (2027-01-02:
+    // "otar 67k+ videos varified hishebei dhora", never
+    // excluded): Where row is green Verified. The Source dot
+    // stays honest probe state (yellow until a stream probes
+    // green) — the two claims are different and both shown.
+    if (src.site == 'getav') return 2;
     final List<AdultServer> mine = _servers
         .where((AdultServer x) => x.site == src.site)
         .toList();
@@ -13306,7 +13439,38 @@ class _JavDetailState extends State<JavDetailScreen>
   /// Where rows: one website row for xMovies (title page), never
   /// one row per embed host. Other lanes unchanged.
   List<JavSource> get _whereSources {
-    if (!_xm) return _sources;
+    if (!_xm) {
+      // 123av + njav are one display site (both canonicalize
+      // to nJAV): 32k+ catalogue codes carried both URLs and
+      // Where showed two identical 'nJAV' rows (dummy recheck
+      // 2027-01-02). Collapse to ONE Where row per
+      // variant+uncensored state; _sources keeps BOTH URLs,
+      // so both still resolve as servers under that row and
+      // _whereStatus (matched by site) aggregates them.
+      final Set<String> seenNj = <String>{};
+      // JavLeak Abyss + Mixdrop rows are ONE Where website
+      // (seat 0d80e036: both site 'javleak', host kind in
+      // s[3] cleared by the parser): collapse to the row
+      // with the highest measured qualityHint so the
+      // pre-resolve quality text is the Abyss label, while
+      // _sources keeps both embeds resolving as Source
+      // rows and _whereStatus aggregates by site.
+      JavSource? bestJavleak;
+      for (final JavSource s in _sources) {
+        if (s.site == 'javleak' &&
+            (bestJavleak == null ||
+                s.qualityHint > bestJavleak.qualityHint)) {
+          bestJavleak = s;
+        }
+      }
+      return <JavSource>[
+        for (final JavSource s in _sources)
+          if ((s.site != 'njav' ||
+                  seenNj.add('${s.variant}|${s.uncensored}')) &&
+              (s.site != 'javleak' || identical(s, bestJavleak)))
+            s,
+      ];
+    }
     final String u = widget.item.url;
     if (u.startsWith('http') &&
         (Uri.tryParse(u)?.host ?? '').contains('xmovies')) {
@@ -13327,7 +13491,8 @@ class _JavDetailState extends State<JavDetailScreen>
   String get _kind {
     final String tag = adultSiteTag(widget.item.site);
     if (tag == 'jav' ||
-        widget.item.sources.any((JavSource s) => isJavSiteId(s.site))) {
+        widget.item.sources
+            .any((JavSource s) => isJavSourceSiteId(s.site))) {
       return 'jav';
     }
     if (tag.isNotEmpty) return tag;
@@ -13489,7 +13654,11 @@ class _JavDetailState extends State<JavDetailScreen>
     }
     final String kind = _kind;
     if (kind.isEmpty) return true;
-    if (kind == 'jav') return isJavSiteId(site);
+    // JAV lane = 12 live-search sites + proven source registry
+    // (GetAV/JavMix/7MMTV/JavBangers/Jav321/JavLeak-Abyss,
+    // Ruposh 2027-01-02);
+    // western rows still never leak into a JAV detail.
+    if (kind == 'jav') return isJavSourceSiteId(site);
     return adultSiteTag(site) == kind;
   }
 
@@ -13719,7 +13888,8 @@ class _JavDetailState extends State<JavDetailScreen>
           {String genuineSite = ''}) {
         if (!mounted || !AdultGate.open) return;
         final Set<String> seen = _sources
-            .map((JavSource s) => '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')
+            .map((JavSource s) =>
+                '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}|${s.variant}')
             .toSet();
         final List<JavSource> added = <JavSource>[];
         final String altBefore = widget.item.posterAlt;
@@ -13747,7 +13917,7 @@ class _JavDetailState extends State<JavDetailScreen>
             if (_sources.length + added.length >= 40) break;
             if (_sourceAllowed(src) &&
                 seen.add(
-                    '${src.site.toLowerCase()}|${_rowUrlKey(src.url)}')) {
+                    '${src.site.toLowerCase()}|${_rowUrlKey(src.url)}|${src.variant}')) {
               added.add(src);
             }
           }
@@ -13759,13 +13929,13 @@ class _JavDetailState extends State<JavDetailScreen>
             <JavSource>[..._sources, ...added], widget.item.code);
         final Set<String> beforeKeys = _sources
             .map((JavSource s) =>
-                '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')
+                '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}|${s.variant}')
             .toSet();
         added
           ..clear()
           ..addAll(mergedAll.where((JavSource s) => !beforeKeys
               .contains(
-                  '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')));
+                  '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}|${s.variant}')));
         // A site that seated a source is not blocked: its
         // stale Verify row goes (success disappears). Seated
         // includes catalogue sources already on the detail —
@@ -14476,6 +14646,13 @@ class _JavDetailState extends State<JavDetailScreen>
             // source row carried an uncensored/mosaic marker.
             uncensored: _provenJav && s.uncensored,
             embed: s.streamUrl.isEmpty,
+            // GetAV subtitle tracks (English first, Bangla
+            // switchable): mini auto-loads, CC menu switches,
+            // fullscreen hands the chosen track to main player.
+            subs: <MiniSub>[
+              for (final AdultSubTrack t in s.subs)
+                MiniSub(t.label, t.url),
+            ],
           ),
     ];
   }
@@ -14623,6 +14800,11 @@ class _JavDetailState extends State<JavDetailScreen>
                 // (Part8/29). Red taps still queue last.
                 ((first.site == 'noodlemagazine' ||
                         first.site == 'xhamster' ||
+                        // JavLeak manual rung tap (e.g. yellow
+                        // 1080p AV1 beside green h264 720p)
+                        // plays the tapped rung first; auto-next
+                        // still falls back on decode error.
+                        first.site == 'javleak' ||
                         first.site == 'xnxx') &&
                     first.status >= 1) ||
                 !usable.any((AdultServer s) => s.status == 2)
@@ -15418,20 +15600,103 @@ class _JavDetailState extends State<JavDetailScreen>
                     // Quality/duration/host, never the raw URL
                     // truncated mid-path (Part6/83).
                     int bestQ = 0;
+                    // JavLeak/Abyss: Where quality is the best
+                    // PROVEN (green) rung once one exists, so a
+                    // yellow 1080 beside a green 360 fallback
+                    // never reads as playable 1080 (Ruposh
+                    // 2027-01-02). Before any server lands the
+                    // seat measured label shows with Checking;
+                    // all-yellow shows the measured label with
+                    // the yellow Found dot, never Verified.
+                    int greenQ = 0;
+                    bool hasGreen = false;
                     for (final AdultServer x in _servers) {
+                      if (s.site == 'javleak' &&
+                          x.site == s.site &&
+                          x.status == 2) {
+                        hasGreen = true;
+                        if (x.quality > greenQ) {
+                          greenQ = x.quality;
+                        }
+                      }
+                    }
+                    for (final AdultServer x in _servers) {
+                      // Named GetAV variant row: only that
+                      // variant's servers count (server name =
+                      // variant), never a twin variant's quality
+                      // (SSIS-997: Uncensored 1080, 4K separate).
+                      if (s.variant.isNotEmpty &&
+                          x.name.toLowerCase() !=
+                              s.variant.toLowerCase()) {
+                        continue;
+                      }
                       if (x.site == s.site && x.quality > bestQ) {
                         bestQ = x.quality;
                       }
                     }
-                    final String host = Uri.tryParse(
-                                s.pageUrl.startsWith('http')
-                                    ? s.pageUrl
-                                    : s.url)
-                            ?.host ??
-                        '';
+                    if (s.site == 'javleak') {
+                      // B1 (dummy 2027-01-02): any green rung
+                      // decides the Where quality, even when
+                      // its quality is 0/unknown (proven
+                      // Mixdrop, green Origin). Verified must
+                      // never pair with a still-yellow 1080
+                      // label; greenQ 0 shows Verified with
+                      // no quality text.
+                      if (hasGreen) {
+                        bestQ = greenQ;
+                      } else if (bestQ == 0) {
+                        bestQ = s.qualityHint;
+                      }
+                    }
+                    // B2 (dummy 2027-01-02): JavLeak Where
+                    // opens the seated s[6] title page
+                    // (javleak.com), never the ad-locked
+                    // Abyss/Mixdrop embed. Old seat without
+                    // s[6]: host still reads javleak.com and
+                    // the tap opens nothing rather than the
+                    // embed.
+                    final String wherePageUrl =
+                        s.pageUrl.startsWith('http')
+                            ? s.pageUrl
+                            : s.site == 'javleak'
+                                ? ''
+                                : s.url;
+                    final String host = s.site == 'javleak' &&
+                            wherePageUrl.isEmpty
+                        ? 'javleak.com'
+                        : Uri.tryParse(wherePageUrl)?.host ?? '';
                     final int status = _whereStatus(s);
+                    // GetAV badges (Ruposh 2027-01-02): subtitle
+                    // languages exactly as collected data says,
+                    // 4K only on flagged titles — never invented.
+                    // Variant-unknown row carrying BOTH title-level
+                    // unc + 4k flags (SSIS-997: Uncensored=1080,
+                    // Original/4K=2160 no U) must not read as one
+                    // U+4K source: no U badge, sub says both are
+                    // available at title level. Named variant
+                    // rows keep per-variant U/4K as proven.
+                    final bool getavTitleLevelBoth =
+                        s.site == 'getav' &&
+                            s.variant.isEmpty &&
+                            s.is4k &&
+                            s.uncensored;
+                    final String subBadge = s.subLangs.isEmpty
+                        ? ''
+                        : '${<String>[
+                            if (s.subLangs.contains('en')) 'English',
+                            if (s.subLangs.contains('bn')) 'Bangla',
+                          ].join(' + ')} Sub';
                     final String sub = <String>[
-                      if (bestQ > 0) '${bestQ}p',
+                      if (getavTitleLevelBoth)
+                        'Uncensored + 4K available'
+                      else if (s.is4k)
+                        '4K',
+                      // 2160 reads '4K' only on a flagged
+                      // GetAV row; a measured JavLeak 2160p
+                      // rung (SNOS-251) keeps its real label.
+                      if (bestQ > 0 && !(bestQ == 2160 && s.is4k))
+                        '${bestQ}p',
+                      if (subBadge.isNotEmpty) subBadge,
                       if (_durationFor(item) > 0)
                         _fmtDuration(_durationFor(item)),
                       if (host.isNotEmpty) host,
@@ -15441,10 +15706,7 @@ class _JavDetailState extends State<JavDetailScreen>
                       // carried embed source keeps it in pageUrl
                       // (Hentai.tv/AnimeID nhplayer embed must
                       // not pose as the title page).
-                      final String target =
-                          s.pageUrl.startsWith('http')
-                              ? s.pageUrl
-                              : s.url;
+                      final String target = wherePageUrl;
                       if (AdultGate.open &&
                           target.startsWith('http')) {
                         browse(target, returnToCaller: true);
@@ -15463,7 +15725,13 @@ class _JavDetailState extends State<JavDetailScreen>
                     }
                     final Widget rowChild = Row(
                       children: <Widget>[
-                        _siteIcon(s.url, s.name),
+                        _siteIcon(
+                            wherePageUrl.isNotEmpty
+                                ? wherePageUrl
+                                : s.site == 'javleak'
+                                    ? 'https://javleak.com'
+                                    : s.url,
+                            s.name),
                         const SizedBox(width: 12),
                         Expanded(
                           child: Column(
@@ -15471,12 +15739,22 @@ class _JavDetailState extends State<JavDetailScreen>
                             children: <Widget>[
                               Row(
                                 children: <Widget>[
-                                  if (_provenJav && s.uncensored) ...<Widget>[
+                                  if (_provenJav &&
+                                      s.uncensored &&
+                                      !getavTitleLevelBoth) ...<Widget>[
                                     const UBadge(),
                                     const SizedBox(width: 6),
                                   ],
                                   Flexible(
-                                    child: Text(s.name,
+                                    // GetAV variant rows name the
+                                    // variant (Uncensored /
+                                    // Original / 4K); U badge
+                                    // above rides s.uncensored,
+                                    // proven uncensored row only.
+                                    child: Text(
+                                        s.variant.isEmpty
+                                            ? s.name
+                                            : '${s.name} · ${s.variant}',
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: const TextStyle(

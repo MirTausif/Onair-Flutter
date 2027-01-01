@@ -9,7 +9,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'bridge.dart'
-    show adminVerified, browse, getPref, keepScreenOn, miniPlaybackActive, play;
+    show
+        adminVerified,
+        browse,
+        getPref,
+        keepScreenOn,
+        miniPlaybackActive,
+        nativeHttpText,
+        play;
 import 'i18n.dart' show tr;
 import 'show_fetch.dart' show DownloadEntry, addDownload;
 import 'voice_input.dart';
@@ -657,6 +664,13 @@ class _MiniWatchState extends State<MiniWatchScreen>
   // Mini hardcoded 'fit', so Stretch default never showed here.
   String _aspectMode = 'fit';
   String _sub = 'Off';
+  // True once the USER picks a CC state (Off / track /
+  // translate / embedded). The initial _sub 'Off' before the
+  // auto-load lands is NOT a user choice: fullscreen must
+  // still carry the English>Bangla auto track, and only an
+  // explicit user Off survives a server switch / fullscreen
+  // (dummy round-2 2027-01-02).
+  bool _subTouched = false;
   // External SRT cues for the selected MiniSub, rendered over the
   // mini player (native text tracks only cover embedded subs; the
   // Pordax English track was dropped before it reached here).
@@ -902,6 +916,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
                 uri.host.toLowerCase().endsWith('.dooplayer.com')) &&
             path.contains('/stream')) ||
         path.contains('/videoplayback') ||
+        // JavLeak/Abyss sora whole-file mp4 (extensionless
+        // /sora/<size>/<hash> on *.sssrr.org, ftyp-probed
+        // before seating, Ruposh 2027-01-02): direct file,
+        // never the ad-locked Abyss embed page.
+        (uri.host.toLowerCase().endsWith('.sssrr.org') &&
+            path.startsWith('/sora/')) ||
         path.endsWith('/get_video') ||
         (uri.host.toLowerCase() == 'cdn.fnckcdn.com' &&
             path.startsWith('/d/')) ||
@@ -1460,6 +1480,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
     _lastBufferedMs = -1;
     setState(() {
       _index = i;
+      // Stale cues never render over the new variant (BUG-7):
+      // cleared here, the new variant's own track auto-loads
+      // on platform-view creation (English first, Bangla
+      // switchable, explicit Off respected).
+      _cues = const <(int, int, String)>[];
+      _cueUrl = '';
       _resumeMs = _posMs; // position preserved across servers
       _nonce++;
       _buffering = true;
@@ -2670,30 +2696,84 @@ class _MiniWatchState extends State<MiniWatchScreen>
   /// overlay synced to the polled position. Failure keeps the
   /// honest Off state, never a claimed-but-absent subtitle.
   Future<void> _loadCues(MiniSub ms) async {
+    // A fetch started before the user picked Off (or another
+    // track) must not land over that pick when it completes.
+    if (_subTouched && _sub != ms.label) return;
     if (_cueUrl == ms.url && _cues.isNotEmpty) {
       setState(() => _sub = ms.label);
       return;
     }
+    // Caption files can be referer/cookie-gated exactly like
+    // the stream (GetAV, Ruposh 2027-01-02): native jar fetch
+    // first (WebView UA + CookieManager cookies + the
+    // variant's embed Referer), plain client with UA/Referer
+    // headers as fallback. The old cookieless headerless fetch
+    // 403'd gated tracks while the stream played.
+    final String referer = _current?.referer ?? '';
+    String body = '';
+    void fail() {
+      // Fetch/parse failure is honest Off, never a ticked
+      // label with no cues under it.
+      if (mounted && _sub == ms.label && _cueUrl != ms.url) {
+        setState(() => _sub = 'Off');
+      }
+    }
+    try {
+      final Map<dynamic, dynamic>? native = await nativeHttpText(
+              ms.url,
+              referer: referer,
+              timeoutSec: 8)
+          .timeout(const Duration(seconds: 9), onTimeout: () => null);
+      final int status = (native?['status'] as num?)?.toInt() ?? 0;
+      if (status >= 200 && status < 300) {
+        body = '${native?['body'] ?? ''}';
+      }
+    } catch (_) {
+      body = '';
+    }
     final HttpClient client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 8);
     try {
-      final req = await client
-          .getUrl(Uri.parse(ms.url))
-          .timeout(const Duration(seconds: 10));
-      final res = await req.close().timeout(const Duration(seconds: 10));
-      if (res.statusCode != 200) return;
-      final List<int> bytes = <int>[];
-      await for (final List<int> chunk
-          in res.timeout(const Duration(seconds: 10))) {
-        bytes.addAll(chunk);
-        if (bytes.length > 2 * 1024 * 1024) break;
+      // A native body that does not actually parse to cues
+      // (error HTML with 200, even one containing '-->' in an
+      // HTML comment) must not short-circuit the plain
+      // fallback (BUG-7, R3): gate on cue-parse success, not
+      // on a substring.
+      if (_parseCues(body).isEmpty) {
+        final req = await client
+            .getUrl(Uri.parse(ms.url))
+            .timeout(const Duration(seconds: 10));
+        req.headers.set('User-Agent',
+            'Mozilla/5.0 (Linux; Android 13; RMX3363) '
+            'AppleWebKit/537.36 (KHTML, like Gecko) '
+            'Chrome/124.0 Mobile Safari/537.36');
+        if (referer.isNotEmpty) {
+          req.headers.set('Referer', referer);
+        }
+        final res =
+            await req.close().timeout(const Duration(seconds: 10));
+        if (res.statusCode != 200) {
+          fail();
+          return;
+        }
+        final List<int> bytes = <int>[];
+        await for (final List<int> chunk
+            in res.timeout(const Duration(seconds: 10))) {
+          bytes.addAll(chunk);
+          if (bytes.length > 2 * 1024 * 1024) break;
+        }
+        body = utf8.decode(bytes, allowMalformed: true);
       }
-      final List<(int, int, String)> cues =
-          _parseCues(utf8.decode(bytes, allowMalformed: true));
+      final List<(int, int, String)> cues = _parseCues(body);
       // Stale-fetch guard: the user may have switched server or
       // episode while this track downloaded; cues for a variant
       // no longer current must not render over the new video.
-      if (!mounted || cues.isEmpty) return;
+      if (!mounted) return;
+      if (cues.isEmpty) {
+        fail();
+        return;
+      }
+      if (_subTouched && _sub != ms.label) return;
       if (!(_current?.subs.any((MiniSub x) => x.url == ms.url) ??
           false)) {
         return;
@@ -2704,7 +2784,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
         _sub = ms.label;
       });
     } catch (_) {
-      // Subtitle fetch failed: stay Off, playback untouched.
+      // Subtitle fetch failed: honest Off, playback untouched.
+      fail();
     } finally {
       client.close(force: true);
     }
@@ -2712,11 +2793,15 @@ class _MiniWatchState extends State<MiniWatchScreen>
 
   static List<(int, int, String)> _parseCues(String body) {
     int stamp(String t) {
-      final RegExpMatch? m =
-          RegExp(r'(\d+):(\d{2}):(\d{2})[,.](\d{1,3})').firstMatch(t);
+      // HH:MM:SS and standard WebVTT MM:SS both parse (BUG-4).
+      final RegExpMatch? m = RegExp(
+              r'(?:(\d+):)?(\d{1,2}):(\d{2})[,.](\d{1,3})')
+          .firstMatch(t);
       if (m == null) return -1;
-      return ((int.parse(m.group(1)!) * 60 + int.parse(m.group(2)!)) * 60 +
-                  int.parse(m.group(3)!)) *
+      return (((int.tryParse(m.group(1) ?? '') ?? 0) * 60 +
+                      int.parse(m.group(2)!)) *
+                  60 +
+              int.parse(m.group(3)!)) *
               1000 +
           int.parse(m.group(4)!.padRight(3, '0'));
     }
@@ -2865,6 +2950,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                     setState(() {
                       _cues = cues;
                       _cueUrl = subUrl;
+                      _subTouched = true;
                       _sub = 'On';
                     });
                   }
@@ -2878,7 +2964,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
               await _send('subPickList', {'indices': idx});
             }
             if (!mounted) return;
-            setState(() => _sub = 'On');
+            setState(() {
+              _subTouched = true;
+              _sub = 'On';
+            });
             set(() {
               busy = false;
               sel.clear();
@@ -3353,6 +3442,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       case 'Subtitles':
         rows.add(_mRow(tr('Off'), selected: _sub == 'Off', onTap: () {
           setState(() {
+            _subTouched = true;
             _sub = 'Off';
             _cues = const <(int, int, String)>[];
             _cueUrl = '';
@@ -3362,6 +3452,17 @@ class _MiniWatchState extends State<MiniWatchScreen>
         }));
         for (final MiniSub ms in cur?.subs ?? const <MiniSub>[]) {
           rows.add(_mRow(ms.label, selected: _sub == ms.label, onTap: () {
+            // Record the pick before the async fetch so the
+            // touched-guard in _loadCues lets this track land
+            // (and blocks a stale auto-load behind it).
+            setState(() {
+              _subTouched = true;
+              _sub = ms.label;
+              if (_cueUrl != ms.url) {
+                _cues = const <(int, int, String)>[];
+                _cueUrl = '';
+              }
+            });
             _closeMenu();
             _loadCues(ms);
           }));
@@ -3369,7 +3470,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
         for (final e in const {'bn': 'Bangla', 'ja': 'Japanese'}.entries) {
           rows.add(_mRow(tr('Translate to ${e.value}'),
               selected: _sub == e.value, onTap: () {
-            setState(() => _sub = e.value);
+            setState(() {
+              _subTouched = true;
+              _sub = e.value;
+            });
             _closeMenu();
             _send('subTranslate', {'target': e.key});
           }));
@@ -3380,7 +3484,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
           final bool sel = !subTicked && t['selected'] == true;
           if (sel) subTicked = true;
           rows.add(_mRow('${t['label']}', selected: sel, onTap: () {
-            setState(() => _sub = '${t['label']}');
+            setState(() {
+              _subTouched = true;
+              _sub = '${t['label']}';
+            });
             _selectTrack(3, t);
           }));
         }
@@ -3398,11 +3505,18 @@ class _MiniWatchState extends State<MiniWatchScreen>
           final int tickQ = effQ > 0 ? effQ : claimed;
           for (final q in qRows) {
             rows.add(_mRow(
-                q > 1080
-                    ? '${q}P (claimed)'
-                    : effQ > 0 && q == effQ && q != claimed
-                        ? '${q}P (actual)'
-                        : '${q}P',
+                // 2160 surfaces as 2160P UHD (GetAV 4K source,
+                // Ruposh 2027-01-02); '(claimed)' until a decoded
+                // frame proves it, never fake-labelled.
+                q == 2160
+                    ? effQ == 2160
+                        ? '2160P UHD'
+                        : '2160P UHD (claimed)'
+                    : q > 1080
+                        ? '${q}P (claimed)'
+                        : effQ > 0 && q == effQ && q != claimed
+                            ? '${q}P (actual)'
+                            : '${q}P',
                 selected: tickQ == q, onTap: () {
               _closeMenu();
               if (q == tickQ) return; // already this quality
@@ -3683,6 +3797,44 @@ class _MiniWatchState extends State<MiniWatchScreen>
           .map((v) =>
               '${v.siteName}|${v.audio}|${v.quality}|${v.label}')
           .toList(),
+      // GetAV subtitle auto-load in the MAIN player too (Ruposh
+      // 2027-01-02): each queue item carries its chosen track
+      // URL (current CC pick when it matches, else English >
+      // Bangla) through the existing bridge subs channel.
+      // Explicit CC Off in mini stays Off in fullscreen:
+      // never re-enable English behind the user's pick
+      // (dummy recheck 2027-01-02). But the INITIAL _sub
+      // 'Off' before the auto-load fetch lands is not a
+      // pick (dummy round-2): untouched Off falls through
+      // to the English>Bangla auto track below instead of
+      // sending an empty track to the main player.
+      // All proven tracks ride per item as label<TAB>url
+      // lines, chosen/auto track first (current CC pick, else
+      // English > Bangla): the main player auto-loads the
+      // first line and its CC menu switches to the rest
+      // (English first, Bangla switchable in BOTH players,
+      // Ruposh 2027-01-02). Explicit CC Off sends nothing.
+      subs: queue.map((v) {
+        if ((_sub == 'Off' && _subTouched) || v.subs.isEmpty) {
+          return '';
+        }
+        final List<MiniSub> ordered = <MiniSub>[];
+        void take(bool Function(MiniSub) test) {
+          for (final MiniSub x in v.subs) {
+            if (test(x) && !ordered.contains(x)) ordered.add(x);
+          }
+        }
+
+        take((MiniSub x) => x.label == _sub);
+        take((MiniSub x) => x.label == 'English');
+        take((MiniSub x) =>
+            x.label == 'Bangla' || x.label == 'Bengali');
+        take((MiniSub x) => true);
+        return ordered
+            .map((MiniSub x) =>
+                '${x.label.replaceAll(RegExp(r'[\t\n]'), ' ')}\t${x.url}')
+            .join('\n');
+      }).toList(),
       startMs: posMs,
       shared: true,
       epSeason: widget.loadEpisode != null ? _season : 0,
@@ -3814,18 +3966,52 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       if (!_wantPlay) _send('pause');
                       if (_mirror) _send('setMirror', {'on': true});
                       _tracks = const {};
-                      // Proven English track auto-on (the server
+                      // Proven subtitle track auto-on (the server
                       // claimed English Sub while gear said Off);
-                      // no track = honest Off.
+                      // no track = honest Off. GetAV rule (Ruposh
+                      // 2027-01-02): English first when both,
+                      // Bangla switchable in CC; Bangla-only
+                      // auto-loads Bangla.
                       final List<MiniSub> subs =
                           _current?.subs ?? const <MiniSub>[];
-                      final MiniSub? en = subs
-                          .where((MiniSub x) => x.label == 'English')
-                          .firstOrNull;
-                      if (en != null) {
-                        _loadCues(en);
-                      } else if (_cueUrl.isEmpty) {
-                        _sub = 'Off';
+                      // Explicit user Off survives a server
+                      // switch: no English re-auto-load behind
+                      // it (dummy round-2 2027-01-02). A user
+                      // track pick reloads that same label on
+                      // the new server when it carries it.
+                      if (!(_subTouched && _sub == 'Off')) {
+                        final MiniSub? auto = (_subTouched
+                                ? subs
+                                    .where((MiniSub x) =>
+                                        x.label == _sub)
+                                    .firstOrNull
+                                : null) ??
+                            subs
+                                .where(
+                                    (MiniSub x) => x.label == 'English')
+                                .firstOrNull ??
+                            subs
+                                .where((MiniSub x) =>
+                                    x.label == 'Bangla' ||
+                                    x.label == 'Bengali')
+                                .firstOrNull;
+                        if (_cueUrl.isNotEmpty &&
+                            !subs.any((MiniSub x) =>
+                                x.url == _cueUrl)) {
+                          _cues = const <(int, int, String)>[];
+                          _cueUrl = '';
+                        }
+                        if (auto != null) {
+                          _loadCues(auto);
+                        } else if (_sub != 'Off' &&
+                            !subs.any((MiniSub x) =>
+                                x.label == _sub)) {
+                          // No track for the old label on this
+                          // variant: honest Off, no stale tick.
+                          _sub = 'Off';
+                          _cues = const <(int, int, String)>[];
+                          _cueUrl = '';
+                        }
                       }
                       _tick();
                     },

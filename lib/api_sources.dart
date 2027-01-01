@@ -8,6 +8,7 @@ import 'show_fetch.dart'
         ShowItem,
         ShowSource,
         StreamOption,
+        badPoster,
         kShowWorkerBase,
         showCleanKey,
         showYearOf;
@@ -23,6 +24,12 @@ import 'show_fetch.dart'
 /// `/v1/...` proxy URL. Providers, in the Worker:
 ///   KickAssAnime (PASS), AnimeSalt (multi-audio; direct segment
 ///   403 from server egress -> opaque Worker embed page),
+///   ZokoAnime (proven sub+English/Hindi dub) and MegaPlay
+///   (proven sub+dub) joined 2027-01-02; Aniflix is the same
+///   MegaPlay family and is not seated separately. StreamOS
+///   (movie/series, segment-proven HLS to true 2160p, Bengali/
+///   English subs, no dub claimed) joined the same day; its
+///   search items are fold-only like the anime lanes.
 ///   VidLink (Worker direct resolve first; encrypted-id relay
 ///   down -> opaque Worker embed page, opened in-app),
 ///   AnimeParadise (origin
@@ -38,6 +45,9 @@ import 'show_fetch.dart'
 const Set<String> apiSiteKeys = <String>{
   'apikaa',
   'apisalt',
+  'apizoko',
+  'apimegaplay',
+  'apistreamos',
   'apividlink',
   'apiparadise',
   'apidesidub',
@@ -138,16 +148,17 @@ Future<List<ShowItem>> apiSearchItems(String query,
         '$l',
     ];
     final season = (raw['season'] as num?)?.toInt() ?? 0;
-    final poster = '${raw['poster'] ?? ''}';
-    items.add(ShowItem(
-      title: title,
-      year: '${raw['year'] ?? ''}',
-      type: type,
-      poster: poster,
-      season: season,
-      sources: <ShowSource>[
-        _apiSource(
-          provider: provider,
+    final poster = '${raw['poster'] ?? ''}'.trim();
+    // Poster guard (Ruposh 2027-01-02: every poster in working
+    // condition): an API card with no poster never seats, and
+    // the poster must be a Worker /v1/ proxy URL (defence in
+    // depth, same as stream/subs below) — a direct provider
+    // poster URL from a Worker bug is dropped, never shown.
+    // The Worker load-checks fold-only posters (200 + image/*)
+    // before seating; detail rows keep the catalogue poster.
+    if (!poster.startsWith('$kShowWorkerBase/v1/')) continue;
+    ShowSource sourceFor(String p, String pid) => _apiSource(
+          provider: p,
           title: title,
           year: '${raw['year'] ?? ''}',
           type: type,
@@ -155,12 +166,35 @@ Future<List<ShowItem>> apiSearchItems(String query,
           langs: langs,
           dub: raw['dub'] == true,
           season: season,
-          spec: 'api1:$provider:id:$id',
+          spec: 'api1:$p:id:$pid',
           // Unique per title (cache/dedupe identity), Worker
           // origin only; Where tap selects instead of browsing.
-          pageUrl: '$kShowWorkerBase/v1/title/$id',
-        ),
-      ],
+          pageUrl: '$kShowWorkerBase/v1/title/$pid',
+        );
+    // One deduped Worker row can carry a second fold-only
+    // provider for the same work (zoko + megaplay, one AniList
+    // id): both fold as Source rows, one card many sources.
+    final sources = <ShowSource>[sourceFor(provider, id)];
+    if (raw['also'] is List) {
+      for (final a in raw['also'] as List) {
+        if (a is! Map) continue;
+        final ap = '${a['provider'] ?? ''}';
+        final aid = '${a['id'] ?? ''}';
+        if (!apiSiteKeys.contains('api$ap') || aid.isEmpty) continue;
+        if (sources.any((s) => s.site == 'api$ap')) continue;
+        sources.add(sourceFor(ap, aid));
+      }
+    }
+    items.add(ShowItem(
+      title: title,
+      year: '${raw['year'] ?? ''}',
+      type: type,
+      poster: poster,
+      season: season,
+      // AniList-id lanes prove no episode at search time:
+      // fold into a catalogue card only, else dropped at merge.
+      foldOnly: raw['foldOnly'] == true,
+      sources: sources,
     ));
   }
   return items;
@@ -171,20 +205,37 @@ Future<List<ShowItem>> apiSearchItems(String query,
 /// its API sources into the catalogue card so detail Where/
 /// Source shows them selectable; a genuinely new API-only title
 /// appends after the catalogue. Catalogue order never changes.
+/// Fold-only items (AniList-id lanes, no episode proven at
+/// search time) fold into an existing CATALOGUE card only —
+/// never an appended API card — and are dropped when no
+/// catalogue card matches, so no poster shows without a proven
+/// playable source behind the card (Ruposh 2027-01-02).
 List<ShowItem> mergeApiSearchResults(
     List<ShowItem> catalogue, List<ShowItem> api) {
   if (api.isEmpty) return catalogue;
   final out = List<ShowItem>.of(catalogue);
   for (final item in api) {
     var folded = false;
-    for (var i = 0; i < out.length; i++) {
+    // Fold-only items may only land on a real catalogue card.
+    final limit = item.foldOnly ? catalogue.length : out.length;
+    for (var i = 0; i < limit; i++) {
       final card = out[i];
       final sameFamily = (card.type == 'movie') == (item.type == 'movie');
       final cy = showYearOf(card.year);
       final iy = showYearOf(item.year);
       final yearOk = cy == 0 || iy == 0 || (cy - iy).abs() <= 1;
-      final seasonOk =
-          card.season == 0 || item.season == 0 || card.season == item.season;
+      // Fold-only season strictness (anime): a Season-2+
+      // catalogue card takes only an item whose own titles name
+      // that season; a plain (Season-1) AniList entry must not
+      // fold in and play Season 1 labelled as Season 2. Movie/
+      // series fold-only rows carry a title-level id and the
+      // season is chosen exactly at play time, so they fold
+      // into any season card of the same work.
+      final seasonOk = item.foldOnly && item.type == 'anime' && card.season > 1
+          ? item.season == card.season
+          : card.season == 0 ||
+              item.season == 0 ||
+              card.season == item.season;
       if (!sameFamily || !yearOk || !seasonOk) continue;
       if (showCleanKey(card.title) != showCleanKey(item.title)) continue;
       final have = card.sources.map((s) => s.site).toSet();
@@ -192,12 +243,20 @@ List<ShowItem> mergeApiSearchResults(
         for (final s in item.sources)
           if (!have.contains(s.site)) s,
       ];
-      if (add.isNotEmpty) {
+      // Working-poster rule: a blank/bad catalogue poster is
+      // replaced by the API item's load-checked Worker poster
+      // instead of keeping a blank card with a good poster
+      // discarded.
+      final poster =
+          badPoster(card.poster) && item.poster.isNotEmpty
+              ? item.poster
+              : card.poster;
+      if (add.isNotEmpty || poster != card.poster) {
         out[i] = ShowItem(
           title: card.title,
           year: card.year,
           type: card.type,
-          poster: card.poster,
+          poster: poster,
           season: card.season,
           sources: <ShowSource>[...card.sources, ...add],
           backdrop: card.backdrop,
@@ -207,15 +266,18 @@ List<ShowItem> mergeApiSearchResults(
       folded = true;
       break;
     }
-    if (!folded) out.add(item);
+    if (!folded && !item.foldOnly) out.add(item);
   }
   return out;
 }
 
 /// Selectable API Source rows for a detail opened from anywhere
 /// (Home row, continue, catalogue search), not only API search.
-/// Proven lanes only: anime gets KickAssAnime + AnimeSalt,
-/// movie/series gets VidLink. AnimeParadise (down) and
+/// Proven lanes only: anime gets KickAssAnime + AnimeSalt +
+/// ZokoAnime + MegaPlay (2027-01-02, sub+dub proven; Zoko Hindi
+/// only when the Worker proves it for that title),
+/// movie/series gets StreamOS (segment-proven, before VidLink)
+/// + VidLink. AnimeParadise (down) and
 /// DesiDubAnime (Cloudflare-blocked) seat NO detail row while
 /// fail-closed; they join only through a real search hit.
 /// The Worker exact-title-matches server-side at resolve time
@@ -236,7 +298,9 @@ List<ShowSource> apiDetailSources({
     return const <ShowSource>[];
   }
   final providers =
-      anime ? const <String>['kaa', 'salt'] : const <String>['vidlink'];
+      anime
+          ? const <String>['kaa', 'salt', 'zoko', 'megaplay']
+          : const <String>['streamos', 'vidlink'];
   final key = showCleanKey(title);
   return <ShowSource>[
     for (final provider in providers)
@@ -258,9 +322,11 @@ List<ShowSource> apiDetailSources({
 }
 
 /// Seat API rows in priority position without stealing Best
-/// match / selected primary from the catalogue. Proven anime
-/// lanes (KickAssAnime/AnimeSalt, incl. rows merged back from
-/// API search) go after the first distinct-site group, inside
+/// match / selected primary from the catalogue. Proven lanes
+/// (anime KickAssAnime/AnimeSalt/ZokoAnime/MegaPlay and movie/
+/// series StreamOS, incl. rows merged back from API search) go
+/// after the first distinct-site group — for movie/series that
+/// is right after the MovieLinkBD favourite group — inside
 /// pre-resolve/auto-next reach. VidLink seats after the third
 /// site group: manually selectable in Source (direct stream or
 /// embed fallback), but it can never block the proven backups'
@@ -338,7 +404,8 @@ Future<ResolveOutcome> apiResolveSource(ShowSource s,
   // run server-side; movie VidLink must stay inside the detail
   // primary cap, so its Worker budgets are tighter.
   final json = await _apiGetJson(uri,
-      timeout: Duration(seconds: s.type == 'anime' ? 45 : 20));
+      timeout: Duration(
+          seconds: s.type == 'anime' || s.site == 'apistreamos' ? 45 : 20));
   if (json == null) {
     return ResolveOutcome(const <StreamOption>[],
         note: '${s.siteName} is not responding (timeout).');

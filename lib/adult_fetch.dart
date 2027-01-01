@@ -20,7 +20,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data' show ByteData, BytesBuilder, Uint8List;
+import 'dart:typed_data'
+    show ByteData, BytesBuilder, Endian, Uint8List;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
@@ -176,21 +177,69 @@ String canonicalSiteId(String raw) {
       'porndishcom': 'porndish',
       'wwwporndishcom': 'porndish',
       'javmostws': 'javmost',
+      'getavnet': 'getav', 'javmixtv': 'javmix',
+      'javleakcom': 'javleak', 'abyssplayercom': 'javleak',
+      'playerabyssplayercom': 'javleak',
+      'playabyssplayercom': 'javleak',
+      '7mmtvsx': '7mmtv', 'javbangerscom': 'javbangers',
+      'jav321com': 'jav321', 'wwwjav321com': 'jav321',
     };
     _canonicalSiteCache = cache;
   }
   return cache[key] ?? raw.trim();
 }
 
+/// One external subtitle track a source proved exists (GetAV
+/// only, Ruposh 2027-01-02): [lang] 'en'/'bn', [label] the CC
+/// menu text ('English'/'Bangla'), [url] the SRT/VTT file,
+/// [format] 'srt'/'vtt'/'' unknown. A language merely listed in
+/// collected data rides JavSource.subLangs as a badge; a track
+/// here is a real file the player can load, never invented.
+class AdultSubTrack {
+  const AdultSubTrack(this.lang, this.label, this.url,
+      {this.format = ''});
+  final String lang;
+  final String label;
+  final String url;
+  final String format;
+}
+
 class JavSource {
   // [proven] overrides the site/url marker check when the listing
   // title that produced this exact source carried the marker.
   JavSource(String site, this.url, this.tier,
-      {bool? proven, this.pageUrl = ''})
+      {bool? proven,
+      this.pageUrl = '',
+      this.variant = '',
+      this.qualityHint = 0,
+      this.is4k = false,
+      this.subLangs = const <String>[],
+      this.subs = const <AdultSubTrack>[]})
       : site = canonicalSiteId(site),
         uncensored = proven ?? hasUncensoredMarker('$site $url');
   final String site;
   final String url;
+  // GetAV per-title source variant as the site names it
+  // ('Uncensored' / 'Original' / '4K', browser-proven
+  // 2027-01-02; naming varies per title, read the actual
+  // list). '' = single/unknown source. Each variant is its
+  // own Where/Source row (multi-server rule); U badge only
+  // on the proven uncensored variant, never Original.
+  final String variant;
+  // Seat measured quality label (JavLeak/Abyss only,
+  // Ruposh 2027-01-02): best rung the seat extraction
+  // measured (1080/720/360), 0 = unmeasured. A cap on the
+  // resolver's row quality, never proof by itself: the
+  // phone probe + decrypted rung decide the shown label.
+  final int qualityHint;
+  // GetAV 4K flag from collected data (6,154 titles): badge
+  // only on flagged titles, never a fake 4K label.
+  final bool is4k;
+  // Subtitle languages collected data proves for this source
+  // ('en'/'bn'), badge truth even before track URLs resolve.
+  final List<String> subLangs;
+  // Proven subtitle track files (GetAV only), English first.
+  final List<AdultSubTrack> subs;
   // Title page this source came from when [url] is itself an embed
   // (xMovies catalogue dood/mixdrop/streamtape rows): the embed
   // fetch + player Referer must be the title page the browser
@@ -325,8 +374,8 @@ class JavItem {
     }
     _provenKey = key;
     bool proven = javProven ||
-        isJavSiteId(site) ||
-        sources.any((JavSource s) => isJavSiteId(s.site));
+        isJavSourceSiteId(site) ||
+        sources.any((JavSource s) => isJavSourceSiteId(s.site));
     if (!proven && code.isNotEmpty) {
       if (adultSiteTag(site).isEmpty) {
         proven = JavCatalogue.instance.exact(code) != null;
@@ -375,6 +424,7 @@ class AdultServer {
     this.uncensored = false,
     this.rank = 50,
     this.referer = '',
+    this.subs = const <AdultSubTrack>[],
   }) : site = canonicalSiteId(site);
   final String site;
   final String pageUrl;
@@ -389,6 +439,10 @@ class AdultServer {
   // Referer the stream/embed host demands (javhdz.today needs the
   // JavHD/JavSeen title page); '' = use pageUrl.
   String referer;
+  // Proven subtitle tracks for THIS server (GetAV only):
+  // carried into the mini player variant + main player queue
+  // so English auto-loads (Bangla switchable) in both.
+  List<AdultSubTrack> subs;
   // -1 unknown/checking, 0 proven dead (red), 1 unknown/slow (yellow),
   // 2 stream-proven playable (green). Green is ONLY set by probeStream().
   int status = -1;
@@ -530,6 +584,32 @@ const List<AdultSite> javSites = <AdultSite>[
       browsePath: '/en/all?sort=today',
       browsePagePath: '/en/all?sort=today&page={n}',
       pagePath: '/en/search?keyword={p}&page={n}'),
+];
+
+/// Proven JAV source sites (Ruposh 2027-01-02): catalogue
+/// Where/Source only, SEPARATE from the 12 live-search sites
+/// above — live search lanes unchanged. GetAV counted verified
+/// by his order (67k+ videos, never excluded); JavMix (1,102
+/// proven), 7MMTV/JavBangers/Jav321 (expanded-verify proven)
+/// ride the generic extractor + probeStream dots. JavLeak
+/// Abyss rows seat here too (Ruposh 2027-01-02 03:40, own
+/// decrypt+probe resolver below; other JavLeak hosts and
+/// x18rr unverified embeds stay OUT); JavDatabase info/gallery
+/// and jav.cafe info/tags never become source rows. No search
+/// path is claimed for these (never live-searched), '/' only.
+const List<AdultSite> javSourceSites = <AdultSite>[
+  AdultSite('getav', 'GetAV', 'https://getav.net', '/', 'jav'),
+  AdultSite('javmix', 'JavMix', 'https://javmix.tv', '/', 'jav'),
+  AdultSite('7mmtv', '7MMTV', 'https://7mmtv.sx', '/', 'jav'),
+  AdultSite('javbangers', 'JavBangers', 'https://javbangers.com',
+      '/', 'jav'),
+  AdultSite('jav321', 'Jav321', 'https://www.jav321.com', '/',
+      'jav'),
+  // JavLeak label, Abyss embed URL seated: Where row reads
+  // JavLeak, Source rows JavLeak <quality>p from the Abyss
+  // decrypt resolver. No live search path claimed.
+  AdultSite('javleak', 'JavLeak', 'https://javleak.com', '/',
+      'jav'),
 ];
 
 /// Old TB_SITES western tube sites (build-91) + FullPorn/xMovies/
@@ -1031,6 +1111,7 @@ const List<AdultSite> hentaiSites = <AdultSite>[
 
 List<AdultSite> get allAdultSites => <AdultSite>[
       ...javSites,
+      ...javSourceSites,
       ...westernSites,
       ...webSeriesSites,
       ...exclusiveSites,
@@ -1067,6 +1148,19 @@ String adultSiteName(String id) {
 bool isJavSiteId(String id) {
   final String cid = canonicalSiteId(id);
   return javSites.any((AdultSite s) => s.id == cid);
+}
+
+/// JAV Where/Source lane (Ruposh 2027-01-02): the 12 live-search
+/// sites PLUS the proven catalogue source sites (GetAV counted
+/// verified by his order, JavMix/7MMTV/JavBangers/Jav321 proven
+/// playable in verify). Live search lanes stay the 12 only;
+/// western/adult rows still never enter a JAV detail, and
+/// non-Abyss JavLeak hosts / x18rr unverified embeds stay
+/// OUT (proven only; Abyss proves per-rung at resolve).
+bool isJavSourceSiteId(String id) {
+  final String cid = canonicalSiteId(id);
+  return javSites.any((AdultSite s) => s.id == cid) ||
+      javSourceSites.any((AdultSite s) => s.id == cid);
 }
 
 /// Tag of a site id/display spelling ('jav' | 'adult' |
@@ -4543,8 +4637,158 @@ _Built _buildFromRows(List<dynamic> rows, List<dynamic> parsed) {
                 !u.toLowerCase().startsWith('https://')) {
               continue;
             }
+            // Seat contract (2027-01-02): s[3] = GetAV variant
+            // label ('Uncensored'/'Original'/'4K', '' = variant
+            // not proven live yet), s[4] = flags csv
+            // ('4k,en,bn,unc'; 'unc' = collected title-level
+            // uncensored proof for THIS GetAV row), s[5] =
+            // subtitle tracks
+            // [[lang,url,format],...]. Absent = old rows,
+            // unchanged behaviour.
+            String variant =
+                s.length > 3 ? _str(s[3]).trim() : '';
+            final List<String> flags = s.length > 4
+                ? _str(s[4])
+                    .toLowerCase()
+                    .split(',')
+                    .map((String f) => f.trim())
+                    .where((String f) => f.isNotEmpty)
+                    .toList()
+                : const <String>[];
+            // JavLeak seat contract, REAL seated rows
+            // (seat 0d80e036, reconciled 2027-01-02):
+            // Abyss   ["javleak", embedUrl, 2, "Abyss",
+            //   "abyss,extraction-ok,best-<label>-<codec>",
+            //   [[label, codec, size], ...]]
+            // Mixdrop ["javleak", embedUrl, 1, "Mixdrop",
+            //   "mixdrop,proven", []]
+            // s[3] is the embed HOST kind, not a GetAV-style
+            // variant: clearing it keeps the Where name
+            // 'JavLeak', lets the Where quality match the
+            // 'JavLeak <quality>p' Source rows, and stops
+            // the variant-proven U rule below misfiring
+            // (seat invents no uncensored flag; proven is
+            // forced false for javleak below). s[5] is the
+            // measured qualities list, NOT subtitle tracks.
+            // qualityHint = highest measured label overall
+            // (AV1 included: DSAM-030 best h264 is 720p but
+            // its 1080p AV1 rung must not cap under 720);
+            // 'best-<label>-<codec>' / 'q1080' / bare '1080p'
+            // flags and a bare-quality s[3] also read, for
+            // tolerance. Origin label = hint 0 (unmeasured,
+            // never renamed). s[6] = JavLeak title page
+            // URL (Where tap/host javleak.com, B2 dummy
+            // 2027-01-02; seat rebuilt with detail_url on
+            // every Abyss+Mixdrop row) or quality int.
+            // Tier 2 stays yellow/Checking
+            // pre-resolve; green only from the phone probe.
+            // The hint caps resolver quality only.
+            int qualityHint = 0;
+            String seatPageUrl = '';
+            final bool isJavleak =
+                canonicalSiteId(_str(s[0])) == 'javleak';
+            if (isJavleak) {
+              final String hostKind = variant.toLowerCase();
+              if (hostKind == 'abyss' || hostKind == 'mixdrop') {
+                variant = '';
+              }
+              for (final String f in flags) {
+                final RegExpMatch? qm = RegExp(
+                        r'^(?:best-)?q?(2160|1440|1080|720|480|360)p?(?:-|$)')
+                    .firstMatch(f);
+                if (qm != null) {
+                  final int q = int.parse(qm.group(1)!);
+                  if (q > qualityHint) qualityHint = q;
+                }
+              }
+              if (s.length > 5 && s[5] is List) {
+                for (final dynamic t in s[5] as List<dynamic>) {
+                  if (t is List && t.isNotEmpty) {
+                    final RegExpMatch? lm = RegExp(
+                            r'^(2160|1440|1080|720|480|360)p$',
+                            caseSensitive: false)
+                        .firstMatch(_str(t[0]).trim());
+                    if (lm != null) {
+                      final int q = int.parse(lm.group(1)!);
+                      if (q > qualityHint) qualityHint = q;
+                    }
+                  }
+                }
+              }
+              final RegExpMatch? vm =
+                  RegExp(r'^(2160|1440|1080|720|480|360)p?$',
+                          caseSensitive: false)
+                      .firstMatch(variant);
+              if (vm != null) {
+                final int q = int.parse(vm.group(1)!);
+                if (q > qualityHint) qualityHint = q;
+                variant = '';
+              }
+              if (s.length > 6) {
+                if (s[6] is num) {
+                  final int q = (s[6] as num).toInt();
+                  if (q > qualityHint) qualityHint = q;
+                } else if (_str(s[6]).trim().startsWith('http')) {
+                  seatPageUrl = _str(s[6]).trim();
+                }
+              }
+            }
+            final List<AdultSubTrack> tracks = <AdultSubTrack>[];
+            // JavLeak s[5] is [[label, codec, size], ...]
+            // qualities, never subtitle tracks.
+            if (!isJavleak && s.length > 5 && s[5] is List) {
+              for (final dynamic t in s[5] as List<dynamic>) {
+                if (t is List && t.length >= 2) {
+                  final String lang = _str(t[0]).trim().toLowerCase();
+                  final String turl = _str(t[1]).trim();
+                  if ((lang == 'en' || lang == 'bn') &&
+                      turl.startsWith('http')) {
+                    tracks.add(AdultSubTrack(
+                        lang,
+                        lang == 'en' ? 'English' : 'Bangla',
+                        turl,
+                        format: t.length > 2 ? _str(t[2]).trim() : ''));
+                  }
+                }
+              }
+              // English first (Ruposh default), Bangla switchable.
+              tracks.sort((AdultSubTrack a, AdultSubTrack b) =>
+                  (a.lang == 'en' ? 0 : 1) - (b.lang == 'en' ? 0 : 1));
+            }
+            // GetAV Where tap must open the title page, not
+            // the embed (dummy round-2 2027-01-02): seated
+            // url is /en/embed/<slug>, pageUrl carries the
+            // browser-proven /en/videos/<slug> from the same
+            // slug. Other registry sites keep pageUrl '' --
+            // their seated url IS the title page, Where tap
+            // behaviour unchanged.
+            String pageUrl = seatPageUrl;
+            if (canonicalSiteId(_str(s[0])) == 'getav') {
+              final Uri? gu = Uri.tryParse(u);
+              final List<String> seg = (gu?.pathSegments ??
+                      const <String>[])
+                  .where((String e) => e.isNotEmpty)
+                  .toList();
+              final int ei = seg.indexOf('embed');
+              if (gu != null &&
+                  gu.host.contains('getav') &&
+                  ei >= 0 &&
+                  ei + 1 < seg.length) {
+                pageUrl =
+                    'https://getav.net/en/videos/${seg[ei + 1]}';
+              }
+            }
             srcs.add(JavSource(_str(s[0]), u,
                 s.length > 2 ? _asInt(s[2]) : -1,
+                pageUrl: pageUrl,
+                variant: variant,
+                qualityHint: qualityHint,
+                is4k: flags.contains('4k'),
+                subLangs: <String>[
+                  if (flags.contains('en')) 'en',
+                  if (flags.contains('bn')) 'bn',
+                ],
+                subs: tracks,
                 // Row unc flag r[5] proves the row's uncensored
                 // version exists; with exactly one source that
                 // proof belongs to this source (9,486 collected
@@ -4552,13 +4796,36 @@ _Built _buildFromRows(List<dynamic> rows, List<dynamic> parsed) {
                 // so the badge never showed). Multi-source rows
                 // keep marker-only proof: r[5] alone must not
                 // badge a censored twin source.
-                proven: (u == _str(r[4]) &&
-                        hasUncensoredMarker('$code ${_str(r[2])} $u')) ||
-                    (_asInt(r[5]) == 1 &&
-                        (r[7] as List<dynamic>).length == 1 &&
-                        u == _str(r[4]))
-                    ? true
-                    : null));
+                // Variant check FIRST (dummy round-2
+                // 2027-01-02): a row the site names Original
+                // or 4K must never badge U from the title
+                // marker below (e.g. an 'Uncensored+Original'
+                // title whose Original row inherited the
+                // title-level marker). Named variant decides
+                // alone: Uncensored = U, anything else = no U.
+                // JavLeak seat invents no uncensored flag
+                // (per-source proof absent, DESIGN.md): no U
+                // badge from title/row markers on its rows.
+                proven: isJavleak
+                    ? false
+                    : variant.isNotEmpty
+                    ? variant.toLowerCase() == 'uncensored'
+                    : (u == _str(r[4]) &&
+                                hasUncensoredMarker(
+                                    '$code ${_str(r[2])} $u')) ||
+                            (_asInt(r[5]) == 1 &&
+                                (r[7] as List<dynamic>).length ==
+                                    1 &&
+                                u == _str(r[4]))
+                        ? true
+                        // GetAV variant '' (not proven live
+                        // yet) carries U only on the collected
+                        // 'unc' flag seated on this exact row
+                        // -- the resolver then shows the same U
+                        // on its 'GetAV' Source row.
+                        : flags.contains('unc')
+                            ? true
+                            : null));
           }
         }
       }
@@ -4576,8 +4843,10 @@ _Built _buildFromRows(List<dynamic> rows, List<dynamic> parsed) {
       if (srcs.length > 24) {
         final Set<String> seenSite = <String>{};
         final List<JavSource> capped = <JavSource>[
+          // Site+variant: GetAV Uncensored + Original both seat
+          // in the first pass, not one per site only.
           for (final JavSource s in srcs)
-            if (seenSite.add(s.site)) s,
+            if (seenSite.add('${s.site}|${s.variant}')) s,
           for (final JavSource s in srcs)
             s,
         ];
@@ -4585,7 +4854,8 @@ _Built _buildFromRows(List<dynamic> rows, List<dynamic> parsed) {
         srcs
           ..clear()
           ..addAll(capped
-              .where((JavSource s) => seenUrl.add(s.url))
+              .where((JavSource s) => seenUrl
+                  .add('${s.url}|${s.site}|${s.variant}'))
               .take(24));
       }
       final String title = r[2] is String || r[2] is num ? _str(r[2]) : '';
@@ -4602,11 +4872,17 @@ _Built _buildFromRows(List<dynamic> rows, List<dynamic> parsed) {
       final JavItem? old = map[code];
       if (old != null) {
         // Same video: keep every valid source, count the video once.
-        final Set<String> seen =
-            old.sources.map((JavSource s) => s.url).toSet();
+        // Site+variant in the key: GetAV Uncensored + Original
+        // twins share one embed URL and both must survive the
+        // duplicate-row merge (dummy recheck 2027-01-02).
+        final Set<String> seen = old.sources
+            .map((JavSource s) => '${s.url}|${s.site}|${s.variant}')
+            .toSet();
         for (final JavSource s in srcs) {
           if (old.sources.length >= 24) break;
-          if (seen.add(s.url)) old.sources.add(s);
+          if (seen.add('${s.url}|${s.site}|${s.variant}')) {
+            old.sources.add(s);
+          }
         }
         // First copy may be the malformed one (no poster/title/
         // url); fill its blanks from the duplicate instead of
@@ -24199,7 +24475,1338 @@ Future<void> hentaiSearch(String title,
 }
 
 
+/// GetAV resolver (Ruposh 2027-01-02). Browser-proven structure
+/// (GETAV-BROWSER-CHECK.md): detail /en/videos/<code>, embed
+/// /en/embed/<code> (English subtitle default); per-title Source
+/// list varies -- single 'Original', 'Uncensored'+'Original', or
+/// 'Uncensored'+'4K' where 2160p is selectable only under the 4K
+/// source on SSIS-997 while SRTD-0184's Uncensored source itself
+/// carries 2160p. Naming/quality/captions are therefore read
+/// live per title, never derived from seat flags.
+///
+/// Extraction (v3, GETAV-WEBVIEW-INFRA-AUDIT.md Phase 1): ONE
+/// hidden render of the public embed via the existing
+/// nativeHiddenPage stamp pattern (initJs <= 4000 chars, re-run
+/// every poll, state on window.__og, JSON stamped into a marker
+/// div; no JS channel, no login/VIP/Cloudflare bypass, no
+/// cookie/token/header reading, no guessed endpoint). The stamp
+/// script hooks fetch/XHR + PerformanceObserver/resource entries
+/// for the media/caption URLs the page itself requests, muted-
+/// plays the video (play-button click fallback), finds source
+/// pills by visible text, clicks each variant in turn and
+/// snapshots ONLY urls fetched within 4.5 s after that click,
+/// plus the active-pill label at snapshot time (attribution
+/// discipline, dummy V3 BUG-2/3/6: a variant seats a stream
+/// only when its switch is confirmed -- a fresh media url
+/// fetched after its click and/or currentSrc changed (the
+/// default variant additionally needs the active pill to
+/// name it when several pills exist);
+/// stale currentSrc/source from the previous variant never
+/// seats under the next label; a pill appearing late (after
+/// the order was set) re-sorts AND resets the base/timestamp
+/// window (lo=1), so the earlier default stream can never
+/// seat under the late pill's U/4K label -- only a stream
+/// fetched after the re-sort confirms it, else yellow;
+/// resource entries carry their real fetch time
+/// (timeOrigin+startTime), so a previous variant's URL first
+/// harvested after a click is not fresh for the next label;
+/// an unconfirmed variant seats
+/// as its own yellow embed row beside proven rows, and a
+/// page with no readable pill is plain 'GetAV', never a
+/// label guessed from body text), and captures
+/// currentSrc/source/track/textTracks, quality labels,
+/// videoHeight and duration per variant. Dart then validates:
+/// manifest RESOLUTION heights + subtitle renditions, caption
+/// files fetched and cue-parsed before seating, green only from
+/// the existing raceResolve probeStream probe. Any failure
+/// (challenge / no video / blob-only / timeout) seats the v2
+/// single yellow embed row unchanged; Play Now auto-nexts past
+/// it. Extracted URLs are cached in memory <= 5 min per slug
+/// (token expiry unknown) and never seated into the catalogue.
+const String _getavStampJs =
+    '(function(){try{var W=window,D=document,S=W.__og,Q=s=>D.querySelectorAll(s),T=e=>(e.textContent||\'\').replace(/\\s+/g,\' \').trim(),SRE=/\\.(m3u8|mpd|mp4|webm|mov)(\\?|#'
+    '|\$)|manifest|master\\.txt/i,VRE=/\\.(vtt|srt)(\\?|#|\$)/i;if(!S){S=W.__og={t0:Date.now(),net:[],seen:{},snaps:[],idx:-1,play:{}};S.push=(u,t)=>{try{if(!u)return;u=new UR'
+    'L(u,location.href).href;if((SRE.test(u)||VRE.test(u))&&!S.seen[u]){S.seen[u]=1;S.net.length<300&&S.net.push([u,t||Date.now()])}}catch(e){}};try{var of=W.fetch;of&&(W.fetc'
+    'h=function(){var i=arguments[0];S.push(i?.url||i);return of.apply(W,arguments)})}catch(e){}try{var oo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function'
+    '(m,u){S.push(u);return oo.apply(this,arguments)}}catch(e){}S.rt=e=>S.push(e.name,performance.timeOrigin+e.startTime);S.rb=()=>{S.base={};S.net.forEach(e=>S.base[e[0]]=1);'
+    'S.vt=Date.now()};try{new PerformanceObserver(l=>l.getEntries().forEach(S.rt)).observe({type:\'resource\',buffered:1})}catch(e){}}if(S.done)return;try{performance.getEntri'
+    'esByType(\'resource\').forEach(S.rt)}catch(e){}var stamp=o=>{S.done=1;var b=D.getElementById(\'ogb\')||D.body.appendChild(D.createElement(\'div\'));b.id=\'ogb\';b.textCon'
+    'tent=\'onaGetav:\'+JSON.stringify(o)};var now=Date.now(),el=now-S.t0,bt=(D.body?.innerText||\'\')+D.title;if(/just a moment|verify you are human/i.test(bt))return stamp({'
+    'status:\'cloudflare\'});var PILL=/^(uncensored( 4k)?|4k( uncensored)?|censored|original( \\(censored\\))?)\$/i;var pills=()=>{var out=[],seen={};Q(\'button,a,li,span,'
+    'div\').forEach(e=>{var t=T(e);if(!PILL.test(t)||seen[t]||e.children.length>2)return;if(e.children[0]&&T(e.children[0])===t)return;var r=e.getBoundingClientRect();if(r.width<2'
+    '||r.height<2)return;seen[t]=1;var c=e.closest(\'button,a,li\')||e;out.push({l:t,el:c,a:/active|selected|current/i.test(c.className)||c.getAttribute(\'aria-pressed\')==\'t'
+    'rue\'})});return out};var v=null,bs=-1;Q(\'video\').forEach(x=>{var r=x.getBoundingClientRect(),s=r.width*r.height+(x.duration>0?1e9:0);if(s>bs){bs=s;v=x}});if(!v){if(el>'
+    '12000)stamp({status:\'no-video\'});return}try{v.muted=1;v.paused&&v.play().catch(()=>{})}catch(e){}if(v.paused&&!S.play[S.idx]){var pc=D.querySelector(\'.vjs-big-play-but'
+    'ton,.jw-icon-display,.play-button\');if(pc?.offsetWidth>0){S.play[S.idx]=1;pc.click()}}try{[].forEach.call(v.textTracks,tt=>{var lab=(tt.label||\'\')+\' \'+(tt.language||'
+    '\'\');if(/sub|cap/.test(tt.kind)&&!/romanized/i.test(lab)&&/english|bengali|bangla|(^|\\s)(en|bn)(\\s|\$)/i.test(lab))tt.mode=\'showing\'})}catch(e){}var setOrder=ps=>{S.'
+    'order=ps.sort((a,b)=>b.a-a.a).map(p=>p.l);S.pills=S.order;S.order.length||(S.order=[\'GetAV\'])};if(!S.order){var ps=pills();if(ps.length<2&&el<4500)return;setOrder(ps);S'
+    '.idx=0;S.vt=now;S.base={}}else if(S.idx<1&&!S.snaps.length){var ps=pills();if(ps.length>S.order.length){setOrder(ps);S.lo=1;S.rb()}}var fresh=S.net.filter(e=>!S.base[e[0]'
+    ']&&((S.idx<1&&!S.lo)||e[1]>=S.vt-50&&e[1]-S.vt<4500)).map(e=>e[0]);var has=fresh.some(u=>SRE.test(u))||(S.idx<1&&!S.lo&&v.currentSrc&&!/^blob:/.test(v.currentSrc)),waited'
+    '=now-S.vt;if(!(waited>5200||el>17500||waited>2800&&has))return;var tr=[];v.querySelectorAll(\'track\').forEach(t=>tr.push([t.label||\'\',t.srclang||\'\',t.src||\'\']));tr'
+    'y{[].forEach.call(v.textTracks,t=>{if(/sub|cap/.test(t.kind))tr.push([t.label||\'\',t.language||\'\',\'\'])})}catch(e){}var q=[];Q(\'li,span,div,button\').forEach(e=>{var'
+    ' qt=T(e),qm=qt.length<24&&qt.match(/^(?:auto\\s*)?(\\d{3,4})p\\b/i);if(qm&&!q.includes(+qm[1]))q.push(+qm[1])});var an=(pills().find(p=>p.a)||{}).l||\'\';S.snaps.push({l:'
+    'S.order[S.idx],an,lo:S.lo,u:fresh.filter(u=>SRE.test(u)).slice(0,40),s:fresh.filter(u=>VRE.test(u)).slice(0,40),tr:tr.slice(0,24),q,h:v.videoHeight||0,d:Math.round(v.dura'
+    'tion)||0,cs:v.currentSrc||\'\',src:[...v.querySelectorAll(\'source\')].map(s=>s.src)});S.idx++;if(S.idx>=S.order.length||el>17500)return stamp({status:\'ok\',pills:S.pill'
+    's,variants:S.snaps});S.rb();pills().find(p=>p.l===S.order[S.idx])?.el.click();}catch(e){}})()';
+
+class _GetavVariant {
+  _GetavVariant(this.label, this.streamUrl, this.quality, this.subs);
+  final String label;
+  final String streamUrl;
+  final int quality;
+  final List<AdultSubTrack> subs;
+  // U only on the proven uncensored variant itself (an
+  // 'Uncensored 4K' pill legitimately carries U + 2160;
+  // 'Original'/'Censored'/'4K' never do).
+  bool get uncensored => label.toLowerCase().contains('uncensored');
+}
+
+class _GetavResult {
+  const _GetavResult(this.pills, this.variants);
+  final List<String> pills;
+  final List<_GetavVariant> variants;
+}
+
+// In-memory only, success-only, <= 5 min (signed URL expiry is
+// unmeasured); concurrent resolves of one slug share one render
+// so twin variant sources never double-render or starve the
+// 3-slot hidden-page pool.
+final Map<String, _GetavResult> _getavCache = <String, _GetavResult>{};
+final Map<String, DateTime> _getavCacheAt = <String, DateTime>{};
+final Map<String, Future<_GetavResult?>> _getavInFlight =
+    <String, Future<_GetavResult?>>{};
+
+/// [slug, embedUrl] from the browser-proven /<lang>/videos/<slug>
+/// or /<lang>/embed/<slug> shape; slug '' when unproven.
+List<String> _getavSlugEmbed(JavSource source) {
+  for (final String raw in <String>[source.url, source.pageUrl]) {
+    final Uri? uri = Uri.tryParse(raw);
+    if (uri == null || !uri.host.contains('getav')) continue;
+    final List<String> seg =
+        uri.pathSegments.where((String e) => e.isNotEmpty).toList();
+    for (final String kind in const <String>['videos', 'embed']) {
+      final int i = seg.indexOf(kind);
+      if (i >= 0 && i + 1 < seg.length) {
+        final String slug = seg[i + 1];
+        return <String>[slug, 'https://${uri.host}/en/embed/$slug'];
+      }
+    }
+  }
+  return const <String>['', ''];
+}
+
+/// The v2 row, unchanged: one yellow embed row (variant unknown
+/// unless seated data proved it), U only unc-only on the
+/// unknown row matching Where, 2160 only on a seated actual-4K
+/// variant. Extraction failure lands here, never a fake row.
+AdultServer _getavFallbackRow(JavSource source, String embed) {
+  final String v = source.variant.isNotEmpty ? source.variant : 'GetAV';
+  return AdultServer(
+    site: 'getav',
+    pageUrl: source.pageUrl.isNotEmpty ? source.pageUrl : source.url,
+    name: v,
+    embedUrl: embed.isNotEmpty ? embed : source.url,
+    quality: (source.is4k && v.toLowerCase() == '4k') ? 2160 : 0,
+    uncensored: v.toLowerCase().contains('uncensored') ||
+        (v == 'GetAV' && source.uncensored && !source.is4k),
+    rank: 1,
+    referer: source.url,
+    subs: source.subs,
+  )..status = 1;
+}
+
+List<String> _getavStrList(dynamic v) => v is List
+    ? <String>[for (final dynamic e in v) if (e is String) e]
+    : const <String>[];
+
+int _getavInt(dynamic v) => v is num ? v.toInt() : 0;
+
+/// Caption language from label/srclang evidence. Romanized
+/// Bengali is never the Bangla track (returns 'bn-Latn', which
+/// the row contract drops); only en/bn seat.
+String _getavLang(String label, String code) {
+  final String l = label.toLowerCase();
+  final String c = code.toLowerCase();
+  if (l.contains('romanized') || l.contains('romanised')) {
+    return l.contains('bengali') || l.contains('bangla')
+        ? 'bn-Latn'
+        : '';
+  }
+  if (c == 'en' || c.startsWith('en-') || c == 'eng') return 'en';
+  if (c == 'bn' || c.startsWith('bn-') || c == 'ben') return 'bn';
+  if (l.contains('english')) return 'en';
+  if (l.contains('bengali') || l.contains('bangla')) return 'bn';
+  return '';
+}
+
+String _getavFileLang(String url) {
+  final String p = (Uri.tryParse(url)?.path ?? url).toLowerCase();
+  if (p.contains('romanized') || p.contains('romanised')) return '';
+  if (RegExp(r'(^|[/_.\-])(en|eng|english)([/_.\-]|$)').hasMatch(p)) {
+    return 'en';
+  }
+  if (RegExp(r'(^|[/_.\-])(bn|ben|bengali|bangla)([/_.\-]|$)')
+      .hasMatch(p)) {
+    return 'bn';
+  }
+  return '';
+}
+
+bool _getavStreamShape(String u) {
+  final String l = u.toLowerCase();
+  return RegExp(r'\.(m3u8|mpd|mp4|webm|mov)(\?|#|$)').hasMatch(l) ||
+      l.contains('manifest') ||
+      l.contains('master.txt');
+}
+
+bool _getavManifestShape(String u) {
+  final String l = u.toLowerCase();
+  return RegExp(r'\.(m3u8|mpd)(\?|#|$)').hasMatch(l) ||
+      l.contains('manifest') ||
+      l.contains('master.txt');
+}
+
+class _GetavManifest {
+  _GetavManifest(this.url, this.heights, this.subs, this.isMaster);
+  final String url;
+  final List<int> heights;
+  // (lang, label, url) subtitle renditions with a real file URI.
+  final List<(String, String, String)> subs;
+  final bool isMaster;
+}
+
+/// Fetch + parse one manifest the page itself requested, with
+/// the embed as Referer through the native jar (adultGet).
+/// Heights come only from RESOLUTION / Representation height
+/// actually read; a fetch failure keeps the URL seatable (the
+/// probe decides green) with no invented quality.
+Future<_GetavManifest> _getavManifest(
+    String url, String embed, Stopwatch clock) async {
+  final List<int> heights = <int>[];
+  final List<(String, String, String)> subs =
+      <(String, String, String)>[];
+  bool isMaster = false;
+  final int left = 26 - clock.elapsed.inSeconds;
+  if (left < 2) return _GetavManifest(url, heights, subs, isMaster);
+  try {
+    final AdultFetchResult r = await adultGet(url,
+        timeoutSec: left.clamp(2, 6), referer: embed);
+    if (!r.ok) return _GetavManifest(url, heights, subs, isMaster);
+    final String body = r.body;
+    if (body.contains('#EXT-X-STREAM-INF')) isMaster = true;
+    for (final RegExpMatch m
+        in RegExp(r'RESOLUTION=\d+x(\d+)', caseSensitive: false)
+            .allMatches(body)) {
+      final int h = int.tryParse(m.group(1) ?? '') ?? 0;
+      if (h >= 144 && h <= 4320 && !heights.contains(h)) heights.add(h);
+    }
+    if (heights.isEmpty) {
+      for (final RegExpMatch m
+          in RegExp(r'height="(\d+)"').allMatches(body)) {
+        final int h = int.tryParse(m.group(1) ?? '') ?? 0;
+        if (h >= 144 && h <= 4320 && !heights.contains(h)) {
+          heights.add(h);
+        }
+      }
+      if (heights.isNotEmpty) isMaster = true;
+    }
+    for (final String line in body.split('\n')) {
+      if (!line.contains('#EXT-X-MEDIA') ||
+          !line.toUpperCase().contains('TYPE=SUBTITLES')) {
+        continue;
+      }
+      final String name =
+          RegExp(r'NAME="([^"]*)"').firstMatch(line)?.group(1) ?? '';
+      final String lang =
+          RegExp(r'LANGUAGE="([^"]*)"').firstMatch(line)?.group(1) ??
+              '';
+      final String uri =
+          RegExp(r'URI="([^"]*)"').firstMatch(line)?.group(1) ?? '';
+      // In-manifest playlist renditions (segmented WebVTT) are
+      // not seated as file tracks -- ExoPlayer native text
+      // tracks carry those; only a real .vtt/.srt file seats.
+      if (uri.isEmpty ||
+          !RegExp(r'\.(vtt|srt)(\?|#|$)', caseSensitive: false)
+              .hasMatch(uri)) {
+        continue;
+      }
+      final String code = _getavLang(name, lang);
+      if (code != 'en' && code != 'bn') continue;
+      subs.add((
+        code,
+        code == 'en' ? 'English' : 'Bangla',
+        Uri.parse(url).resolve(uri).toString(),
+      ));
+    }
+  } catch (_) {
+    // Manifest unreadable: no heights claimed, probe decides.
+  }
+  return _GetavManifest(url, heights, subs, isMaster);
+}
+
+/// Validate caption candidates (fetch + cue parse) before
+/// seating: a listed-but-dead track must never claim auto-load.
+/// English first, Bangla switchable; label-only tracks (no URL
+/// read) never seat.
+Future<List<AdultSubTrack>> _getavValidateSubs(
+    List<(String, String, String)> cands,
+    String embed,
+    Stopwatch clock) async {
+  final Set<String> seen = <String>{};
+  final List<(String, String, String)> all =
+      <(String, String, String)>[
+    for (final (String, String, String) c in cands)
+      if ((c.$1 == 'en' || c.$1 == 'bn') &&
+          c.$3.startsWith('http') &&
+          seen.add('${c.$1}|${c.$3}'))
+        c,
+  ];
+  // Cap per language, never first-come: six English candidates
+  // must not crowd the proven Bangla candidate out (BUG-4).
+  final List<(String, String, String)> uniq =
+      <(String, String, String)>[
+    ...all.where(((String, String, String) c) => c.$1 == 'en').take(3),
+    ...all.where(((String, String, String) c) => c.$1 == 'bn').take(3),
+  ];
+  if (uniq.isEmpty) return const <AdultSubTrack>[];
+  final List<bool> valid = await Future.wait<bool>(uniq.map(
+      ((String, String, String) c) async {
+    final int left = 26 - clock.elapsed.inSeconds;
+    if (left < 2) return false;
+    try {
+      final AdultFetchResult r = await adultGet(c.$3,
+          timeoutSec: left.clamp(2, 5), referer: embed);
+      return r.ok &&
+          r.body.contains('-->') &&
+          RegExp(r'(?:\d+:)?\d{1,2}:\d{2}[,.]\d{1,3}').hasMatch(r.body);
+    } catch (_) {
+      return false;
+    }
+  }));
+  final Map<String, AdultSubTrack> byLang = <String, AdultSubTrack>{};
+  for (int i = 0; i < uniq.length; i++) {
+    if (!valid[i] || byLang.containsKey(uniq[i].$1)) continue;
+    final String url = uniq[i].$3;
+    byLang[uniq[i].$1] = AdultSubTrack(
+      uniq[i].$1,
+      uniq[i].$1 == 'en' ? 'English' : 'Bangla',
+      url,
+      format: url.toLowerCase().contains('.vtt') ? 'vtt' : 'srt',
+    );
+  }
+  return <AdultSubTrack>[
+    if (byLang['en'] != null) byLang['en']!,
+    if (byLang['bn'] != null) byLang['bn']!,
+  ];
+}
+
+/// One hidden render + Dart validation. Null on any honest
+/// failure (challenge, no video, blob-only, timeout, switch
+/// attribution distrusted) -- caller seats the yellow fallback.
+Future<_GetavResult?> _getavExtract(String embed) async {
+  final Stopwatch clock = Stopwatch()..start();
+  try {
+    assert(_getavStampJs.length <= 4000);
+    final String? rendered = await nativeHiddenPage(embed,
+            waitFor: 'onaGetav:', timeoutSec: 19, initJs: _getavStampJs)
+        .timeout(const Duration(seconds: 21), onTimeout: () => null);
+    if (rendered == null || rendered.isEmpty) return null;
+    final int mark = rendered.indexOf('onaGetav:');
+    if (mark < 0) return null;
+    final int start = rendered.indexOf('{', mark);
+    if (start < 0) return null;
+    int end = rendered.indexOf('</div>', start);
+    if (end < 0) end = rendered.length;
+    final String jsonText = rendered
+        .substring(start, end)
+        .replaceAll('&amp;', '&')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&#39;', "'")
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>');
+    final dynamic decoded = jsonDecode(jsonText);
+    if (decoded is! Map || decoded['status'] != 'ok') return null;
+    final List<String> pills = _getavStrList(decoded['pills']);
+    final dynamic rawVariants = decoded['variants'];
+    if (rawVariants is! List) return null;
+    final List<_GetavVariant> out = <_GetavVariant>[];
+    final Set<String> seenLabels = <String>{};
+    final Set<String> seenStreamPaths = <String>{};
+    String prevCs = '';
+    Set<String> prevSrc = <String>{};
+    int prevVideoHeight = 0;
+    for (int vi = 0; vi < rawVariants.length; vi++) {
+      final dynamic raw = rawVariants[vi];
+      if (raw is! Map) continue;
+      final String rawLabel = '${raw['l'] ?? ''}'.trim();
+      // Label only from an actual pill/source UI element (or
+      // plain 'GetAV' when none was read): never a word found
+      // in body/title text, so U can never be guessed (BUG-3).
+      final String label = RegExp(
+                  r'^(uncensored( 4k)?|4k( uncensored)?|censored|original( \(censored\))?|getav)$',
+                  caseSensitive: false)
+              .hasMatch(rawLabel)
+          ? rawLabel
+          : 'GetAV';
+      final String cs = '${raw['cs'] ?? ''}';
+      final List<String> srcs = _getavStrList(raw['src']);
+      final Set<String> beforeSrc = prevSrc;
+      final bool csChanged = cs.isNotEmpty && cs != prevCs;
+      final String an = '${raw['an'] ?? ''}'.trim();
+      final List<String> freshUrls = _getavStrList(raw['u']);
+      // Late-pill re-sort (R1): the stamp reset base/timestamps
+      // when this pill appeared after the order was set, so
+      // freshUrls holds only streams fetched after the re-sort.
+      final bool lateOrder = _getavInt(raw['lo']) > 0;
+      // Previous snapshot's frame height, recorded for every
+      // variant (even unconfirmed) for stale-frame distrust.
+      final int snapVideoHeight = _getavInt(raw['h']);
+      final int prevH = prevVideoHeight;
+      prevVideoHeight = snapVideoHeight;
+      // Switch confirmation (BUG-2/6, R1): the default variant
+      // is proven only when it is the sole variant or the
+      // active pill names it (active-detection miss = yellow,
+      // never a guessed label on the default stream; an active
+      // pill naming a DIFFERENT label distrusts even a sole
+      // pill -- the label is stale). After a late-pill re-sort
+      // the earlier default stream is in the reset base, so
+      // only a stream fetched after the re-sort confirms the
+      // new label: the old stream never seats under a new
+      // U/4K label, it seats yellow instead. A clicked variant
+      // only when a fresh media url was fetched after its
+      // click and/or currentSrc changed. A slow/failed click
+      // with neither seats yellow beside proven rows; nothing
+      // is nuked whole, stale streams never borrow.
+      final bool confirmed = vi == 0
+          ? ((pills.length <= 1 &&
+                  (an.isEmpty ||
+                      an.toLowerCase() == label.toLowerCase())) ||
+              an.toLowerCase() == label.toLowerCase()) &&
+              (!lateOrder || freshUrls.isNotEmpty)
+          : (freshUrls.isNotEmpty || csChanged);
+      prevCs = cs;
+      prevSrc = srcs.toSet();
+      if (!seenLabels.add(label.toLowerCase())) continue;
+      // Preview-length metadata: not the full video, never seat.
+      final int duration = _getavInt(raw['d']);
+      if (duration > 0 && duration < 120) continue;
+      if (!confirmed) continue;
+      final List<String> candidates = <String>[];
+      for (final String u in <String>[
+        ...freshUrls,
+        // Stale currentSrc/<source> from the previous variant
+        // is never a candidate under this label: after a
+        // switch only a CHANGED currentSrc / new source
+        // element counts (BUG-2); after a late-pill re-sort
+        // currentSrc/<source> count only when they are
+        // themselves in the post-re-sort fresh set (R1) --
+        // the still-playing earlier stream is not a candidate
+        // under the late pill's label.
+        if (lateOrder
+            ? freshUrls.contains(cs)
+            : (vi == 0 || csChanged))
+          cs,
+        ...srcs.where((String u) => lateOrder
+            ? freshUrls.contains(u)
+            : (vi == 0 || !beforeSrc.contains(u))),
+      ]) {
+        final String l = u.toLowerCase();
+        if (!u.startsWith('http') ||
+            l.startsWith('blob:') ||
+            candidates.contains(u) ||
+            !_getavStreamShape(u) ||
+            _isJunkStreamUrl(u) ||
+            isAdStreamUrl(u) ||
+            l.contains('preview') ||
+            l.contains('preroll') ||
+            (l.contains('getav') &&
+                (l.contains('/embed/') || l.contains('/videos/')))) {
+          continue;
+        }
+        candidates.add(u);
+      }
+      if (candidates.isEmpty) continue;
+      final List<String> manifests = candidates
+          .where(_getavManifestShape)
+          .take(3)
+          .toList();
+      // currentSrc leads only for the default variant: after a
+      // pill switch it can still hold the PREVIOUS variant's
+      // file, and seating that under the new label is exactly
+      // the mislabel attribution discipline exists to prevent.
+      final List<String> files = candidates
+          .where((String u) => !_getavManifestShape(u))
+          .toList()
+        ..sort((String a, String b) => vi == 0
+            ? (b == cs ? 1 : 0).compareTo(a == cs ? 1 : 0)
+            : 0);
+      String streamUrl = '';
+      List<int> heights = const <int>[];
+      List<(String, String, String)> manifestSubs =
+          const <(String, String, String)>[];
+      if (manifests.isNotEmpty) {
+        final List<_GetavManifest> parsed =
+            await Future.wait<_GetavManifest>(manifests.map(
+                (String u) => _getavManifest(u, embed, clock)));
+        // Master manifest wins (keeps quality switching + sub
+        // renditions); else a manifest with read heights; else
+        // the first manifest the page fetched. A manifest
+        // whose path a previous variant already seated (late
+        // fetch from that variant) never wins over a fresh
+        // one for this label.
+        final List<_GetavManifest> freshParsed = parsed
+            .where((_GetavManifest m) {
+              final Uri? mu = Uri.tryParse(m.url);
+              final String mp = mu == null
+                  ? m.url
+                  : '${mu.scheme}://${mu.host}${mu.path}';
+              return !seenStreamPaths.contains(mp);
+            })
+            .toList();
+        final List<_GetavManifest> pool =
+            freshParsed.isNotEmpty ? freshParsed : parsed;
+        _GetavManifest chosen = pool.first;
+        for (final _GetavManifest m in pool) {
+          if (m.isMaster) {
+            chosen = m;
+            break;
+          }
+          if (m.heights.isNotEmpty) chosen = m;
+        }
+        streamUrl = chosen.url;
+        heights = chosen.heights;
+        manifestSubs = chosen.subs;
+      } else if (files.isNotEmpty) {
+        streamUrl = files.first;
+      }
+      if (streamUrl.isEmpty) continue;
+      // Two labels resolving to one stream (same host+path,
+      // query token ignored -- a re-signed URL of the previous
+      // variant's file must not defeat this) = this switch is
+      // unproven: this variant seats yellow, proven rows keep
+      // theirs; the whole extraction is never nuked (BUG-2).
+      final Uri? streamUri = Uri.tryParse(streamUrl);
+      final String streamPath = streamUri == null
+          ? streamUrl
+          : '${streamUri.scheme}://${streamUri.host}${streamUri.path}';
+      if (!seenStreamPaths.add(streamPath)) continue;
+      // Quality-menu labels are DOM text: a stale menu can
+      // still show the previous variant's 2160p entry, so a
+      // label alone may support at most 1080 (BUG-5), and a
+      // measured videoHeight beats a label (R5: a 1080 menu
+      // option over a measured 720 frame claims 720). 2160
+      // seats only from manifest RESOLUTION actually read
+      // (heights) or a measured videoHeight >= 2000 that is
+      // not simply the previous variant's unchanged frame
+      // (stale-frame distrust: equal to prev = capped by the
+      // label rule, honest under-claim). After a late-pill
+      // re-sort the frame/menu may still be the earlier
+      // variant's, so only manifest heights claim quality.
+      final List<int> labelHeights = <int>[
+        for (final dynamic e in (raw['q'] is List ? raw['q'] as List : const <dynamic>[]))
+          if (e is num && e.toInt() >= 144 && e.toInt() <= 1080)
+            e.toInt(),
+      ];
+      final int videoHeight = snapVideoHeight;
+      int quality = 0;
+      if (heights.isNotEmpty) {
+        quality = heights.reduce((int a, int b) => a > b ? a : b);
+      } else if (!lateOrder &&
+          videoHeight >= 144 &&
+          videoHeight <= 4320 &&
+          (videoHeight < 2000 ||
+              vi == 0 ||
+              videoHeight != prevH)) {
+        quality = videoHeight;
+      } else if (!lateOrder && labelHeights.isNotEmpty) {
+        quality =
+            labelHeights.reduce((int a, int b) => a > b ? a : b);
+      }
+      // Subtitle candidates: track files first (label/srclang
+      // evidence), manifest renditions, then caption files the
+      // page fetched for this variant (language from filename
+      // only when it plainly says en/bn).
+      final List<(String, String, String)> subCands =
+          <(String, String, String)>[];
+      final List<String> freshSubs = _getavStrList(raw['s']);
+      final dynamic tracks = raw['tr'];
+      if (tracks is List) {
+        for (final dynamic t in tracks) {
+          if (t is! List || t.length < 3) continue;
+          final String code = _getavLang('${t[0]}', '${t[1]}');
+          final String src = '${t[2]}';
+          // After a late-pill re-sort a <track> element may
+          // still be the earlier variant's: it seats only when
+          // its file was itself fetched after the re-sort (R1).
+          if ((code == 'en' || code == 'bn') &&
+              src.startsWith('http') &&
+              (!lateOrder || freshSubs.contains(src))) {
+            subCands.add((
+              code,
+              code == 'en' ? 'English' : 'Bangla',
+              src,
+            ));
+          }
+        }
+      }
+      subCands.addAll(manifestSubs);
+      for (final String u in freshSubs) {
+        final String code = _getavFileLang(u);
+        if (code == 'en' || code == 'bn') {
+          subCands.add((
+            code,
+            code == 'en' ? 'English' : 'Bangla',
+            u,
+          ));
+        }
+      }
+      // No cross-variant caption reuse (BUG-4): a track seats
+      // for this variant only when its file URL is present in
+      // THIS variant's snapshot (track element, manifest
+      // rendition, or caption fetched after its click) and
+      // validates. A label-only track never borrows the
+      // previous variant's proven Bangla/English file.
+      final List<AdultSubTrack> subs =
+          await _getavValidateSubs(subCands, embed, clock);
+      out.add(_GetavVariant(label, streamUrl, quality, subs));
+    }
+    if (out.isEmpty && pills.length <= 1) return null;
+    return _GetavResult(pills, out);
+  } catch (_) {
+    return null;
+  }
+}
+
+Future<_GetavResult?> _getavExtractCached(String slug, String embed) {
+  final DateTime? at = _getavCacheAt[slug];
+  if (at != null &&
+      DateTime.now().difference(at) < const Duration(minutes: 5)) {
+    return Future<_GetavResult?>.value(_getavCache[slug]);
+  }
+  final Future<_GetavResult?>? running = _getavInFlight[slug];
+  if (running != null) return running;
+  final Future<_GetavResult?> fut = _getavExtract(embed).then(
+      (_GetavResult? r) {
+    // Cache proven extractions only: an all-unconfirmed
+    // result (yellow pill rows) must not block a retry.
+    if (r != null && r.variants.isNotEmpty) {
+      _getavCache[slug] = r;
+      _getavCacheAt[slug] = DateTime.now();
+    }
+    return r;
+  }).whenComplete(() {
+    _getavInFlight.remove(slug);
+  });
+  _getavInFlight[slug] = fut;
+  return fut;
+}
+
+Future<List<AdultServer>> resolveGetavSource(JavSource source) async {
+  final List<String> se = _getavSlugEmbed(source);
+  final String slug = se[0];
+  final String embed = se[1];
+  if (slug.isEmpty) {
+    return <AdultServer>[_getavFallbackRow(source, source.url)];
+  }
+  // Inside raceResolve's 30 s per-source cap: render <= 21 s,
+  // validation budgeted to 26 s, hard stop 27 s -- a slow
+  // extraction seats the yellow fallback instead of being
+  // discarded whole, and other lanes are never starved (one
+  // render per title, deduped per slug).
+  _GetavResult? result;
+  try {
+    result = await _getavExtractCached(slug, embed)
+        .timeout(const Duration(seconds: 27), onTimeout: () => null);
+  } catch (_) {
+    result = null;
+  }
+  if (result == null ||
+      (result.variants.isEmpty && result.pills.length <= 1)) {
+    return <AdultServer>[_getavFallbackRow(source, embed)];
+  }
+  final List<AdultServer> rows = <AdultServer>[
+    for (final _GetavVariant v in result.variants)
+      AdultServer(
+        site: 'getav',
+        pageUrl:
+            source.pageUrl.isNotEmpty ? source.pageUrl : source.url,
+        // Actual variant row as the site names it: Uncensored
+        // (U), Original/Censored (no U), 4K (no U unless that
+        // variant itself is the uncensored one). Quality is
+        // measured for THIS variant only -- 2160 never from
+        // the seat flag alone. Referer is the embed page the
+        // player sat on; green only from raceResolve's probe.
+        name: v.label,
+        streamUrl: v.streamUrl,
+        embedUrl: embed,
+        quality: v.quality,
+        // U only on the proven uncensored variant itself;
+        // a plain 'GetAV' row (no pill read) follows the v2
+        // unc-only rule matching Where, never body text.
+        uncensored: v.uncensored ||
+            (v.label == 'GetAV' &&
+                source.uncensored &&
+                !source.is4k),
+        rank: 1,
+        referer: embed,
+        // Only this variant's validated extracted tracks seat
+        // (R2): unvalidated catalogue source.subs never
+        // resurrect per variant; they stay solely on the
+        // single fallback row.
+        subs: v.subs,
+      )..status = 1,
+  ];
+  // A pill the extraction could not stream (switch failed /
+  // blob-only variant) still seats as its own honest yellow
+  // embed row beside the proven rows, never silently dropped
+  // and never borrowing another variant's stream.
+  if (result.pills.length > 1) {
+    for (final String pill in result.pills) {
+      final bool seated = result.variants.any((_GetavVariant v) =>
+          v.label.toLowerCase() == pill.toLowerCase());
+      if (seated) continue;
+      rows.add(AdultServer(
+        site: 'getav',
+        pageUrl:
+            source.pageUrl.isNotEmpty ? source.pageUrl : source.url,
+        name: pill,
+        embedUrl: embed,
+        quality: 0,
+        uncensored: pill.toLowerCase().contains('uncensored'),
+        rank: 1,
+        referer: embed,
+        // No subs on the unproven yellow row (R2): catalogue
+        // tracks were never validated for this variant.
+      )..status = 1);
+    }
+  }
+  return rows;
+}
+
+/// JavLeak / Abyss resolver (Ruposh 2027-01-02 03:40:
+/// "System ta kore daw, jeno 1080p pawa jay"). Phone evidence:
+/// the Abyss player locks 720/1080 to 360p while the ad
+/// blocker is ON (DSAM-030 / NSFS-216 / DASS-223 played 360p),
+/// so the embed player itself can never be the 1080p route
+/// and disabling the blocker / showing ads is not an option.
+///
+/// Route chosen on evidence, NOT the GetAV hidden-WebView
+/// stamp: EXTRACTOR.md + extractor.py prove the Abyss media
+/// blob decrypts deterministically from public embed fields
+/// only (user_id:slug:md5_id -> MD5 hex -> AES-256-CTR),
+/// 8,395/8,398 embeds extraction-ok, real per-rung label /
+/// res_id / size / codec / domains. Dart therefore fetches
+/// the public embed page, decrypts in-app (existing
+/// _aes256Block + the MD5 below, no new package, no player
+/// JS, no ads, ad blocker untouched), builds the player's
+/// own no-service-worker whole-file "sora" URL per rung
+/// (cp() in the public player JS) and probes it before any
+/// green dot. No login/VIP bypass, no cookie/token/header
+/// reading: embed page + public fields only, exactly the
+/// extractor.py proof. A hidden WebView would instead run
+/// the ad-locked player and could only observe the 360p
+/// the lock allows.
+///
+/// Honesty rules: row quality = decrypted rung label capped
+/// by the seat measured label (JavSource.qualityHint) and by
+/// the mp4 tkhd height when the probe head carries moov;
+/// never upgraded, Origin/unknown label = quality 0. Green
+/// only on a Range probe answering 200/206 + ftyp (+ exact
+/// Content-Range total == decrypted size when the host sends
+/// it). 403/timeout = yellow (unknown, tap still tries),
+/// red only when Dart AND native-jar probes both answer
+/// 404/410. AV1 rungs cap at yellow even when the probe
+/// passes: ftyp proves the file, not phone AV1 decode
+/// (DSAM-030's 1080p is AV1, its best h264 is 720p), so a
+/// proven h264 rung heads Play Now and the AV1 row is a
+/// manual tap; auto-next falls back on a decode error.
+/// Extraction failure seats ONE yellow embed row, quality 0
+/// (never a fake 1080 label); _resolveEmbedServer skips
+/// javleak so that row is never generic-scraped into the
+/// ad-locked player. Stream URLs are generated at resolve
+/// time and cached in memory <= 5 min per slug only, never
+/// seated into the catalogue (domains/services rotate).
+
+const List<int> _abyssMd5S = <int>[
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+const List<int> _abyssMd5K = <int>[
+  0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
+  0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+  0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+  0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+  0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+  0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+  0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+  0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+  0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+  0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+  0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
+  0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+  0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
+  0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+  0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+  0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+];
+
+/// Pure-Dart MD5 (RFC 1321), no crypto package in the app.
+/// Abyss key derivation only; never a password hash.
+Uint8List _abyssMd5(List<int> input) {
+  int a0 = 0x67452301, b0 = 0xefcdab89;
+  int c0 = 0x98badcfe, d0 = 0x10325476;
+  final int padded = ((input.length + 9 + 63) ~/ 64) * 64;
+  final Uint8List msg = Uint8List(padded)..setAll(0, input);
+  msg[input.length] = 0x80;
+  ByteData.view(msg.buffer)
+      .setUint64(padded - 8, input.length * 8, Endian.little);
+  final List<int> m = List<int>.filled(16, 0);
+  for (int chunk = 0; chunk < padded; chunk += 64) {
+    for (int i = 0; i < 16; i++) {
+      final int o = chunk + i * 4;
+      m[i] = msg[o] |
+          (msg[o + 1] << 8) |
+          (msg[o + 2] << 16) |
+          (msg[o + 3] << 24);
+    }
+    int a = a0, b = b0, c = c0, d = d0;
+    for (int i = 0; i < 64; i++) {
+      int f;
+      int g;
+      if (i < 16) {
+        f = (b & c) | (~b & d);
+        g = i;
+      } else if (i < 32) {
+        f = (d & b) | (~d & c);
+        g = (5 * i + 1) % 16;
+      } else if (i < 48) {
+        f = b ^ c ^ d;
+        g = (3 * i + 5) % 16;
+      } else {
+        f = c ^ (b | ~d);
+        g = (7 * i) % 16;
+      }
+      final int sum =
+          (a + (f & 0xffffffff) + _abyssMd5K[i] + m[g]) & 0xffffffff;
+      final int s = _abyssMd5S[i];
+      final int rot = ((sum << s) | (sum >> (32 - s))) & 0xffffffff;
+      final int tmp = d;
+      d = c;
+      c = b;
+      b = (b + rot) & 0xffffffff;
+      a = tmp;
+    }
+    a0 = (a0 + a) & 0xffffffff;
+    b0 = (b0 + b) & 0xffffffff;
+    c0 = (c0 + c) & 0xffffffff;
+    d0 = (d0 + d) & 0xffffffff;
+  }
+  final Uint8List out = Uint8List(16);
+  final ByteData bd = ByteData.view(out.buffer);
+  bd.setUint32(0, a0, Endian.little);
+  bd.setUint32(4, b0, Endian.little);
+  bd.setUint32(8, c0, Endian.little);
+  bd.setUint32(12, d0, Endian.little);
+  return out;
+}
+
+/// Player expandKey + AES-256-CTR (WebCrypto length 128,
+/// big-endian counter): key = MD5 hex ascii (32 bytes),
+/// IV = first 16 hex chars. CTR is symmetric, so this both
+/// decrypts the media blob and encrypts sora plaintexts.
+Uint8List _abyssCtr(List<int> keyInput, List<int> data) {
+  final String hex = _abyssMd5(keyInput)
+      .map((int b) => b.toRadixString(16).padLeft(2, '0'))
+      .join();
+  final Uint8List key = Uint8List.fromList(utf8.encode(hex));
+  final Uint8List counter = Uint8List.fromList(key.sublist(0, 16));
+  final Uint8List out = Uint8List(data.length);
+  for (int off = 0; off < data.length; off += 16) {
+    final Uint8List ks = _aes256Block(key, counter);
+    final int n = min(16, data.length - off);
+    for (int i = 0; i < n; i++) {
+      out[off + i] = data[off + i] ^ ks[i];
+    }
+    for (int i = 15; i >= 0; i--) {
+      counter[i] = (counter[i] + 1) & 0xff;
+      if (counter[i] != 0) break;
+    }
+  }
+  return out;
+}
+
+/// Sora signed-hash (player bV()/aZ()): double base64 of the
+/// AES-CTR ciphertext, '=' stripped. Numeric key quirk: the
+/// MD5 input is the digit VALUES as bytes, not ascii digits.
+String _abyssSoraHash(String plain, int size) {
+  final List<int> digitBytes =
+      '$size'.codeUnits.map((int c) => c - 48).toList();
+  final String inner =
+      base64Encode(_abyssCtr(digitBytes, utf8.encode(plain)))
+          .replaceAll('=', '');
+  return base64Encode(utf8.encode(inner)).replaceAll('=', '');
+}
+
+class _AbyssRung {
+  _AbyssRung(this.name, this.url, this.quality, this.status,
+      this.rank);
+  final String name;
+  final String url;
+  final int quality;
+  final int status;
+  final int rank;
+}
+
+final Map<String, List<_AbyssRung>> _abyssCache =
+    <String, List<_AbyssRung>>{};
+final Map<String, DateTime> _abyssCacheAt = <String, DateTime>{};
+final Map<String, Future<List<_AbyssRung>?>> _abyssInFlight =
+    <String, Future<List<_AbyssRung>?>>{};
+
+/// Seated JavLeak embed host kinds (seat 0d80e036): Abyss
+/// rows ride the decrypt resolver; Mixdrop rows (98 proven,
+/// incl. the mdy48tn97.com Mixdrop mirror, ADN-503) ride
+/// the generic catalogue-embed extractor, which re-extracts
+/// the packed wurl at play time (expires ~6 h). Any other
+/// JavLeak host stays an honest yellow embed row.
+bool _isAbyssEmbedUrl(String url) {
+  final String host = _hostOf(url);
+  return host == 'abyssplayer.com' ||
+      host.endsWith('.abyssplayer.com');
+}
+
+bool _isMixdropEmbedUrl(String url) {
+  final String host = _hostOf(url);
+  return host.contains('mixdrop') ||
+      host.contains('mixdroop') ||
+      host.contains('m1xdrop') ||
+      host.contains('mxdrop') ||
+      host == 'mdy48tn97.com';
+}
+
+/// [slug, embedUrl] from a seated Abyss embed URL
+/// (player.abyssplayer.com / abyssplayer.com /
+/// play.abyssplayer.com, one slug segment). Slug '' when
+/// the seated URL is not that proven shape.
+List<String> _abyssSlugEmbed(JavSource source) {
+  for (final String raw in <String>[source.url, source.pageUrl]) {
+    final Uri? uri = Uri.tryParse(raw);
+    if (uri == null) continue;
+    final String host = uri.host.toLowerCase();
+    if (host != 'abyssplayer.com' &&
+        !host.endsWith('.abyssplayer.com')) {
+      continue;
+    }
+    final List<String> seg =
+        uri.pathSegments.where((String e) => e.isNotEmpty).toList();
+    if (seg.length == 1) {
+      return <String>[seg[0], 'https://$host/${seg[0]}'];
+    }
+  }
+  return const <String>['', ''];
+}
+
+AdultServer _abyssFallbackRow(JavSource source, String embed) {
+  return AdultServer(
+    site: 'javleak',
+    pageUrl: source.pageUrl.isNotEmpty ? source.pageUrl : source.url,
+    name: 'JavLeak',
+    embedUrl: embed.isNotEmpty ? embed : source.url,
+    // Quality 0: extraction failed, no rung was measured on
+    // this phone, so no 1080/720/360 label is claimed.
+    quality: 0,
+    uncensored: source.uncensored,
+    rank: 1,
+    referer: source.url,
+  )..status = 1;
+}
+
+/// mp4 tkhd height from a probe head (moov-faststart files),
+/// 0 when moov is not in the head. Max over tracks (audio
+/// tkhd height is 0). This caps, never upgrades, the label.
+int _abyssTkhdHeight(List<int> bytes) {
+  int u32(int o) =>
+      (bytes[o] << 24) |
+      (bytes[o + 1] << 16) |
+      (bytes[o + 2] << 8) |
+      bytes[o + 3];
+  int best = 0;
+  for (int i = 4; i + 4 <= bytes.length; i++) {
+    if (bytes[i] != 0x74 || // t
+        bytes[i + 1] != 0x6b || // k
+        bytes[i + 2] != 0x68 || // h
+        bytes[i + 3] != 0x64) {
+      continue; // d
+    }
+    final int boxStart = i - 4;
+    final int boxSize = u32(boxStart);
+    // Real tkhd: small box, version 0/1 + zero flags after
+    // the type. Guards against 'tkhd' bytes inside mdat
+    // capping a rung on compressed-data coincidence.
+    if (boxSize < 32 ||
+        boxSize > 256 ||
+        boxStart + boxSize > bytes.length ||
+        (bytes[i + 4] != 0 && bytes[i + 4] != 1) ||
+        bytes[i + 5] != 0 ||
+        bytes[i + 6] != 0 ||
+        bytes[i + 7] != 0) {
+      continue;
+    }
+    // tkhd ends with width/height as 16.16 fixed point.
+    final int h = u32(boxStart + boxSize - 4) >> 16;
+    if (h >= 144 && h <= 4320 && h > best) best = h;
+  }
+  return best;
+}
+
+/// Range-probe one sora URL: (status, tkhdHeight). Green
+/// (2) only on 200/206 + ftyp and, when Content-Range is
+/// sent, its total exactly the decrypted rung size (the
+/// stream IS that rung's file, not a same-host substitute).
+/// Dart first (headers + tkhd), native jar second exactly
+/// as the player fetches (Noodle/KVS precedent: a cookieless
+/// Dart 403 must not demote a playable row to red).
+Future<(int, int)> _abyssProbe(
+    String url, String embed, int size, Stopwatch clock) async {
+  int leftSec() => 24 - clock.elapsed.inSeconds;
+  bool dartDead = false;
+  int tkhd = 0;
+  if (leftSec() > 2) {
+    final HttpClient client = HttpClient()
+      ..connectionTimeout =
+          Duration(seconds: min(6, leftSec()))
+      ..userAgent = _ua;
+    try {
+      final HttpClientRequest req = await client
+          .getUrl(Uri.parse(url))
+          .timeout(Duration(seconds: min(6, leftSec())));
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-131071');
+      req.headers.set(HttpHeaders.refererHeader, embed);
+      req.headers.set('Origin', 'https://player.abyssplayer.com');
+      final HttpClientResponse res =
+          await req.close().timeout(Duration(seconds: min(6, leftSec())));
+      if (res.statusCode == 404 || res.statusCode == 410) {
+        dartDead = true;
+      }
+      final BytesBuilder bytes = BytesBuilder(copy: false);
+      await for (final List<int> chunk
+          in res.timeout(Duration(seconds: min(6, leftSec())))) {
+        bytes.add(chunk);
+        if (bytes.length >= 131072) break;
+      }
+      final List<int> body = bytes.takeBytes();
+      final bool ftyp = body.length > 8 &&
+          String.fromCharCodes(body.sublist(4, 8)) == 'ftyp';
+      if ((res.statusCode == 200 || res.statusCode == 206) && ftyp) {
+        tkhd = _abyssTkhdHeight(body);
+        final String range =
+            res.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+        final int total =
+            int.tryParse(range.split('/').last.trim()) ?? 0;
+        if (total == 0 || total == size) return (2, tkhd);
+        // Right magic, wrong file size: not this rung.
+        return (1, tkhd);
+      }
+    } catch (_) {
+      // Transport/403/timeout is unknown, never dead.
+    } finally {
+      client.close(force: true);
+    }
+  }
+  if (leftSec() > 2) {
+    try {
+      final Map<dynamic, dynamic>? native = await nativeHttpText(
+              url,
+              referer: embed,
+              headers: const <String, String>{
+                'Range': 'bytes=0-1023'
+              },
+              timeoutSec: min(5, leftSec()))
+          .timeout(Duration(seconds: min(6, leftSec())),
+              onTimeout: () => null);
+      final int status = (native?['status'] as num?)?.toInt() ?? 0;
+      final String body = '${native?['body'] ?? ''}';
+      if ((status == 200 || status == 206) &&
+          body.length >= 8 &&
+          body.substring(4, 8) == 'ftyp') {
+        return (2, tkhd);
+      }
+      if ((status == 404 || status == 410) && dartDead) {
+        return (0, tkhd);
+      }
+    } catch (_) {}
+  }
+  return (1, tkhd);
+}
+
+Future<List<_AbyssRung>?> _abyssExtract(
+    JavSource source, String slug, String embed) async {
+  final Stopwatch clock = Stopwatch()..start();
+  // Embed fetch is flaky (extractor.py: IncompleteRead on
+  // ~1/4 of tries): one retry, both inside the race cap.
+  Map<dynamic, dynamic>? datas;
+  for (int attempt = 0; attempt < 2 && datas == null; attempt++) {
+    final int left = 24 - clock.elapsed.inSeconds;
+    if (left < 4) break;
+    final AdultFetchResult r = await adultGet(embed,
+        timeoutSec: min(7, left),
+        referer: source.pageUrl.isNotEmpty
+            ? source.pageUrl
+            : 'https://javleak.com/');
+    if (!r.ok) continue;
+    final RegExpMatch? m =
+        RegExp(r'const datas\s*=\s*"([^"]+)"').firstMatch(r.body);
+    if (m == null) continue;
+    try {
+      // atob() binary string: byte == code unit (latin-1),
+      // a UTF-8 decode would corrupt the media cipher bytes.
+      String b64 = m.group(1)!.trim();
+      while (b64.length % 4 != 0) {
+        b64 += '=';
+      }
+      final String raw = String.fromCharCodes(base64Decode(b64));
+      final dynamic decoded = jsonDecode(raw);
+      if (decoded is Map) datas = decoded;
+    } catch (_) {}
+  }
+  if (datas == null) return null;
+  final String dSlug = '${datas['slug'] ?? ''}'.trim();
+  final String md5Id = '${datas['md5_id'] ?? ''}'.trim();
+  final String userId = '${datas['user_id'] ?? ''}'.trim();
+  final dynamic mediaRaw = datas['media'];
+  if (dSlug.isEmpty || md5Id.isEmpty || userId.isEmpty) return null;
+  Map<dynamic, dynamic>? media;
+  if (mediaRaw is Map) {
+    media = mediaRaw;
+  } else if (mediaRaw is String && mediaRaw.isNotEmpty) {
+    try {
+      final List<int> cipher =
+          mediaRaw.codeUnits.map((int c) => c & 0xff).toList();
+      final Uint8List plain = _abyssCtr(
+          utf8.encode('$userId:$dSlug:$md5Id'), cipher);
+      final dynamic decoded = jsonDecode(utf8.decode(plain));
+      if (decoded is Map) media = decoded;
+    } catch (_) {}
+  }
+  if (media == null) return null;
+  final dynamic mp4Raw = media['mp4'];
+  if (mp4Raw is! Map) return null;
+  final List<String> domains = <String>[
+    if (mp4Raw['domains'] is List)
+      for (final dynamic d in mp4Raw['domains'] as List<dynamic>)
+        if ('$d'.trim().isNotEmpty)
+          '$d'
+              .trim()
+              .replaceFirst(RegExp(r'^https?://'), '')
+              .split('/')
+              .first,
+  ];
+  final List<String> services = <String>[
+    if (media['services'] is List)
+      for (final dynamic s in media['services'] as List<dynamic>)
+        if ('$s'.trim().isNotEmpty) '$s'.trim(),
+  ];
+  if (domains.isEmpty) return null;
+  // One row per (quality, codec), largest file wins (DASS-223
+  // seats two h264 1080p encodes; the smaller twin is the
+  // same rung, host rotation below is its rescue, not a
+  // duplicate Source row).
+  final Map<String, Map<dynamic, dynamic>> byRung =
+      <String, Map<dynamic, dynamic>>{};
+  final dynamic sourcesRaw = mp4Raw['sources'];
+  if (sourcesRaw is! List) return null;
+  for (final dynamic s in sourcesRaw) {
+    if (s is! Map) continue;
+    if (s['status'] == false) continue;
+    final int size = s['size'] is num
+        ? (s['size'] as num).toInt()
+        : int.tryParse('${s['size'] ?? ''}') ?? 0;
+    final String resId = '${s['res_id'] ?? ''}'.trim();
+    if (size <= 0 || resId.isEmpty) continue;
+    final String label = '${s['label'] ?? ''}'.trim();
+    final int q = int.tryParse(
+            RegExp(r'^(\d{3,4})p', caseSensitive: false)
+                    .firstMatch(label)
+                    ?.group(1) ??
+                '') ??
+        0;
+    final String codec = '${s['codec'] ?? ''}'.trim().toLowerCase();
+    final String key = '$q|$codec';
+    final Map<dynamic, dynamic>? old = byRung[key];
+    if (old == null ||
+        size >
+            (old['size'] is num
+                ? (old['size'] as num).toInt()
+                : int.tryParse('${old['size'] ?? ''}') ?? 0)) {
+      byRung[key] = s;
+    }
+  }
+  if (byRung.isEmpty) return null;
+  final List<Map<dynamic, dynamic>> rungs = byRung.values.toList()
+    ..sort((Map<dynamic, dynamic> a, Map<dynamic, dynamic> b) {
+      int qOf(Map<dynamic, dynamic> s) =>
+          int.tryParse(RegExp(r'^(\d{3,4})p', caseSensitive: false)
+                  .firstMatch('${s['label'] ?? ''}')
+                  ?.group(1) ??
+              '') ??
+          0;
+      if (qOf(a) != qOf(b)) return qOf(b).compareTo(qOf(a));
+      final bool aAv1 = '${a['codec'] ?? ''}'.toLowerCase() == 'av1';
+      final bool bAv1 = '${b['codec'] ?? ''}'.toLowerCase() == 'av1';
+      return (aAv1 ? 1 : 0) - (bAv1 ? 1 : 0);
+    });
+  final int hint = source.qualityHint;
+  Future<_AbyssRung> build(Map<dynamic, dynamic> s) async {
+    final String label = '${s['label'] ?? ''}'.trim();
+    int quality = int.tryParse(
+            RegExp(r'^(\d{3,4})p', caseSensitive: false)
+                    .firstMatch(label)
+                    ?.group(1) ??
+                '') ??
+        0;
+    if (hint > 0 && quality > hint) quality = hint;
+    final String codec = '${s['codec'] ?? ''}'.trim().toLowerCase();
+    final bool av1 = codec == 'av1';
+    final int size = s['size'] is num
+        ? (s['size'] as num).toInt()
+        : int.tryParse('${s['size'] ?? ''}') ?? 0;
+    final String resId = '${s['res_id']}'.trim();
+    final String sub = '${s['sub'] ?? ''}'.trim();
+    String domain = domains.firstWhere(
+        (String d) => sub.isNotEmpty && d.contains(sub),
+        orElse: () => domains.first);
+    final String hash = _abyssSoraHash(
+        '/mp4/$md5Id/$resId/$size?v=$dSlug', size);
+    String urlFor(String host) => 'https://$host/sora/$size/$hash';
+    (int, int) probe =
+        await _abyssProbe(urlFor(domain), embed, size, clock);
+    String url = urlFor(domain);
+    if (probe.$1 != 2 && clock.elapsed.inSeconds < 16) {
+      // Host rotation (player rotates services labels per
+      // chunk): one rotated host rescue before yellow.
+      final String suffix = domain.contains('.')
+          ? domain.substring(domain.indexOf('.') + 1)
+          : '';
+      for (final String svc in services) {
+        if (suffix.isEmpty || domain.startsWith('$svc.')) continue;
+        final String alt = '$svc.$suffix';
+        final (int, int) altProbe =
+            await _abyssProbe(urlFor(alt), embed, size, clock);
+        if (altProbe.$1 == 2) {
+          probe = altProbe;
+          url = urlFor(alt);
+          domain = alt;
+        }
+        break;
+      }
+    }
+    int status = probe.$1;
+    final int tkhd = probe.$2;
+    if (tkhd > 0 && quality > tkhd) quality = tkhd;
+    // AV1 / unknown-quality rungs never paint green on file
+    // proof alone (decode / rung identity unproven).
+    if (status == 2 && (av1 || quality == 0)) status = 1;
+    final String name = quality > 0
+        ? 'JavLeak ${quality}p${av1 ? ' AV1' : ''}'
+        : 'JavLeak${label.isNotEmpty ? ' $label' : ''}'
+            '${av1 ? ' AV1' : ''}';
+    return _AbyssRung(name, url, quality, status, av1 ? 2 : 1);
+  }
+
+  final List<_AbyssRung> out = await Future.wait<_AbyssRung>(
+      rungs.take(6).map(build));
+  return out.isEmpty ? null : out;
+}
+
+Future<List<_AbyssRung>?> _abyssExtractCached(
+    JavSource source, String slug, String embed) {
+  final DateTime? at = _abyssCacheAt[slug];
+  if (at != null &&
+      DateTime.now().difference(at) < const Duration(minutes: 5)) {
+    return Future<List<_AbyssRung>?>.value(_abyssCache[slug]);
+  }
+  final Future<List<_AbyssRung>?>? running = _abyssInFlight[slug];
+  if (running != null) return running;
+  final Future<List<_AbyssRung>?> fut =
+      _abyssExtract(source, slug, embed).then((List<_AbyssRung>? r) {
+    // Cache only a result with a proven rung; an all-yellow
+    // result must not block a retry after Verify/network.
+    if (r != null && r.any((_AbyssRung x) => x.status == 2)) {
+      _abyssCache[slug] = r;
+      _abyssCacheAt[slug] = DateTime.now();
+    }
+    return r;
+  }).whenComplete(() {
+    _abyssInFlight.remove(slug);
+  });
+  _abyssInFlight[slug] = fut;
+  return fut;
+}
+
+Future<List<AdultServer>> resolveJavleakAbyssSource(
+    JavSource source) async {
+  final List<String> se = _abyssSlugEmbed(source);
+  final String slug = se[0];
+  final String embed = se[1];
+  if (slug.isEmpty) {
+    return <AdultServer>[_abyssFallbackRow(source, source.url)];
+  }
+  // Inside raceResolve's 30 s per-source cap: extract+probe
+  // budgeted to ~24 s, hard stop 27 s seats the yellow
+  // embed fallback instead of being discarded whole.
+  List<_AbyssRung>? rungs;
+  try {
+    rungs = await _abyssExtractCached(source, slug, embed)
+        .timeout(const Duration(seconds: 27), onTimeout: () => null);
+  } catch (_) {
+    rungs = null;
+  }
+  if (rungs == null || rungs.isEmpty) {
+    return <AdultServer>[_abyssFallbackRow(source, embed)];
+  }
+  return <AdultServer>[
+    for (final _AbyssRung r in rungs)
+      AdultServer(
+        site: 'javleak',
+        pageUrl:
+            source.pageUrl.isNotEmpty ? source.pageUrl : source.url,
+        name: r.name,
+        streamUrl: r.url,
+        embedUrl: embed,
+        quality: r.quality,
+        uncensored: source.uncensored,
+        rank: r.rank,
+        // Sora host gate (extractor probe shape): the embed
+        // page is the Referer the player itself sends.
+        referer: embed,
+      )..status = r.status,
+  ];
+}
+
 Future<List<AdultServer>> resolveServers(JavSource source) async {
+  // GetAV (Ruposh 2027-01-02): counted verified, own resolver
+  // above -- one hidden embed render extracts the actual
+  // per-variant streams/subtitles; failure seats the honest
+  // yellow embed row, never a guessed endpoint.
+  if (source.site == 'getav') return resolveGetavSource(source);
+  // JavLeak (Ruposh 2027-01-02 03:40): Abyss rows ride the
+  // decrypt+probe resolver above (1080p without the
+  // ad-locked player); Mixdrop proven rows fall through to
+  // the generic catalogue-embed extractor below (packed
+  // wurl re-extracted at play time, probe decides green);
+  // any other JavLeak host is one honest yellow embed row,
+  // never generic-scraped.
+  if (source.site == 'javleak') {
+    if (_isAbyssEmbedUrl(source.url) ||
+        _isAbyssEmbedUrl(source.pageUrl)) {
+      return resolveJavleakAbyssSource(source);
+    }
+    if (!_isMixdropEmbedUrl(source.url)) {
+      return <AdultServer>[_abyssFallbackRow(source, source.url)];
+    }
+  }
   // HQPorner card proven removed earlier: no fetch, no junk
   // Popular-list streams from its 404 page, honest empty.
   if (source.site == 'hqporner') {
@@ -26254,7 +27861,7 @@ Future<List<AdultServer>> _resolveServersPage(
     // browser (Verify cookies/JS) can read the same page. Render
     // once and parse that; a truly blocked page renders nothing
     // and still returns empty honestly.
-    if (javSites.any((AdultSite x) => x.id == source.site) ||
+    if (isJavSourceSiteId(source.site) ||
         westernSites.any((AdultSite x) => x.id == source.site) ||
         hentaiSites.any((AdultSite x) => x.id == source.site) ||
         _serverHostRe.hasMatch(_hostOf(source.url))) {
@@ -27035,7 +28642,7 @@ Future<List<AdultServer>> _resolveServersPage(
       !renderedOnce &&
       phRender2Sec >= 2 &&
       (pornhubClock == null || phRender2Sec >= 2) &&
-      (javSites.any((AdultSite s) => s.id == source.site) ||
+        (isJavSourceSiteId(source.site) ||
           westernSites.any((AdultSite s) => s.id == source.site) ||
           hentaiSites.any((AdultSite s) => s.id == source.site))) {
     final String? rendered = await nativeHiddenPage(pageUrl,
@@ -27149,7 +28756,7 @@ Future<List<AdultServer>> _resolveServersPage(
   // JAV keeps every named server (multi-server rule); a western
   // title page scraping 100+ related rows floods Source with
   // other videos, so western rows cap at 12 best-first.
-  final bool isJav = javSites.any((AdultSite s) => s.id == source.site);
+  final bool isJav = isJavSourceSiteId(source.site);
   if (!isJav) {
     // Clean western rows: one row per quality (best first), max 6.
     // PissVids/AnalVids keep highest + one fallback only — probing
@@ -27229,7 +28836,7 @@ final RegExp _serverHostRe = RegExp(
     r'f4jav\.xyz|vidara\.[a-z]+|playmate\.to|mxdrop\.[a-z]+|streamhgjav\.xyz|'
     r'turbocloud\.[a-z]+|surrit\.[a-z]+|mostplayer\.com|dooplayer\.com|'
     r'javplayers\.com|filemoon\.[a-z]+|mixdrop\.[a-z]+|m1xdrop\.bz|'
-    r'mixdroop\.[a-z]+|my3cloud\.[a-z]+|listeamed\.net|strmup\.cc|turbovidhls\.com|'
+    r'mixdroop\.[a-z]+|mdy48tn97\.com|my3cloud\.[a-z]+|listeamed\.net|strmup\.cc|turbovidhls\.com|'
     r'emturbovid\.[a-z]+|emturbovip\.com|fc2stream\.tv|savedvids\.com|'
     r'vide0\.net|streamhihi\.com|javclan\.com|javship\.tv|maxstream\.org|'
     r'vidcloudz\.[a-z]+|vsembed\.[a-z]+|findjav\.com|missav\.guide|'
@@ -27284,8 +28891,9 @@ String _jvmLabel(String url, String text) {
   }
   if (h.contains('my3cloud')) return 'MY3CLOUD';
   if (h.contains('filemoon')) return 'FILEMOON';
-  if (h.contains('mixdrop') || h.contains('m1xdrop') ||
-      h.contains('mxdrop')) {
+  if (h.contains('mixdrop') || h.contains('mixdroop') ||
+      h.contains('m1xdrop') || h.contains('mxdrop') ||
+      h == 'mdy48tn97.com') {
     return 'MIXDROP';
   }
   if (h.contains('maxstream')) return 'MAXSTREAM';
@@ -29640,6 +31248,23 @@ void _bjpRenderReleaseSlot() {
 
 Future<void> _resolveEmbedServer(AdultServer server) async {
   if (server.streamUrl.isNotEmpty || server.embedUrl.isEmpty) return;
+  // GetAV: extraction lives in resolveGetavSource (per-variant
+  // pill-click attribution); the embed defaults to ONE variant
+  // (Uncensored on SSIS-997), so a generic scrape here would
+  // seat that stream under every variant label and mislabel
+  // censored/uncensored. Yellow embed rows stay yellow here.
+  if (server.site == 'getav') return;
+  // JavLeak/Abyss: extraction lives in
+  // resolveJavleakAbyssSource; a generic scrape of the
+  // embed would seat the ad-locked player's 360p (or ads)
+  // under a JavLeak label. Yellow embed row stays yellow.
+  // JavLeak/Mixdrop rows are the opposite: the generic
+  // catalogue-embed extractor IS their proven route, so
+  // they pass through untouched.
+  if (server.site == 'javleak' &&
+      !_isMixdropEmbedUrl(server.embedUrl)) {
+    return;
+  }
   final String embed = server.embedUrl;
   // Mucho/Uncensored: a reCAPTCHA/captcha anchor iframe is
   // a comment/verify widget, never the player — mark red
@@ -31063,6 +32688,44 @@ Future<int> probeStream(AdultServer server,
       nativeUnknown = true;
     }
   }
+  // JavLeak/Abyss sora file: extensionless mp4 on a
+  // Cloudflare-fronted host; the cookieless Dart probe can
+  // 403 a file the native player (jar + embed Referer)
+  // plays. Native Range + ftyp = green, anything else
+  // honest yellow (resolver already applied the both-dead
+  // red rule; one re-probe never paints red alone). AV1 /
+  // unknown-quality rows cap at yellow: file proof is not
+  // decode proof (DSAM-030 1080p AV1).
+  if (server.site == 'javleak' &&
+      server.streamUrl.contains('/sora/')) {
+    try {
+      final Map<dynamic, dynamic>? native = await nativeHttpText(
+              server.streamUrl,
+              referer: server.referer.isNotEmpty
+                  ? server.referer
+                  : server.pageUrl,
+              headers: const <String, String>{
+                'Range': 'bytes=0-1023'
+              },
+              timeoutSec: 8)
+          .timeout(const Duration(seconds: 9), onTimeout: () => null);
+      final int status = (native?['status'] as num?)?.toInt() ?? 0;
+      final String body = '${native?['body'] ?? ''}';
+      if ((status == 200 || status == 206) &&
+          body.length >= 8 &&
+          body.substring(4, 8) == 'ftyp') {
+        server.status =
+            (server.name.contains('AV1') || server.quality == 0)
+                ? 1
+                : 2;
+        return server.status;
+      }
+    } catch (e) {
+      if (kDebugMode) debugPrint('javleak native probe failed: $e');
+    }
+    if (server.status != 0) server.status = 1;
+    return server.status;
+  }
   server.status = await probeStreamUrl(server.streamUrl,
       referer: server.referer.isNotEmpty ? server.referer : server.pageUrl,
       allowPreview: allowPreview);
@@ -31107,8 +32770,13 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
     {void Function(AdultServer)? onServer}) async {
   final List<AdultServer> all = <AdultServer>[];
   final Set<String> seenSource = <String>{};
+  // GetAV Uncensored + Original variants can share one detail
+  // URL: identity is url+variant, else the second source row
+  // (Ruposh 2027-01-02: many videos have 2 sources) is dropped.
+  String srcKey(JavSource s) => '${s.url}|${s.variant}';
   final List<JavSource> unique = sources
-      .where((JavSource s) => s.url.startsWith('http') && seenSource.add(s.url))
+      .where((JavSource s) =>
+          s.url.startsWith('http') && seenSource.add(srcKey(s)))
       .toList();
   // Site-first within the 24 cap: catalogue rows can carry many
   // same-site sources, and plain take(24) pushed live-merged sites
@@ -31116,11 +32784,18 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
   // Where still listed them. Every site gets its first source in,
   // then the rest fill the cap.
   final Set<String> seenSite = <String>{};
+  // Site-first key carries the variant for GetAV twins
+  // (dummy round-2 2027-01-02): Uncensored + Original share
+  // site 'getav', so a site-only first pass seated one twin
+  // and the 24 cap could cut the other before the fill pass.
+  // Other sites keep the plain site key, unchanged.
+  String siteKey(JavSource s) =>
+      s.site == 'getav' ? 'getav|${s.variant}' : s.site;
   final List<JavSource> jobs = <JavSource>[
     for (final JavSource s in unique)
-      if (seenSite.add(s.site)) s,
+      if (seenSite.add(siteKey(s))) s,
     for (final JavSource s in unique) s,
-  ].where((JavSource s) => seenSource.remove(s.url)).take(24).toList();
+  ].where((JavSource s) => seenSource.remove(srcKey(s))).take(24).toList();
   final Set<String> seenPlay = <String>{};
   // Same file re-signed (token query) or via get_file->CDN twin
   // is one row: key on host+path, identity query params only.
@@ -31275,7 +32950,7 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
     // 18 s the cap fired mid-backup and DISCARDED its rows.
     // Playback no longer waits on this - onServer feeds the
     // mini queue progressively, green first.
-    final bool isJav = javSites.any((AdultSite x) => x.id == src.site) ||
+    final bool isJav = isJavSourceSiteId(src.site) ||
         // Hentai extractors stack handshake/ajax + playlist +
         // render fallback; 26 s discarded slow successes whole.
         hentaiSites.any((AdultSite x) => x.id == src.site);
@@ -31294,7 +32969,12 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
       if (_isJunkStreamUrl(s.streamUrl) || isAdStreamUrl(s.embedUrl)) {
         continue;
       }
-      if (s.playUrl.isNotEmpty && !seenPlay.add(playKey(s.playUrl))) {
+      // GetAV variants share the embed URL until extraction
+      // lands: variant label is part of row identity there,
+      // every other site keeps same-file-one-row.
+      if (s.playUrl.isNotEmpty &&
+          !seenPlay.add(
+              '${playKey(s.playUrl)}${s.site == 'getav' ? '|getav|${s.name}' : ''}')) {
         continue;
       }
       fresh.add(s);
@@ -31346,8 +33026,14 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
   // embeds (or a KVS row + ladder twin) landing on one file
   // duplicated the row. Dedupe again post-probe, best first.
   final Set<String> seenFinal = <String>{};
+  // Site+variant in the final key too: GetAV twin variants
+  // share one embed URL, and the plain playKey dedupe here
+  // deleted the second twin after probing (dummy recheck
+  // 2027-01-02). Other sites keep same-file-one-row.
   all.removeWhere((AdultServer s) =>
-      s.playUrl.isNotEmpty && !seenFinal.add(playKey(s.playUrl)));
+      s.playUrl.isNotEmpty &&
+      !seenFinal.add(
+          '${playKey(s.playUrl)}${s.site == 'getav' ? '|getav|${s.name}' : ''}'));
   return all;
 }
 

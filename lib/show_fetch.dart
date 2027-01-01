@@ -65,6 +65,9 @@ const Map<String, ShowSite> showSites = {
   // only; resolve/search/play all go through api_sources.dart.
   'apikaa': ShowSite('apikaa', 'KickAssAnime', kShowWorkerBase),
   'apisalt': ShowSite('apisalt', 'AnimeSalt', kShowWorkerBase),
+  'apizoko': ShowSite('apizoko', 'ZokoAnime', kShowWorkerBase),
+  'apimegaplay': ShowSite('apimegaplay', 'MegaPlay', kShowWorkerBase),
+  'apistreamos': ShowSite('apistreamos', 'StreamOS', kShowWorkerBase),
   'apividlink': ShowSite('apividlink', 'VidLink', kShowWorkerBase),
   'apiparadise': ShowSite('apiparadise', 'AnimeParadise', kShowWorkerBase),
   'apidesidub': ShowSite('apidesidub', 'DesiDubAnime', kShowWorkerBase),
@@ -73,9 +76,10 @@ const Map<String, ShowSite> showSites = {
 const Set<String> animeSites = {
   'anix', 'aniwatch', 'animesuge', 'animedekho', 'animelok', 'toonworld',
   // Worker API anime lanes: isAnime/loading-row/pre-resolve
-  // behaviour follows the catalogue anime sites. VidLink is
-  // movie/series here, so it stays out.
-  'apikaa', 'apisalt', 'apiparadise', 'apidesidub',
+  // behaviour follows the catalogue anime sites. StreamOS and
+  // VidLink are movie/series here, so they stay out.
+  'apikaa', 'apisalt', 'apizoko', 'apimegaplay',
+  'apiparadise', 'apidesidub',
 };
 
 /// One catalogue row: a title on one website.
@@ -145,6 +149,7 @@ class ShowItem {
     required this.sources,
     this.backdrop = '',
     this.seasons = const <int>[],
+    this.foldOnly = false,
   });
   final String title;
   final String year;
@@ -166,6 +171,15 @@ class ShowItem {
   /// list for the mini selector + 'N Seasons' card label.
   /// Empty = unknown / movie / single-season not yet resolved.
   final List<int> seasons;
+
+  /// API search item whose hit proves no playable episode on
+  /// its provider (AniList-id lanes ZokoAnime/MegaPlay and the
+  /// movie/series StreamOS lane, 2027-01-02):
+  /// mergeApiSearchResults may fold it into an
+  /// existing catalogue card only; with no catalogue card it is
+  /// dropped, never shown as a standalone poster without a
+  /// proven playable source (Ruposh: every poster working).
+  final bool foldOnly;
 
   /// Season detail/mini opens on: the card's own season, else
   /// (season-0 pack/unknown card) the work's first season, so a
@@ -2353,6 +2367,7 @@ int sourceRank(ShowSource s,
   if (anime) {
     const order = [
       'anix', 'aniwatch', 'animesuge', 'apikaa', 'apisalt',
+      'apizoko', 'apimegaplay',
       'animedekho', 'animelok', 'toonworld', 'movielinkbd',
       'apiparadise', 'apidesidub',
     ];
@@ -2360,7 +2375,8 @@ int sourceRank(ShowSource s,
     return i >= 0 ? i : 20;
   }
   const order = [
-    'katdrama', 'movielinkbd', 'hdplay4u', 'mlsbd', 'rtally', 'apividlink',
+    'katdrama', 'movielinkbd', 'hdplay4u', 'mlsbd', 'rtally',
+    'apistreamos', 'apividlink',
     'cinedoze', 'kaidrama',
     'kissasian', 'dramacool', 'koddo', 'movibd', 'moviekhhd',
     'anix', 'aniwatch', 'animesuge', 'animedekho', 'animelok', 'toonworld',
