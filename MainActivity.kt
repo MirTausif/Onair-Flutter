@@ -2009,6 +2009,20 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Full-screen readers (manga/photo, Ruposh 2027-01-01):
+        // let the window draw into the display-cutout area.
+        // The default cutout mode letterboxes a black strip at
+        // the top in immersive mode on punch-hole phones, even
+        // with the status bar hidden. Short-edges only extends
+        // into the cutout on the short side; normal tabs keep
+        // their status bar and SafeArea layout unchanged.
+        if (Build.VERSION.SDK_INT >= 28) {
+            val attrs = window.attributes
+            attrs.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams
+                    .LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = attrs
+        }
         useFastestRefresh()
     }
 
