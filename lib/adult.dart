@@ -19,6 +19,8 @@ import 'dart:typed_data' show ByteData, BytesBuilder, Uint8List;
 
 import 'package:flutter/foundation.dart' show compute, kDebugMode;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart'
+    show RenderBox, RenderSliverMultiBoxAdaptor, SliverConstraints, SliverGeometry, SliverMultiBoxAdaptorParentData;
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -64,23 +66,6 @@ import 'voice_input.dart';
 /// underneath, so Back returns to the hub like old jvsetRestore.
 WidgetBuilder? adultSettingsBuilder;
 
-void _openAdultSettings(BuildContext context) {
-  final WidgetBuilder? builder = adultSettingsBuilder;
-  if (builder == null) {
-    // Shell has not wired the builder yet: never a dead gear.
-    Navigator.of(context).maybePop();
-    return;
-  }
-  pushOnce(
-      context,
-      opaqueRoute<void>((BuildContext context) => Scaffold(
-                // SettingsScreen is a tab page (no Scaffold/AppBar
-                // of its own); the pushed route supplies both, so
-                // Back is visible and returns to the JAV hub.
-                appBar: AppBar(automaticallyImplyLeading: false, title: Text(tr('Settings'))),
-                body: Builder(builder: builder),
-              )));
-}
 
 /// UI-language pick for JAV AI / hub strings (92/93): tr() entries
 /// for the AI taglines mixed English into the Bangla UI, and the
@@ -1397,6 +1382,128 @@ final LocalMarks reelLiked = LocalMarks('reelLiked');
 final LocalMarks reelSaved = LocalMarks('reelSaved');
 final LocalMarks actressSaved = LocalMarks('actressSaved');
 final LocalMarks javSaved = LocalMarks('javSaved');
+/// JAV favourites metadata (Ruposh 2027-01-01): javSaved stores
+/// only ids (shared with western/hentai hearts), so the JAV
+/// card data persists beside it in prefs — the hub heart page
+/// renders after restart, JAV only, no fake data. Written only
+/// from a proven-JAV card heart / detail Add to favorites.
+class JavFavMeta {
+  JavFavMeta._();
+  static final Map<String, Map<String, dynamic>> items =
+      <String, Map<String, dynamic>>{};
+  static Future<void>? _loading;
+  static Future<void> _chain = Future<void>.value();
+
+  static Future<void> load() {
+    return _loading ??= () async {
+      await javSaved.load();
+      try {
+        final String? raw = await getPref('javFavMeta');
+        if (raw != null && raw.isNotEmpty) {
+          final dynamic j = jsonDecode(raw);
+          if (j is Map) {
+            for (final MapEntry<dynamic, dynamic> e in j.entries) {
+              if (e.value is Map) {
+                items['${e.key}'] = Map<String, dynamic>.from(
+                    e.value as Map<dynamic, dynamic>);
+              }
+            }
+          }
+        }
+      } catch (e) {
+        if (kDebugMode) debugPrint('javFavMeta load failed: $e');
+      }
+    }();
+  }
+
+  static Future<void> _save() {
+    _chain = _chain.then((_) async {
+      try {
+        await setPref('javFavMeta', jsonEncode(items));
+      } catch (_) {}
+    });
+    return _chain;
+  }
+
+  static Future<void> remember(JavItem item, String id) async {
+    if (id.isEmpty) return;
+    await load();
+    items[id] = <String, dynamic>{
+      'code': item.code.isNotEmpty ? item.code : id,
+      'site': item.site,
+      'title': item.title,
+      'poster': item.poster,
+      'posterAlt': item.posterAlt,
+      'url': item.url,
+      'siteName': item.siteName,
+      'durationSec': item.durationSec,
+      'uploadedAtMs': item.uploadedAtMs,
+      'sources': item.sources
+          .map((JavSource x) => <String, dynamic>{
+                'site': x.site,
+                'url': x.url,
+                'tier': x.tier,
+                'pageUrl': x.pageUrl,
+                'uncensored': x.uncensored,
+              })
+          .toList(),
+    };
+    await _save();
+  }
+
+  static Future<void> forget(Iterable<String> ids) async {
+    await load();
+    bool changed = false;
+    for (final String id in ids) {
+      if (items.remove(id) != null) changed = true;
+    }
+    if (changed) await _save();
+  }
+
+  /// Favourited JAV items, newest meta first by insertion order
+  /// reversed. Meta-only: western / hentai ids never enter.
+  static List<JavItem> javItems(Set<String> ids) {
+    final List<JavItem> out = <JavItem>[];
+    final Set<String> seen = <String>{};
+    for (final String id in items.keys.toList().reversed) {
+      if (!ids.contains(id) || !seen.add(id)) continue;
+      final Map<String, dynamic> m = items[id]!;
+      final List<JavSource> srcs = <JavSource>[];
+      final dynamic rawSrc = m['sources'];
+      if (rawSrc is List) {
+        for (final dynamic x in rawSrc) {
+          if (x is Map) {
+            srcs.add(JavSource('${x['site'] ?? ''}',
+                '${x['url'] ?? ''}', (x['tier'] as num?)?.toInt() ?? 0,
+                proven: x['uncensored'] == true,
+                pageUrl: '${x['pageUrl'] ?? ''}'));
+          }
+        }
+      }
+      final JavItem it = JavItem(
+        code: ('${m['code'] ?? ''}').isNotEmpty
+            ? '${m['code']}'
+            : id,
+        site: '${m['site'] ?? ''}',
+        title: '${m['title'] ?? ''}',
+        poster: '${m['poster'] ?? ''}',
+        url: '${m['url'] ?? ''}',
+        siteName: '${m['siteName'] ?? ''}',
+        sources: srcs,
+        durationSec: (m['durationSec'] as num?)?.toInt() ?? 0,
+        uploadedAtMs: (m['uploadedAtMs'] as num?)?.toInt() ?? 0,
+      );
+      it.posterAlt = '${m['posterAlt'] ?? ''}';
+      it.javProven = true;
+      out.add(it);
+    }
+    // No legacy code-regex path: a western title-code id is
+    // indistinguishable from a JAV code id, and JAV-only wins.
+    // Pre-meta favourites reappear by hearting once more.
+    return out;
+  }
+}
+
 final LocalMarks shortLiked = LocalMarks('shortLiked');
 final LocalMarks shortSaved = LocalMarks('shortSaved');
 
@@ -2209,7 +2316,19 @@ final List<Completer<void>> _mitakuQueue = <Completer<void>>[];
 
 bool _isMitakuImg(String url) {
   final String host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
-  return host == 'mitaku.net' || host.endsWith('.mitaku.net');
+  // PornDish thumbs (phone 2027-01-01 round 2: video plays,
+  // every card/detail poster blank): porndish.com is
+  // Cloudflare-walled for the Dart image client (no cookie
+  // jar) AND the Worker /img proxy (datacenter IP), exactly
+  // the Mitaku shape — public provider evidence also proxies
+  // PornDish thumbs. The native fetch (WebView UA + Verify
+  // cookie jar, the path that already loads the listing and
+  // detail pages on the phone) is the only route that can
+  // read them, so porndish hosts join this native-bytes path.
+  return host == 'mitaku.net' ||
+      host.endsWith('.mitaku.net') ||
+      host == 'porndish.com' ||
+      host.endsWith('.porndish.com');
 }
 
 Future<Uint8List?> _mitakuLoad(String url) {
@@ -2229,14 +2348,28 @@ Future<Uint8List?> _mitakuLoad(String url) {
       // session fetch (real browser engine, same-origin).
       // Referer is mitaku.net itself: the kiutaku Referer
       // drew an origin hotlink 403 in live probes.
+      final String host =
+          Uri.tryParse(url)?.host.toLowerCase() ?? '';
+      final bool pd = host == 'porndish.com' ||
+          host.endsWith('.porndish.com');
       Uint8List? bytes = await nativeHttpBytes(url,
-          referer: 'https://mitaku.net/', timeoutSec: 10);
-      bytes ??= await nativeMitakuImage(url, timeoutSec: 25);
+          referer:
+              pd ? 'https://www.porndish.com/' : 'https://mitaku.net/',
+          timeoutSec: 10);
+      // Hidden-WebView session fetch is Mitaku-wired natively;
+      // PornDish failure releases the normal direct->proxy
+      // chain instead of holding the placeholder.
+      if (!pd) bytes ??= await nativeMitakuImage(url, timeoutSec: 25);
       if (bytes != null && bytes.isNotEmpty) {
         if (_mitakuBytes.length >= 80) _mitakuBytes.clear();
         _mitakuBytes[url] = bytes;
       }
       return bytes;
+    } catch (_) {
+      // Native throw must release the normal chain, never
+      // hold the placeholder for the card's whole life
+      // (dummy recheck 2027-01-01).
+      return null;
     } finally {
       _mitakuActive--;
       _mitakuInflight.remove(url);
@@ -3093,6 +3226,77 @@ class _FlamePainter extends CustomPainter {
   String get kindLabel => label;
 }
 
+
+/// JAV-only favourites (Ruposh 2027-01-01): hub heart opens
+/// this; card hearts + detail Add to favorites feed it via
+/// javSaved + JavFavMeta. Western/hentai favourites excluded.
+class JavFavoritesScreen extends StatefulWidget {
+  const JavFavoritesScreen({super.key});
+  @override
+  State<JavFavoritesScreen> createState() => _JavFavoritesState();
+}
+
+class _JavFavoritesState extends State<JavFavoritesScreen> {
+  bool _ready = false;
+  @override
+  void initState() {
+    super.initState();
+    JavFavMeta.load().then((_) {
+      if (mounted) setState(() => _ready = true);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: OnairGlass.deepBase,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: Row(mainAxisSize: MainAxisSize.min, children: <Widget>[
+          const Icon(Icons.favorite,
+              color: Color(0xFFFF2E88), size: 20),
+          const SizedBox(width: 8),
+          Text(tr('Favorites')),
+        ]),
+      ),
+      body: !_ready
+          ? const Center(child: CircularProgressIndicator())
+          : ValueListenableBuilder<Set<String>>(
+              valueListenable: javSaved.ids,
+              builder: (BuildContext c, Set<String> ids, Widget? w) {
+                final List<JavItem> items = JavFavMeta.javItems(ids);
+                if (items.isEmpty) {
+                  return Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(28),
+                      child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            const Icon(Icons.favorite_border,
+                                color: Colors.white38, size: 44),
+                            const SizedBox(height: 14),
+                            Text(
+                                tr('No favorites yet. Tap the heart '
+                                    'on a JAV card or Add to '
+                                    'favorites in its menu.'),
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                    color: Colors.white60)),
+                          ]),
+                    ),
+                  );
+                }
+                // Same lazy masonry grid as the hub: scrolls
+                // through every favourite, unfavouriting a
+                // card removes it live via javSaved.
+                return _grid(context, items, wide: true);
+              },
+            ),
+    );
+  }
+}
+
 class JavCard extends StatefulWidget {
   const JavCard(
       {super.key,
@@ -3217,7 +3421,21 @@ class _JavCardState extends State<JavCard> {
           label: fav ? 'Remove favourite' : 'Favourite',
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: () => javSaved.toggle(id),
+            onTap: () async {
+              await javSaved.load();
+              final bool wasFav = javSaved.has(id);
+              await javSaved.toggle(id);
+              if (wasFav) {
+                await JavFavMeta.forget(<String>[id]);
+              } else if (item.isProvenJav) {
+                await JavFavMeta.remember(item, id);
+              } else {
+                // Western/hentai favourite: clear any stale
+                // JAV meta for this id so it cannot resurrect
+                // on the JAV-only page.
+                await JavFavMeta.forget(<String>[id]);
+              }
+            },
             child: SizedBox(
               width: 28,
               height: 18,
@@ -3528,10 +3746,6 @@ Widget _morePlaceholder(BuildContext context, {bool portrait = false}) =>
 /// are cut only where the two columns have balanced to within
 /// a few dp, so a block boundary leaves no visible gap; the
 /// next block starts both columns level again.
-typedef _MasonryBlock = (List<int>, List<int>);
-final Map<String, List<_MasonryBlock>> _masonryPlans =
-    <String, List<_MasonryBlock>>{};
-
 double _estCardHeight(JavItem? it, bool portrait) {
   if (portrait) return 4 / 3 + 0.15;
   if (it == null) return 9 / 16 + 0.25;
@@ -3539,93 +3753,15 @@ double _estCardHeight(JavItem? it, bool portrait) {
       _posterAspectCache[it.posterAlt] ??
       _JavCardState._urlAspect(it.poster) ??
       _JavCardState._urlAspect(it.posterAlt) ??
-      16 / 9;
+      3 / 4;
   a = a.clamp(0.55, 2.2).toDouble();
   // Code row + title (1 or 2 lines) + gaps, in column widths.
   final double text = it.title.length > 30 ? 0.25 : 0.19;
   return 1 / a + text + 0.03;
 }
 
-List<_MasonryBlock> _masonryPlan(
-    List<JavItem> shown, bool loadingMore, bool portrait) {
-  final int total = shown.length + (loadingMore ? 2 : 0);
-  if (total <= 0) return const <_MasonryBlock>[];
-  final String key =
-      '${shown.length}|$loadingMore|$portrait|${shown.first.url}|${shown.last.url}';
-  final List<_MasonryBlock>? hit = _masonryPlans[key];
-  if (hit != null) return hit;
-  final List<_MasonryBlock> blocks = <_MasonryBlock>[];
-  List<int> left = <int>[], right = <int>[];
-  double lh = 0, rh = 0;
-  for (int i = 0; i < total; i++) {
-    final double h =
-        _estCardHeight(i < shown.length ? shown[i] : null, portrait);
-    if (lh <= rh) {
-      left.add(i);
-      lh += h;
-    } else {
-      right.add(i);
-      rh += h;
-    }
-    final int n = left.length + right.length;
-    // Cut a lazy block only near a balance point (diff under
-    // 0.22 column widths) so no big gap shows; force a cut at
-    // 36 so laziness survives a pathological run.
-    if ((n >= 6 && (lh - rh).abs() < 0.22) || n >= 36) {
-      blocks.add((left, right));
-      left = <int>[];
-      right = <int>[];
-      lh = 0;
-      rh = 0;
-    }
-  }
-  if (left.isNotEmpty || right.isNotEmpty) blocks.add((left, right));
-  if (_masonryPlans.length > 24) _masonryPlans.clear();
-  _masonryPlans[key] = blocks;
-  return blocks;
-}
-
-Widget _cardBlock(List<JavItem> shown, int block,
-    {bool portrait = false, bool loadingMore = false}) {
-  final List<_MasonryBlock> plan =
-      _masonryPlan(shown, loadingMore, portrait);
-  if (block >= plan.length) return const SizedBox.shrink();
-  Widget cell(int i) {
-    if (i >= shown.length) {
-      return _morePlaceholderCell(portrait: portrait);
-    }
-    _prefetchGridPosters(shown, i);
-    return RepaintBoundary(
-        key: ValueKey<String>('${shown[i].code}|${shown[i].url}'),
-        child: JavCard(item: shown[i], wide: true, portrait: portrait));
-  }
-
-  Widget column(List<int> idx) => Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          for (final int i in idx)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 4),
-              child: cell(i),
-            ),
-        ],
-      );
-  return Row(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: <Widget>[
-      Expanded(child: column(plan[block].$1)),
-      const SizedBox(width: 6),
-      Expanded(child: column(plan[block].$2)),
-    ],
-  );
-}
-
 Widget _morePlaceholderCell({bool portrait = false}) => Builder(
     builder: (BuildContext c) => _morePlaceholder(c, portrait: portrait));
-
-int _blockCount(List<JavItem> shown, bool loadingMore,
-        {bool portrait = false}) =>
-    _masonryPlan(shown, loadingMore, portrait).length;
 
 Widget _grid(BuildContext context, List<JavItem> items,
     {bool shrink = false,
@@ -3642,10 +3778,11 @@ Widget _grid(BuildContext context, List<JavItem> items,
           !_itemHidden(it))
       .toList();
   _learnDurations(shown);
-  // Full-ratio rows, not a fixed-extent grid: a portrait poster
-  // must show full-height beside a 16:9 neighbour (Ruposh
-  // 2026-12-30). Hentai portrait keeps its 3/4 poster.
-  return ListView.builder(
+  // True lazy masonry (Ruposh 2027-01-01 screenshot: huge
+  // black gap under MMUS-096): each card in serial order goes
+  // to the currently shorter column by actual height; no
+  // block boundary can freeze a gap. Poster full ratio.
+  return CustomScrollView(
     controller: controller,
     shrinkWrap: shrink,
     physics: shrink
@@ -3654,19 +3791,47 @@ Widget _grid(BuildContext context, List<JavItem> items,
             ? const AlwaysScrollableScrollPhysics()
             : null,
     cacheExtent: 160,
-    padding: EdgeInsets.fromLTRB(
-        6,
-        topPad,
-        6,
-        bottomPad && shown.length <= 10
-            ? MediaQuery.sizeOf(context).height * 0.8
-            : 6),
-    itemCount: _blockCount(shown, loadingMore, portrait: portrait),
-    addRepaintBoundaries: false,
-    addAutomaticKeepAlives: false,
-    itemBuilder: (BuildContext context, int block) => _cardBlock(
-        shown, block,
-        portrait: portrait, loadingMore: loadingMore),
+    slivers: <Widget>[
+      SliverPadding(
+        padding: EdgeInsets.fromLTRB(
+            6,
+            topPad,
+            6,
+            bottomPad && shown.length <= 10
+                ? MediaQuery.sizeOf(context).height * 0.8
+                : 6),
+        sliver: _masonrySliver(shown,
+            portrait: portrait, loadingMore: loadingMore),
+      ),
+    ],
+  );
+}
+
+Widget _masonrySliver(List<JavItem> shown,
+    {bool portrait = false, bool loadingMore = false}) {
+  final int total = shown.length + (loadingMore ? 2 : 0);
+  return _MasonrySliver(
+    // Height cache is per-index: a new list (filter/search)
+    // must not inherit it; infinite append keeps the first
+    // item, so scroll/heights survive loading more.
+    key: ValueKey<String>(
+        shown.isEmpty ? 'masonry-empty' : shown.first.url),
+    estimatedHeight: (int i, double w) =>
+        _estCardHeight(i < shown.length ? shown[i] : null, portrait) * w,
+    delegate: SliverChildBuilderDelegate(
+      (BuildContext context, int i) {
+        if (i >= shown.length) {
+          return _morePlaceholderCell(portrait: portrait);
+        }
+        _prefetchGridPosters(shown, i);
+        return RepaintBoundary(
+            key: ValueKey<String>('${shown[i].code}|${shown[i].url}'),
+            child: JavCard(item: shown[i], wide: true, portrait: portrait));
+      },
+      childCount: total,
+      addRepaintBoundaries: false,
+      addAutomaticKeepAlives: false,
+    ),
   );
 }
 
@@ -3684,14 +3849,243 @@ Widget _gridSliver(BuildContext context, List<JavItem> items,
   _learnDurations(shown);
   return SliverPadding(
     padding: const EdgeInsets.all(6),
-    sliver: SliverList.builder(
-      itemCount: _blockCount(shown, false),
-      addRepaintBoundaries: false,
-      addAutomaticKeepAlives: false,
-      itemBuilder: (BuildContext context, int block) =>
-          _cardBlock(shown, block),
-    ),
+    sliver: _masonrySliver(shown),
   );
+}
+
+/// True lazy 2-column masonry sliver: each card (serial order,
+/// badge order untouched) goes to whichever column is currently
+/// shorter by its ACTUAL laid-out height, so no block boundary
+/// can freeze a black gap under a shorter column (Ruposh
+/// 2027-01-01, gap under MMUS-096). Heights already laid out
+/// are cached; never-built cards use the estimate until built.
+class _MasonrySliver extends SliverMultiBoxAdaptorWidget {
+  const _MasonrySliver({
+    super.key,
+    required super.delegate,
+    required this.estimatedHeight,
+  });
+  final double crossAxisSpacing = 6;
+  final double mainAxisSpacing = 4;
+  final double Function(int index, double columnWidth) estimatedHeight;
+  @override
+  __RenderMasonrySliver createRenderObject(BuildContext context) =>
+      __RenderMasonrySliver(
+        childManager: context as SliverMultiBoxAdaptorElement,
+        crossAxisSpacing: crossAxisSpacing,
+        mainAxisSpacing: mainAxisSpacing,
+        estimatedHeight: estimatedHeight,
+      );
+  @override
+  void updateRenderObject(
+      BuildContext context, __RenderMasonrySliver renderObject) {
+    renderObject
+      ..crossAxisSpacing = crossAxisSpacing
+      ..mainAxisSpacing = mainAxisSpacing
+      ..estimatedHeight = estimatedHeight;
+  }
+}
+
+class __RenderMasonrySliver extends RenderSliverMultiBoxAdaptor {
+  __RenderMasonrySliver({
+    required super.childManager,
+    required double crossAxisSpacing,
+    required double mainAxisSpacing,
+    required this.estimatedHeight,
+  })  : _crossAxisSpacing = crossAxisSpacing,
+        _mainAxisSpacing = mainAxisSpacing;
+  double _crossAxisSpacing;
+  double get crossAxisSpacing => _crossAxisSpacing;
+  set crossAxisSpacing(double v) {
+    if (v == _crossAxisSpacing) return;
+    _crossAxisSpacing = v;
+    markNeedsLayout();
+  }
+
+  double _mainAxisSpacing;
+  double get mainAxisSpacing => _mainAxisSpacing;
+  set mainAxisSpacing(double v) {
+    if (v == _mainAxisSpacing) return;
+    _mainAxisSpacing = v;
+    markNeedsLayout();
+  }
+
+  double Function(int index, double columnWidth) estimatedHeight;
+
+  final Map<int, double> _heights = <int, double>{};
+  final Map<int, double> _crossOffsets = <int, double>{};
+  double _lastColumnWidth = 0;
+
+  @override
+  double childMainAxisPosition(RenderBox child) {
+    final SliverMultiBoxAdaptorParentData pd =
+        child.parentData! as SliverMultiBoxAdaptorParentData;
+    return pd.layoutOffset ?? 0;
+  }
+
+  @override
+  double childCrossAxisPosition(RenderBox child) {
+    final SliverMultiBoxAdaptorParentData pd =
+        child.parentData! as SliverMultiBoxAdaptorParentData;
+    return _crossOffsets[pd.index] ?? 0;
+  }
+
+  @override
+  double? childScrollOffset(RenderBox child) {
+    final SliverMultiBoxAdaptorParentData pd =
+        child.parentData! as SliverMultiBoxAdaptorParentData;
+    return pd.layoutOffset;
+  }
+
+  @override
+  void performLayout() {
+    final SliverConstraints c = constraints;
+    final int count = childManager.childCount;
+    final double columnWidth =
+        (c.crossAxisExtent - _crossAxisSpacing) / 2;
+    if (columnWidth != _lastColumnWidth) {
+      _heights.clear();
+      _lastColumnWidth = columnWidth;
+    }
+    if (count == 0) {
+      collectGarbage(0, 0);
+      geometry = SliverGeometry.zero;
+      return;
+    }
+    final double startBound = c.scrollOffset + c.cacheOrigin;
+    final double endBound =
+        c.scrollOffset + c.remainingCacheExtent;
+
+    // Sequential assignment in serial order. Tops for indices
+    // before the cache window come from cached/estimated
+    // heights without building those children.
+    final List<double> ends = <double>[0, 0];
+    final List<double> tops = List<double>.filled(count, 0);
+    final List<int> cols = List<int>.filled(count, 0);
+    int firstNeeded = count;
+    for (int i = 0; i < count; i++) {
+      final int col = ends[0] <= ends[1] ? 0 : 1;
+      cols[i] = col;
+      tops[i] = ends[col];
+      final double h =
+          _heights[i] ?? estimatedHeight(i, columnWidth);
+      ends[col] = tops[i] + h + _mainAxisSpacing;
+      if (firstNeeded == count && ends[col] > startBound) {
+        firstNeeded = i;
+      }
+      // Once both columns pass the cache window and we have
+      // passed firstNeeded, remaining tops only feed the total
+      // extent estimate below via the same loop; keep going
+      // (cheap arithmetic, no children built).
+    }
+    final double totalExtent =
+        (ends[0] > ends[1] ? ends[0] : ends[1]) - _mainAxisSpacing;
+    if (firstNeeded == count) firstNeeded = count - 1;
+
+    // Ensure a first child at firstNeeded.
+    if (firstChild == null) {
+      if (!addInitialChild(
+          index: firstNeeded, layoutOffset: tops[firstNeeded])) {
+        geometry = SliverGeometry(scrollExtent: totalExtent);
+        return;
+      }
+    }
+    // Drop children before the window; if the existing first
+    // child is after firstNeeded, insert backwards.
+    while (firstChild != null && indexOf(firstChild!) < firstNeeded) {
+      collectGarbage(1, 0);
+    }
+    if (firstChild == null) {
+      if (!addInitialChild(
+          index: firstNeeded, layoutOffset: tops[firstNeeded])) {
+        geometry = SliverGeometry(scrollExtent: totalExtent);
+        return;
+      }
+    } else if (indexOf(firstChild!) > firstNeeded) {
+      // Jumped back above the built window: drop the window
+      // and rebuild from firstNeeded.
+      int existing = 0;
+      RenderBox? w = firstChild;
+      while (w != null) {
+        existing++;
+        w = childAfter(w);
+      }
+      collectGarbage(existing, 0);
+      if (!addInitialChild(
+          index: firstNeeded, layoutOffset: tops[firstNeeded])) {
+        geometry = SliverGeometry(scrollExtent: totalExtent);
+        return;
+      }
+    }
+
+    // Lay out forward through the cache window, recording
+    // actual heights. A height change reflows later tops in
+    // the same pass because tops are recomputed below from
+    // the running column ends seeded by pre-window tops.
+    final List<double> runEnds = <double>[0, 0];
+    for (int i = 0; i < firstNeeded; i++) {
+      final double h =
+          _heights[i] ?? estimatedHeight(i, columnWidth);
+      runEnds[cols[i]] = tops[i] + h + _mainAxisSpacing;
+    }
+    RenderBox? child = firstChild;
+    int index = indexOf(child!);
+    int lastLaid = index - 1;
+    while (true) {
+      final int col = runEnds[0] <= runEnds[1] ? 0 : 1;
+      final double top = runEnds[col];
+      if (top >= endBound && index > firstNeeded) break;
+      child!.layout(BoxConstraints.tightFor(width: columnWidth),
+          parentUsesSize: true);
+      final double h = child.size.height;
+      _heights[index] = h;
+      final double cross =
+          col == 0 ? 0 : columnWidth + _crossAxisSpacing;
+      _crossOffsets[index] = cross;
+      final SliverMultiBoxAdaptorParentData pd =
+          child.parentData! as SliverMultiBoxAdaptorParentData;
+      pd.layoutOffset = top;
+      runEnds[col] = top + h + _mainAxisSpacing;
+      lastLaid = index;
+      if (index >= count - 1) break;
+      RenderBox? next = childAfter(child);
+      if (next == null) {
+        next = insertAndLayoutChild(
+          BoxConstraints.tightFor(width: columnWidth),
+          after: child,
+          parentUsesSize: true,
+        );
+        if (next == null) break;
+      }
+      child = next;
+      index++;
+    }
+    // Drop trailing children past the window.
+    int trailing = 0;
+    RenderBox? t = lastChild;
+    while (t != null && indexOf(t) > lastLaid) {
+      trailing++;
+      t = childBefore(t);
+    }
+    if (trailing > 0) collectGarbage(0, trailing);
+
+    final double runExtent =
+        (runEnds[0] > runEnds[1] ? runEnds[0] : runEnds[1]) -
+            _mainAxisSpacing;
+    final double extent =
+        totalExtent > runExtent ? totalExtent : runExtent;
+    final double paintExtent = calculatePaintOffset(c,
+        from: 0, to: extent);
+    final double cacheExtent = calculateCacheOffset(c,
+        from: 0, to: extent);
+    geometry = SliverGeometry(
+      scrollExtent: extent,
+      paintExtent: paintExtent,
+      cacheExtent: cacheExtent,
+      maxPaintExtent: extent,
+      hasVisualOverflow: extent > c.scrollOffset + c.remainingPaintExtent,
+    );
+  }
 }
 
 /// Old Adult hub tile icon: verbatim AD_BX SVG path (24x24) drawn
@@ -5349,8 +5743,13 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                       },
                     ),
                     const SizedBox(width: 8),
-                    _jhCircle(Icons.settings_outlined,
-                        () => _openAdultSettings(context)),
+                    // Ruposh 2027-01-01: no settings gear on
+                    // the JAV hub — love icon instead, opens
+                    // JAV-only favourites. Settings stays in
+                    // the Settings tab.
+                    _jhCircle(Icons.favorite_border,
+                        () => _push(const JavFavoritesScreen()),
+                        color: const Color(0xFFFF2E88)),
                   ]),
                   const SizedBox(height: 12),
                 TextField(
@@ -5691,7 +6090,9 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     );
   }
 
-  Widget _jhCircle(IconData icon, VoidCallback onTap) => InkWell(
+  Widget _jhCircle(IconData icon, VoidCallback onTap,
+          {Color color = Colors.white}) =>
+      InkWell(
         onTap: onTap,
         customBorder: const CircleBorder(),
         child: Container(
@@ -5701,7 +6102,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             color: Colors.white.withValues(alpha: 0.1),
             shape: BoxShape.circle,
           ),
-          child: Icon(icon, color: Colors.white, size: 19),
+          child: Icon(icon, color: color, size: 19),
         ),
       );
 
@@ -9134,10 +9535,10 @@ List<String>? _oldGalleryPics(String html, String url) {
       add(byStem[stem] ?? '');
     }
   } else if (host.contains('japanhdv')) {
-    // JapanHDV (site-verified 2027-01-01): ul.frames 12 stills
-    // at cache/w1280 (full-size frame) + ul.photos free-photo
-    // w1280 hrefs deduped; related cards never enter. Shared
-    // here so a Cum Vault saved gallery reopens identically.
+    // JapanHDV (Ruposh 2027-01-01): free photos only when the
+    // video has them; the 12 frames seat only when it has no
+    // free photos. Related cards never enter. Shared here so
+    // a Cum Vault saved gallery reopens identically.
     String jhSection(String cls) {
       final RegExpMatch? m = RegExp(
               '<ul[^>]*class=["\'][^"\']*\\b$cls\\b[^"\']*["\'][^>]*>([\\s\\S]*?)</ul>',
@@ -9146,18 +9547,28 @@ List<String>? _oldGalleryPics(String html, String url) {
       return m?.group(1) ?? '';
     }
 
-    for (final RegExpMatch m in RegExp(
-            r'''<img\b[^>]*\bsrc=["']([^"']+)["']''',
-            caseSensitive: false)
-        .allMatches(jhSection('frames'))) {
-      add((m.group(1) ?? '')
-          .replaceFirst(RegExp(r'/cache/\d+x\d+/'), '/cache/w1280/'));
-    }
+    final int jhBefore = out.length;
     for (final RegExpMatch m in RegExp(
             r'''<a\b[^>]*\bhref=["']([^"']+\.(?:jpe?g|png|webp))["']''',
             caseSensitive: false)
         .allMatches(jhSection('photos'))) {
       add(m.group(1) ?? '');
+    }
+    for (final RegExpMatch m in RegExp(
+            r'''<img\b[^>]*\bsrc=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(jhSection('photos'))) {
+      add((m.group(1) ?? '')
+          .replaceFirst(RegExp(r'/cache/\d+x\d+/'), '/cache/w1280/'));
+    }
+    if (out.length == jhBefore) {
+      for (final RegExpMatch m in RegExp(
+              r'''<img\b[^>]*\bsrc=["']([^"']+)["']''',
+              caseSensitive: false)
+          .allMatches(jhSection('frames'))) {
+        add((m.group(1) ?? '')
+            .replaceFirst(RegExp(r'/cache/\d+x\d+/'), '/cache/w1280/'));
+      }
     }
   } else {
     return null;
@@ -9359,13 +9770,13 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     'All': <String>[
       'Western', 'JAV', 'Babepedia', 'Freeones', 'XMoviesForYou',
       'Mitaku',
-      'EroPuru', 'JavBus', 'JapanHDV', 'CosplayTele', 'FoamGirl', 'CosBlay',
+      'EroPuru', 'JavBus', 'JapanHDV', 'JavDatabase', 'CosplayTele', 'FoamGirl', 'CosBlay',
       'XXCosplay',
     ],
     'Global': <String>[
       'Western', 'Babepedia', 'Freeones', 'XMoviesForYou',
     ],
-    'JAV': <String>['JAV', 'EroPuru', 'JavBus', 'JapanHDV'],
+    'JAV': <String>['JAV', 'EroPuru', 'JavBus', 'JapanHDV', 'JavDatabase'],
     'Cosplay': <String>[
       'Mitaku', 'CosplayTele', 'FoamGirl', 'CosBlay',
       'XXCosplay',
@@ -9384,6 +9795,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     'EroPuru': <String>['Latest'],
     'JavBus': <String>['Latest'],
     'JapanHDV': <String>['Latest'],
+    'JavDatabase': <String>['Latest'],
     'CosplayTele': <String>['Latest'],
     'FoamGirl': <String>['Latest'],
     'CosBlay': <String>['Latest'],
@@ -9400,6 +9812,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     'EroPuru': 'https://www.eropuru.com',
     'JavBus': 'https://www.javbus.com',
     'JapanHDV': 'https://japanhdv.com',
+    'JavDatabase': 'https://www.javdatabase.com',
     'CosplayTele': 'https://cosplaytele.com',
     'FoamGirl': 'https://foamgirl.net',
     'CosBlay': 'https://cosblay.com',
@@ -9496,6 +9909,12 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
         // into a related-cards page, so later pages repeat page
         // 0 and the source exhausts honestly on duplicates.
         'JapanHDV' => '$base/?s=${Uri.encodeQueryComponent(q)}',
+        // JavDatabase search (site-verified 2027-01-01): WP
+        // ?s=<code> answers the exact /movies/<code>/ card;
+        // paging is &paged=N.
+        'JavDatabase' => page == 0
+            ? '$base/?s=${Uri.encodeQueryComponent(q)}'
+            : '$base/?s=${Uri.encodeQueryComponent(q)}&paged=${page + 1}',
         // WordPress cosplay sites: ?s= search, /page/N/ paging.
         // FoamGirl search stays inside its /cosplay shelf (root
         // ?s= searched the whole mixed site).
@@ -9531,6 +9950,11 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       'JapanHDV' => page == 0
           ? '$base/japan-porn/'
           : '$base/japan-porn/page/${page + 1}/',
+      // JavDatabase movies shelf (site-verified 2027-01-01):
+      // /movies/ + /movies/page/N/ code cards.
+      'JavDatabase' => page == 0
+          ? '$base/movies/'
+          : '$base/movies/page/${page + 1}/',
       // FoamGirl's cosplay index is /cosplay (its home mixes
       // other shelves); the rest are WP post grids at home.
       'FoamGirl' => page == 0
@@ -10110,6 +10534,54 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
               thumb);
           if (out.length >= 120) break;
         }
+      case 'JavDatabase':
+        // Cards (site-verified 2027-01-01): anchor to
+        // /movies/<code-slug>/ wrapping the cover thumb
+        // /covers/thumb/xx/<id>ps.webp. Title = code from the
+        // slug (actress joins on open); thumb seats the full
+        // cover twin /covers/full/xx/<id>pl.webp the detail
+        // page itself prints. Similar/idol anchors have no
+        // cover thumb inside, so they never seat.
+        for (final RegExpMatch m in RegExp(
+                r'''<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]{0,1600}?)</a>''',
+                caseSensitive: false)
+            .allMatches(html)) {
+          final String href = _absUrl(m.group(1) ?? '', base);
+          final Uri? uri = Uri.tryParse(href);
+          if (uri == null ||
+              !uri.host.toLowerCase().endsWith('javdatabase.com')) {
+            continue;
+          }
+          final List<String> seg = uri.pathSegments
+              .where((String e) => e.isNotEmpty)
+              .toList();
+          if (seg.length != 2 || seg.first != 'movies') continue;
+          final String slug = seg[1].toLowerCase();
+          if (!RegExp(r'^[a-z0-9]+(?:-[a-z0-9]+)+$').hasMatch(slug)) {
+            continue;
+          }
+          String thumb = '';
+          for (final RegExpMatch img
+              in RegExp(r'<img\b([^>]*)>', caseSensitive: false)
+                  .allMatches(m.group(2) ?? '')) {
+            final String tag = img.group(1) ?? '';
+            String t = _attrOf(tag, 'data-src');
+            if (t.isEmpty) t = _attrOf(tag, 'src');
+            t = _absUrl(t.replaceAll('&amp;', '&'), base);
+            if (t.contains('/covers/thumb/') ||
+                t.contains('/covers/full/')) {
+              thumb = t
+                  .replaceFirst('/covers/thumb/', '/covers/full/')
+                  .replaceFirst(
+                      RegExp(r'ps\.(webp|jpe?g|png)$'), r'pl.$1');
+              break;
+            }
+          }
+          if (thumb.isEmpty) continue;
+          add(slug.toUpperCase(),
+              'https://www.javdatabase.com/movies/$slug/', thumb);
+          if (out.length >= 120) break;
+        }
       case 'Western':
         for (final RegExpMatch m in RegExp(
                 r"""<li[^>]*class=['"][^'"]*thumbwook[^'"]*['"][^>]*>([\s\S]*?)</li>""",
@@ -10153,7 +10625,8 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       // as galleries — honest empty instead (Verify chip).
       if (src == 'XMoviesForYou' ||
           src == 'JavBus' ||
-          src == 'JapanHDV') {
+          src == 'JapanHDV' ||
+          src == 'JavDatabase') {
         return specific;
       }
     }
@@ -10524,6 +10997,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
               challenge ||
               const <String>[
                 'EroPuru', 'JAV', 'Freeones', 'Mitaku', 'JavBus', 'JapanHDV',
+                'JavDatabase',
               ].contains(src))) {
         await Future<void>.delayed(const Duration(milliseconds: 700));
         final AdultFetchResult r2 = await adultGet(
@@ -10533,7 +11007,9 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                 ? 'https://xmoviesforyou.com/'
                 : src == 'JavBus'
                     ? 'https://www.javbus.com/'
-                    : '',
+                    : src == 'JavDatabase'
+                        ? 'https://www.javdatabase.com/movies/'
+                        : '',
             headers: src == 'JavBus'
                 ? const <String, String>{'Cookie': 'existmag=mag; dv=1'}
                 : const <String, String>{});
@@ -10607,7 +11083,8 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           (cosplay ||
               src == 'XMoviesForYou' ||
               src == 'JavBus' ||
-              src == 'JapanHDV') &&
+              src == 'JapanHDV' ||
+              src == 'JavDatabase') &&
           cards.isEmpty &&
           page == 0 &&
           _q.trim().isEmpty &&
@@ -10839,14 +11316,12 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     return <String>[for (final String n in nums) byNum[n]!];
   }
 
-  /// JapanHDV gallery (site-verified 2027-01-01): the video
-  /// page's ul.frames carries the 12 video frames (360x200
-  /// cache stills; the same path at cache/w1280 answers the
-  /// full-size frame, GET-verified) and ul.photos.free carries
-  /// the free photos with cache/w1280 full-size hrefs (the
-  /// download anchor repeats the same URL — deduped). Only
-  /// those two lists seat: related-video cards below never
-  /// enter, member content is never touched.
+  /// JapanHDV gallery (Ruposh 2027-01-01): ul.photos.free
+  /// free photos (cache/w1280 full-size hrefs, download anchor
+  /// deduped) are the gallery when the video has them; the
+  /// ul.frames 12 video frames (w1280 cache stills) seat only
+  /// when it has no free photos. Related-video cards below
+  /// never enter, member content is never touched.
   List<String> _japanHdvPics(String html) {
     final List<String> out = <String>[];
     final Set<String> seen = <String>{};
@@ -10865,18 +11340,60 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     }
 
     for (final RegExpMatch m in RegExp(
-            r'''<img\b[^>]*\bsrc=["']([^"']+)["']''',
-            caseSensitive: false)
-        .allMatches(section('frames'))) {
-      // Full-size frame: same still, w1280 cache variant.
-      addPic((m.group(1) ?? '').replaceFirst(
-          RegExp(r'/cache/\d+x\d+/'), '/cache/w1280/'));
-    }
-    for (final RegExpMatch m in RegExp(
             r'''<a\b[^>]*\bhref=["']([^"']+\.(?:jpe?g|png|webp))["']''',
             caseSensitive: false)
         .allMatches(section('photos'))) {
       addPic(m.group(1) ?? '');
+    }
+    for (final RegExpMatch m in RegExp(
+            r'''<img\b[^>]*\bsrc=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(section('photos'))) {
+      addPic((m.group(1) ?? '').replaceFirst(
+          RegExp(r'/cache/\d+x\d+/'), '/cache/w1280/'));
+    }
+    if (out.isEmpty) {
+      for (final RegExpMatch m in RegExp(
+              r'''<img\b[^>]*\bsrc=["']([^"']+)["']''',
+              caseSensitive: false)
+          .allMatches(section('frames'))) {
+        // Full-size frame: same still, w1280 cache variant.
+        addPic((m.group(1) ?? '').replaceFirst(
+            RegExp(r'/cache/\d+x\d+/'), '/cache/w1280/'));
+      }
+    }
+    return out;
+  }
+
+  /// JavDatabase gallery (site-verified 2027-01-01, AJVR-225):
+  /// the detail page's image-gallery-section anchors carry
+  /// data-image-src = full-size screenshot (pics.dmm.co.jp
+  /// .../<id>jp-N.jpg) over an <img> thumb (.../<id>-N.jpg);
+  /// only those seat, plus the full cover
+  /// /covers/full/xx/<id>pl.webp first. Similar-movie covers
+  /// and idol thumbs below never enter.
+  static List<String> _javDatabasePics(String html) {
+    final List<String> out = <String>[];
+    final Set<String> seen = <String>{};
+    void addPic(String u) {
+      u = u.replaceAll('&amp;', '&').trim();
+      if (u.startsWith('//')) u = 'https:$u';
+      if (u.startsWith('http') && seen.add(u)) out.add(u);
+    }
+
+    final RegExpMatch? cover = RegExp(
+            r'''https?://(?:www\.)?javdatabase\.com/covers/full/[^"'\s<>]+\.(?:webp|jpe?g|png)''',
+            caseSensitive: false)
+        .firstMatch(html);
+    if (cover != null) addPic(cover.group(0) ?? '');
+    final int at = html.indexOf('image-gallery-section');
+    final String section = at >= 0 ? html.substring(at) : html;
+    for (final RegExpMatch m in RegExp(
+            r'''data-image-src=["']([^"']+\.(?:jpe?g|png|webp))["']''',
+            caseSensitive: false)
+        .allMatches(section)) {
+      addPic(m.group(1) ?? '');
+      if (out.length >= 300) break;
     }
     return out;
   }
@@ -10923,12 +11440,29 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                   ? 'https://www.javbus.com/'
                   : card.source == 'JapanHDV'
                       ? 'https://japanhdv.com/japan-porn/'
-                      : '',
+                      : card.source == 'JavDatabase'
+                          ? 'https://www.javdatabase.com/movies/'
+                          : '',
           headers: card.source == 'JavBus'
               ? const <String, String>{'Cookie': 'existmag=mag; dv=1'}
               : const <String, String>{});
       if (r.ok) {
-        if (card.source == 'JapanHDV') {
+        if (card.source == 'JavDatabase') {
+          photos = _javDatabasePics(r.body);
+          // Title = code, actress name(s) after a comma from
+          // the detail page's /idols/ links (same as JavBus).
+          final List<String> stars = <String>[];
+          for (final RegExpMatch m in RegExp(
+                  r'''<a\b[^>]*href=["'][^"']*/idols/[^"']*["'][^>]*>([\s\S]{0,120}?)</a>''',
+                  caseSensitive: false)
+              .allMatches(r.body)) {
+            final String n = _clean(m.group(1) ?? '');
+            if (n.isNotEmpty && !stars.contains(n)) stars.add(n);
+          }
+          if (stars.isNotEmpty) {
+            galleryTitle = '${card.title}, ${stars.join(', ')}';
+          }
+        } else if (card.source == 'JapanHDV') {
           photos = _japanHdvPics(r.body);
         } else if (card.source == 'XMoviesForYou') {
           photos = _xMoviesGalleryPics(r.body, card);
@@ -11892,7 +12426,11 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
     try {
       final AdultFetchResult r = await adultGet(url, timeoutSec: 18);
       if (r.ok) {
-        if (_oldGalleryPics(r.body, url) != null) {
+        if (source == 'JavDatabase' ||
+            url.contains('javdatabase.com/movies/')) {
+          // Same pics as first open, never similar covers.
+          photos = _JerkFramesState._javDatabasePics(r.body);
+        } else if (_oldGalleryPics(r.body, url) != null) {
           photos = await _oldGalleryAll(r.body, url);
         } else {
         final Set<String> seen = <String>{};
@@ -12875,6 +13413,32 @@ class _JavDetailState extends State<JavDetailScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // Verify chip is bound to its episode (dummy FAIL:
+    // ep1's wall chip showed on ep2 with ep1's URL).
+    // Opening a different detail clears a stale chip;
+    // identity = last path segment (uncensored slug /
+    // mucho post id, canonicalisation-proof).
+    final String need0 = hentaiDetailVerifyC.value;
+    if (need0.isNotEmpty) {
+      String seg(String u) {
+        final List<String> ps =
+            (Uri.tryParse(u)?.pathSegments ?? const <String>[])
+                .where((String e) => e.isNotEmpty)
+                .toList();
+        return ps.isEmpty ? '' : ps.last.toLowerCase();
+      }
+
+      final int bar = need0.indexOf('|');
+      final String needSite =
+          bar > 0 ? need0.substring(0, bar) : '';
+      final String needUrl =
+          bar > 0 ? need0.substring(bar + 1) : '';
+      if (needSite != widget.item.site.toLowerCase() ||
+          seg(needUrl).isEmpty ||
+          seg(needUrl) != seg(widget.item.url)) {
+        hentaiDetailVerifyC.value = '';
+      }
+    }
     collectedTagsFor(widget.item.code).then((List<String> t) {
       if (mounted && t.isNotEmpty) setState(() => _collectedTags = t);
     });
@@ -13386,6 +13950,7 @@ class _JavDetailState extends State<JavDetailScreen>
     pushOnce(
         context,
         opaqueRoute<void>((_) => MiniWatchScreen(
+                  allowEmbedBrowser: false,
                   title: '${_headline} ${tr('Trailer')}',
                   poster: widget.item.poster,
                   meta: <String>[tr('ADULT 18+'), t.siteName].join(' · '),
@@ -13660,6 +14225,7 @@ class _JavDetailState extends State<JavDetailScreen>
     pushOnce(
         context,
         opaqueRoute<void>((_) => MiniWatchScreen(
+                  allowEmbedBrowser: false,
                   title: _headline,
                   poster: item.poster,
                   // Western headline IS the title; repeating it as
@@ -14108,6 +14674,7 @@ class _JavDetailState extends State<JavDetailScreen>
     final bool javOverlay = _provenJav && !_western;
     final double overlayBottom =
         MediaQuery.paddingOf(context).bottom + 12;
+    javSaved.load();
     return Scaffold(
       body: Stack(
         children: <Widget>[
@@ -14154,39 +14721,95 @@ class _JavDetailState extends State<JavDetailScreen>
                   ],
                 ),
               ),
-              if (_provenJav)
-                Positioned(
-                  right: 14,
-                  top: MediaQuery.paddingOf(context).top + 10,
-                  child: ClipOval(
-                    child: LiquidGlass(radius: 999, sigma: 14,
-                      child: Material(
-                        color: Colors.black.withValues(alpha: .26),
-                        child: GlassMenuButton<String>(
-                          tooltip: tr('More'),
-                          icon: const Icon(Icons.more_vert,
-                              color: Colors.white),
-                          onSelected: (String v) async {
-                            if (v == 'copy') {
-                              await Clipboard.setData(
-                                  ClipboardData(text: item.code));
-                            } else if (v == 'refresh' && !_busy) {
-                              _resolveAll();
-                            }
-                          },
-                          items: <GlassMenuItem<String>>[
-                            GlassMenuItem<String>(
-                                value: 'copy',
-                                child: Text(tr('Copy code'))),
-                            GlassMenuItem<String>(
-                                value: 'refresh',
-                                child: Text(tr('Refresh'))),
-                          ],
-                        ),
+              // Detail ⋮ menu (Ruposh 2027-01-01): Copy code
+              // (JAV only) + Add/Remove favorites, no Refresh.
+              // Same menu on western/hentai detail. Favorites
+              // use the card heart's javSaved id so both sync.
+              Positioned(
+                right: 14,
+                top: MediaQuery.paddingOf(context).top + 10,
+                child: ClipOval(
+                  child: LiquidGlass(radius: 999, sigma: 14,
+                    child: Material(
+                      color: Colors.black.withValues(alpha: .26),
+                      child: ValueListenableBuilder<Set<String>>(
+                        valueListenable: javSaved.ids,
+                        builder: (BuildContext c, Set<String> ids,
+                            Widget? w) {
+                          final String favCode = _displayCode(item);
+                          final String favId =
+                              favCode.isNotEmpty ? favCode : item.url;
+                          final bool fav = ids.contains(favId) ||
+                              ids.contains(item.url) ||
+                              (item.code.isNotEmpty &&
+                                  ids.contains(item.code));
+                          return GlassMenuButton<String>(
+                            tooltip: tr('More'),
+                            icon: const Icon(Icons.more_vert,
+                                color: Colors.white),
+                            onSelected: (String v) async {
+                              if (v == 'copy') {
+                                await Clipboard.setData(
+                                    ClipboardData(text: item.code));
+                              } else if (v == 'fav') {
+                                await javSaved.load();
+                                // Recompute after load: the captured
+                                // fav can be stale if the menu was
+                                // tapped before prefs landed, which
+                                // would toggle the wrong way.
+                                final bool nowFav =
+                                    javSaved.has(favId) ||
+                                        javSaved.has(item.url) ||
+                                        (item.code.isNotEmpty &&
+                                            javSaved.has(item.code));
+                                if (nowFav) {
+                                  await JavFavMeta.forget(<String>{
+                                    favId,
+                                    item.url,
+                                    item.code,
+                                  });
+                                  // Clear every id variant so the
+                                  // card heart un-fills too.
+                                  for (final String id in <String>{
+                                    favId,
+                                    item.url,
+                                    item.code,
+                                  }) {
+                                    if (id.isNotEmpty &&
+                                        javSaved.has(id)) {
+                                      await javSaved.toggle(id);
+                                    }
+                                  }
+                                } else if (favId.isNotEmpty) {
+                                  await javSaved.toggle(favId);
+                                  if (_provenJav) {
+                                    await JavFavMeta.remember(
+                                        item, favId);
+                                  } else {
+                                    await JavFavMeta.forget(
+                                        <String>[favId]);
+                                  }
+                                }
+                              }
+                            },
+                            items: <GlassMenuItem<String>>[
+                              if (_provenJav)
+                                GlassMenuItem<String>(
+                                    value: 'copy',
+                                    child: Text(tr('Copy code'))),
+                              GlassMenuItem<String>(
+                                  value: 'fav',
+                                  child: Text(tr(fav
+                                      ? 'Remove from favorites'
+                                      : 'Add to favorites'))),
+                            ],
+                          );
+                        },
                       ),
                     ),
                   ),
                 ),
+              ),
               if (showPortrait)
                 Positioned(
                 left: 16,
@@ -14222,17 +14845,9 @@ class _JavDetailState extends State<JavDetailScreen>
                           if (unc)
                             const Positioned(
                                 left: 6, top: 6, child: UBadge()),
-                          if (_provenJav)
-                            const Positioned.fill(
-                              child: Center(
-                                child: CircleAvatar(
-                                  radius: 20,
-                                  backgroundColor: Color(0x66000000),
-                                  child: Icon(Icons.play_arrow,
-                                      color: Colors.white, size: 26),
-                                ),
-                              ),
-                            ),
+                          // No play icon on the poster (Ruposh
+                          // 2027-01-01): poster tap still opens
+                          // trailer / Play Now as before.
                         ],
                       ),
                     ),
@@ -14737,6 +15352,31 @@ class _JavDetailState extends State<JavDetailScreen>
                         _fmtDuration(_durationFor(item)),
                       if (host.isNotEmpty) host,
                     ].join(' · ');
+                    void openSite() {
+                      // Where opens the website title page; a
+                      // carried embed source keeps it in pageUrl
+                      // (Hentai.tv/AnimeID nhplayer embed must
+                      // not pose as the title page).
+                      final String target =
+                          s.pageUrl.startsWith('http')
+                              ? s.pageUrl
+                              : s.url;
+                      if (AdultGate.open &&
+                          target.startsWith('http')) {
+                        browse(target, returnToCaller: true);
+                      }
+                    }
+                    void playRow() {
+                      final List<AdultServer> same = _servers
+                          .where((AdultServer x) =>
+                              canonicalSiteId(x.site) ==
+                              canonicalSiteId(s.site))
+                          .toList()
+                        ..sort(_serverOrder);
+                      final AdultServer? first =
+                          same.isEmpty ? null : same.first;
+                      _openMini(first: first);
+                    }
                     final Widget rowChild = Row(
                       children: <Widget>[
                         _siteIcon(s.url, s.name),
@@ -14794,34 +15434,29 @@ class _JavDetailState extends State<JavDetailScreen>
                                     ? const Color(0xFFE5484D)
                                     : null)),
                         const SizedBox(width: 4),
-                        if (_provenJav)
-                          const CircleAvatar(
-                            radius: 22,
-                            backgroundColor: Color(0xFFFF2E9A),
-                            child: Icon(Icons.open_in_browser,
-                                color: Colors.white, size: 20),
-                          )
-                        else
-                          const Icon(Icons.open_in_browser, size: 18),
+                        // Browser ONLY from this external button
+                        // (Ruposh 2027-01-01); row tap = mini.
+                        GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: openSite,
+                          child: _provenJav
+                              ? const CircleAvatar(
+                                  radius: 22,
+                                  backgroundColor: Color(0xFFFF2E9A),
+                                  child: Icon(Icons.open_in_browser,
+                                      color: Colors.white, size: 20),
+                                )
+                              : const Padding(
+                                  padding: EdgeInsets.all(6),
+                                  child: Icon(Icons.open_in_browser,
+                                      size: 18),
+                                ),
+                        ),
                       ],
                     );
-                    void openSite() {
-                      // Where opens the website title page; a
-                      // carried embed source keeps it in pageUrl
-                      // (Hentai.tv/AnimeID nhplayer embed must
-                      // not pose as the title page).
-                      final String target =
-                          s.pageUrl.startsWith('http')
-                              ? s.pageUrl
-                              : s.url;
-                      if (AdultGate.open &&
-                          target.startsWith('http')) {
-                        browse(target, returnToCaller: true);
-                      }
-                    }
                     if (_provenJav) {
                       return GestureDetector(
-                        onTap: openSite,
+                        onTap: playRow,
                         child: Container(
                           padding: const EdgeInsets.symmetric(
                               horizontal: 12, vertical: 10),
@@ -14840,7 +15475,7 @@ class _JavDetailState extends State<JavDetailScreen>
                         radius: 18,
                         padding: const EdgeInsets.symmetric(
                             horizontal: 12, vertical: 10),
-                        onTap: openSite,
+                        onTap: playRow,
                         child: rowChild);
                   }),
                   const SizedBox(height: 8),
@@ -14861,6 +15496,76 @@ class _JavDetailState extends State<JavDetailScreen>
                 // trailer already seated — tap opens javfilms
                 // in the in-app browser, return refetches and
                 // the JavFilms trailer seats in Source.
+                // UncensoredHentai/MuchoHentai detail wall:
+                // chip only on a proven Cloudflare challenge
+                // (hentaiDetailVerifyC, real challenge only —
+                // a normal page's reCAPTCHA widget never
+                // raises it). Tap opens the episode page in
+                // the in-app browser (same jar), return
+                // re-resolves this detail. No bypass.
+                if (!_western &&
+                    (widget.item.site.toLowerCase() ==
+                            'uncensoredhentai' ||
+                        widget.item.site.toLowerCase() ==
+                            'muchohentai'))
+                  ValueListenableBuilder<String>(
+                    valueListenable: hentaiDetailVerifyC,
+                    builder: (BuildContext c, String need,
+                        Widget? w) {
+                      final String siteId =
+                          widget.item.site.toLowerCase();
+                      if (!need.startsWith('$siteId|') ||
+                          _servers.any(_usableServer)) {
+                        return const SizedBox.shrink();
+                      }
+                      final String url =
+                          need.substring(siteId.length + 1);
+                      // Bound to THIS episode only: a chip
+                      // raised for another episode of the
+                      // same site never shows here.
+                      String seg(String u) {
+                        final List<String> ps =
+                            (Uri.tryParse(u)?.pathSegments ??
+                                    const <String>[])
+                                .where(
+                                    (String e) => e.isNotEmpty)
+                                .toList();
+                        return ps.isEmpty
+                            ? ''
+                            : ps.last.toLowerCase();
+                      }
+
+                      if (seg(url).isEmpty ||
+                          seg(url) != seg(widget.item.url)) {
+                        return const SizedBox.shrink();
+                      }
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: ActionChip(
+                            avatar: const Icon(
+                                Icons.verified_user,
+                                size: 16),
+                            label: Text(
+                                '${tr('Verify')} ${widget.item.siteName}'),
+                            onPressed: () async {
+                              if (!AdultGate.open) return;
+                              await browse(
+                                  url.startsWith('http')
+                                      ? url
+                                      : widget.item.url,
+                                  returnToCaller: true,
+                                  verifyAutoClose: false);
+                              if (mounted && AdultGate.open) {
+                                await _resolveAll();
+                              }
+                            },
+                          ),
+                        ),
+                      );
+                    },
+                  ),
                 if (_provenJav && !_western)
                   ValueListenableBuilder<bool>(
                     valueListenable: javFilmsTrailerVerify,
@@ -18240,14 +18945,8 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                   )
                 : SliverPadding(
                     padding: const EdgeInsets.all(10),
-                    // Stars Videos: full-ratio rows like the hub.
-                    sliver: SliverList.builder(
-                      itemCount: _blockCount(_vids, false),
-                      addRepaintBoundaries: false,
-                      addAutomaticKeepAlives: false,
-                      itemBuilder: (BuildContext c, int block) =>
-                          _cardBlock(_vids, block),
-                    ),
+                    // Stars Videos: true masonry like the hub.
+                    sliver: _masonrySliver(_vids),
                   )
           else
             gals.isEmpty
@@ -18459,7 +19158,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
   int _enhGen = 0;
   // Enhanced results, keyed url|level; ui.Image so no re-encode.
   final Map<String, ui.Image> _enhCache = <String, ui.Image>{};
-  final Set<String> _enhFailed = <String>{};
+  final Map<String, int> _enhFailed = <String, int>{};
   // Gallery zoom: one transform for the settled page; PageView
   // swipe locks while zoomed so pan does not fight page turns.
   final TransformationController _zoom = TransformationController();
@@ -18570,17 +19269,36 @@ class _PhotoViewerState extends State<_PhotoViewer>
   final Set<String> _preloaded = <String>{};
   int _prevCacheBytes = 0;
 
+  /// Transparent system bars over the photo (light icons:
+  /// viewer background is black), so no black strip ever
+  /// paints above/below the pic (Ruposh 2027-01-01). Also
+  /// the AnnotatedRegion value in build: an imperative style
+  /// alone can be overwritten by the underlying route's
+  /// region during the push transition and never reapplied.
+  static const SystemUiOverlayStyle _barsStyle =
+      SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    systemNavigationBarColor: Colors.transparent,
+    statusBarIconBrightness: Brightness.light,
+    systemNavigationBarIconBrightness: Brightness.light,
+    systemNavigationBarContrastEnforced: false,
+  );
+
   void _applyBarState() {
+    SystemChrome.setSystemUIOverlayStyle(_barsStyle);
     switch (_barState) {
-      case 1:
-        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-            overlays: const <SystemUiOverlay>[SystemUiOverlay.top]);
       case 2:
+        // Tap hid every bar: immersive, swipe from edge
+        // reveals the system bars briefly over the photo.
         SystemChrome.setEnabledSystemUIMode(
             SystemUiMode.immersiveSticky);
       default:
-        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-            overlays: SystemUiOverlay.values);
+        // Edge-to-edge, not manual: manual re-insets the
+        // window and left the black strip above the photo.
+        // Bars show transparent OVER the pic; the bottom pill
+        // keeps its viewPadding safe-area offset.
+        SystemChrome.setEnabledSystemUIMode(
+            SystemUiMode.edgeToEdge);
     }
   }
 
@@ -19084,6 +19802,10 @@ class _PhotoViewerState extends State<_PhotoViewer>
     // photo, vertical = portrait. Restored on close (dispose).
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     photoAutoRotate(true);
+    // Full screen from entry (Ruposh 2027-01-01): photo
+    // edge-to-edge under transparent bars; tap hides all bars
+    // (immersiveSticky), dispose restores the app's bars.
+    _applyBarState();
     _rollAnim.addListener(() {
       final Animation<double>? t = _rollScaleTween;
       if (t == null || !_rolling) return;
@@ -19177,12 +19899,36 @@ class _PhotoViewerState extends State<_PhotoViewer>
       ? ''
       : widget.photos[_page.clamp(0, widget.photos.length - 1)];
 
-  Future<Uint8List?> _fetchBytes(String url,
-      {bool proxy = true, int timeoutSec = 25}) async {
+  bool _looksImage(Uint8List b) {
+    if (b.length < 12) return false;
+    // JPEG / PNG / GIF / WebP / BMP magic. Some photo hosts serve
+    // real images as application/octet-stream; the old strict
+    // Content-Type gate rejected those and enhance always failed.
+    if (b[0] == 0xFF && b[1] == 0xD8) return true;
+    if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) {
+      return true;
+    }
+    if (b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46) return true;
+    if (b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 &&
+        b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50) {
+      return true;
+    }
+    if (b[0] == 0x42 && b[1] == 0x4D) return true;
+    // AVIF/HEIC (ftyp brand): keep as candidate, let decode decide.
+    return b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70;
+  }
+
+  /// Every reachable copy of the photo, proxy first then direct.
+  /// Enhance tries each copy until one DECODES: the old code took
+  /// the first 200 response only, so one undecodable copy (AVIF,
+  /// truncated, hotlink page with image type) failed the enhance
+  /// even when the other copy was fine.
+  Stream<Uint8List> _fetchCandidates(String url,
+      {bool proxy = true, int timeoutSec = 25}) async* {
     // Mitaku enhancer: native jar path first (Dart/proxy 403).
     if (_isMitakuImg(url)) {
       final Uint8List? mk = await _mitakuLoad(url);
-      if (mk != null && mk.length > 512) return mk;
+      if (mk != null && mk.length > 512) yield mk;
     }
     final List<String> tries = <String>[
       if (proxy) _proxy(url),
@@ -19198,16 +19944,19 @@ class _PhotoViewerState extends State<_PhotoViewer>
         req.headers.set('User-Agent',
             'Mozilla/5.0 (Linux; Android 13; RMX3363) AppleWebKit/537.36 '
             '(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36');
-        if (!proxy && _referer.isNotEmpty) {
+        // No AVIF: the phone codec cannot decode it, and hosts that
+        // negotiate AVIF handed enhance an undecodable copy.
+        req.headers.set('Accept',
+            'image/jpeg,image/png,image/webp,image/gif,*/*;q=0.5');
+        // Referer on the DIRECT copy too. The old gate sent it only
+        // when proxy==false, but the direct fallback runs with
+        // proxy==true, so hotlink-protected hosts 403'd the fallback.
+        if (u == url && _referer.isNotEmpty) {
           req.headers.set('Referer', _referer);
         }
         final HttpClientResponse res =
             await req.close().timeout(Duration(seconds: timeoutSec));
-        final String ct =
-            (res.headers.contentType?.mimeType ?? '').toLowerCase();
-        if (res.statusCode < 200 ||
-            res.statusCode >= 300 ||
-            !ct.startsWith('image/')) {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
           await res.drain<void>().catchError((Object _) {});
           continue;
         }
@@ -19218,12 +19967,20 @@ class _PhotoViewerState extends State<_PhotoViewer>
           if (bb.length > 25 * 1024 * 1024) break;
         }
         final Uint8List bytes = bb.takeBytes();
-        if (bytes.length > 512) return bytes;
+        if (bytes.length > 512 && _looksImage(bytes)) yield bytes;
       } catch (e) {
         if (kDebugMode) debugPrint('photo fetch failed: $e');
       } finally {
         client.close(force: true);
       }
+    }
+  }
+
+  Future<Uint8List?> _fetchBytes(String url,
+      {bool proxy = true, int timeoutSec = 25}) async {
+    await for (final Uint8List c
+        in _fetchCandidates(url, proxy: proxy, timeoutSec: timeoutSec)) {
+      return c;
     }
     return null;
   }
@@ -19244,10 +20001,18 @@ class _PhotoViewerState extends State<_PhotoViewer>
   /// per level (1x/2x/3x). Runs on the real pixels (capped 9 MP
   /// like the old canvas), never a cacheWidth relabel.
   Future<ui.Image?> _enhanceLocal(String url, String level) async {
-    final Uint8List? bytes = await _fetchBytes(url);
-    if (bytes == null) return null;
-    ui.Image? src = await _decode(bytes);
-    if (src == null) return null;
+    Uint8List? bytes;
+    ui.Image? src;
+    // Lazy: proxy copy first, direct fetched only if proxy copy
+    // is missing/undecodable (no double download, no hang wait).
+    await for (final Uint8List c in _fetchCandidates(url)) {
+      src = await _decode(c);
+      if (src != null) {
+        bytes = c;
+        break;
+      }
+    }
+    if (bytes == null || src == null) return null;
     try {
       if (src.width * src.height > 9000000) {
         final double scale = sqrt(9000000 / (src.width * src.height));
@@ -19314,7 +20079,15 @@ class _PhotoViewerState extends State<_PhotoViewer>
     final String url = _current;
     if (level == 'Off' || url.isEmpty || !AdultGate.open) return;
     final String key = '$url|$level';
-    if (_enhCache.containsKey(key) || _enhFailed.contains(key)) return;
+    if (_enhCache.containsKey(key)) return;
+    // A transient failure must not ban this photo for the whole
+    // session (old behaviour): retry is allowed after 30s, and a
+    // manual level reselect clears it immediately (see menu).
+    final int? failedAt = _enhFailed[key];
+    if (failedAt != null &&
+        DateTime.now().millisecondsSinceEpoch - failedAt < 30000) {
+      return;
+    }
     final int gen = ++_enhGen;
     setState(() => _enhBusy = true);
     final ui.Image? img =
@@ -19325,7 +20098,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
     }
     setState(() => _enhBusy = false);
     if (img == null) {
-      _enhFailed.add(key);
+      _enhFailed[key] = DateTime.now().millisecondsSinceEpoch;
       if (gen == _enhGen && _current == url && _enhancer == level) {
         _toast('Could not enhance this photo');
       }
@@ -19345,7 +20118,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
           j++) {
         final String next = widget.photos[j];
         final String nkey = '$next|AI';
-        if (_enhCache.containsKey(nkey) || _enhFailed.contains(nkey)) {
+        if (_enhCache.containsKey(nkey) || _enhFailed.containsKey(nkey)) {
           continue;
         }
         final ui.Image? ahead = await _enhanceAi(next, quiet: true);
@@ -19354,7 +20127,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
           return;
         }
         if (ahead == null) {
-          _enhFailed.add(nkey);
+          _enhFailed[nkey] = DateTime.now().millisecondsSinceEpoch;
           break;
         }
         while (_enhCache.length >= 8) {
@@ -19408,6 +20181,23 @@ class _PhotoViewerState extends State<_PhotoViewer>
             .firstMatch(url.toLowerCase())
             ?.group(1) ??
         'jpg';
+    // Enhanced copy on screen -> download THAT (PNG of the
+    // enhanced frame), not the untouched original.
+    final ui.Image? enhanced =
+        _enhancer == 'Off' ? null : _enhCache['$url|$_enhancer'];
+    if (enhanced != null) {
+      final ByteData? png =
+          await enhanced.toByteData(format: ui.ImageByteFormat.png);
+      if (png != null &&
+          await savePhotoBytes(
+              png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes),
+              '$name-enhanced', 'png')) {
+        if (!mounted) return;
+        setState(() => _dlBusy = false);
+        _toast('Download started');
+        return;
+      }
+    }
     // Mitaku download: native bytes (proxy/direct 403) saved
     // straight to Pictures/Onair (deep recheck bug 7).
     if (_isMitakuImg(url)) {
@@ -19474,10 +20264,15 @@ class _PhotoViewerState extends State<_PhotoViewer>
   Widget _buildOpen(BuildContext context) {
     final List<String> photos = widget.photos;
     final String current = _current;
-    return Scaffold(
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: _barsStyle,
+      child: Scaffold(
       backgroundColor: Colors.black,
-      body: SafeArea(
-        child: Stack(
+      // No SafeArea: it reserved the status/nav insets as
+      // black strips above/below the photo (Ruposh
+      // 2027-01-01). Photo is edge-to-edge; only the controls
+      // keep safe-area offsets (viewPadding below).
+      body: Stack(
           fit: StackFit.expand,
           children: <Widget>[
             if (_rolling)
@@ -19655,7 +20450,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
             ),
             if (_enhBusy)
               Positioned(
-                top: 16,
+                top: 16 + MediaQuery.viewPaddingOf(context).top,
                 right: 16,
                 child: AnimatedOpacity(
                   opacity: _barState == 2 ? 0 : 1,
@@ -19675,20 +20470,28 @@ class _PhotoViewerState extends State<_PhotoViewer>
               curve: Curves.easeInOut,
               left: 0,
               right: 0,
-              bottom: _barState == 0 ? 18 : -110,
+              // Above the gesture/navigation bar on every phone.
+              bottom: _barState == 0
+                  ? 18 + MediaQuery.viewPaddingOf(context).bottom
+                  : -110,
               child: IgnorePointer(
                 ignoring: _barState != 0,
                 child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 430),
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 26),
+                    // 12 (was 26): with the enhancer label shown
+                    // ("1x") the row outgrew narrow screens and
+                    // the X slid past the right edge (Ruposh
+                    // 2027-01-01). FittedBox below is the hard
+                    // guarantee; this keeps it full-size at 360dp.
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
                     child: ClipRRect(
                 borderRadius: BorderRadius.circular(24),
                 child: LiquidGlass(radius: 24, sigma: 8,
                   child: Container(
                 padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.topLeft,
@@ -19704,7 +20507,12 @@ class _PhotoViewerState extends State<_PhotoViewer>
                   border: Border.all(
                       color: Colors.white.withValues(alpha: 0.30)),
                 ),
-                child: Row(
+                // scaleDown: the whole bar (incl. X) always fits
+                // the screen width, even with a 3-digit count and
+                // the enhancer label; tap targets scale with it.
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
                     Text('${photos.isEmpty ? 0 : _page + 1} / ${photos.length}',
@@ -19712,7 +20520,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                             color: Colors.white,
                             fontSize: 13,
                             fontWeight: FontWeight.w600)),
-                    const SizedBox(width: 10),
+                    const SizedBox(width: 6),
                     ListenableBuilder(
                       listenable: vaultPics.ids,
                       builder: (BuildContext c, Widget? child) =>
@@ -19778,8 +20586,15 @@ class _PhotoViewerState extends State<_PhotoViewer>
                       icon: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
-                          const Icon(Icons.auto_awesome,
-                              color: Colors.white, size: 20),
+                          if (_enhBusy)
+                            const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 2, color: Colors.white))
+                          else
+                            const Icon(Icons.auto_awesome,
+                                color: Colors.white, size: 20),
                           if (_enhancer != 'Off')
                             Text(' $_enhancer',
                                 style: const TextStyle(
@@ -19795,6 +20610,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                       onSelected: (String v) {
                         _armBarTimer();
                         setState(() => _enhancer = v);
+                        _enhFailed.remove('$_current|$v');
                         setPref('phxEnh2', v);
                         _toast(v == 'Off'
                             ? 'Quality enhancer off'
@@ -19848,6 +20664,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                       onPressed: () => Navigator.of(context).maybePop(),
                     ),
                   ],
+                  ),
                 ),
                   ),
                 ),
@@ -22609,6 +23426,10 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
   final ScrollController _scroll = ScrollController();
   final List<Map<String, dynamic>> _chat = <Map<String, dynamic>>[];
   bool _busy = false;
+  // Last suggestion context (theme/actress/studio ask) so a bare
+  // 'আরো দাও / more' continues the SAME type with NEW codes
+  // (Ruposh 2027-01-01: repeats on 'more' + exact count).
+  String _lastSuggestContext = '';
   // Chat generation: + (new chat) bumps it, so a reply/restore
   // still in flight for the old chat can never land in the new one.
   int _gen = 0;
@@ -22671,6 +23492,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
   /// in-flight reply for the old chat is gen-guarded out.
   void _newChat() {
     _gen++;
+    _lastSuggestContext = '';
     _box.clear();
     setState(() {
       _busy = false;
@@ -22729,6 +23551,19 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
           }
         }
         _chat.insertAll(_chat.isEmpty ? 0 : 1, restored);
+        if (_lastSuggestContext.isEmpty) {
+          for (final Map<String, dynamic> m in restored.reversed) {
+            final String t = '${m['t']}'.trim();
+            if (m['r'] == 'u' &&
+                t.length >= 8 &&
+                !RegExp(r'^(আরো|aro|more|hi|hello)',
+                        caseSensitive: false)
+                    .hasMatch(t)) {
+              _lastSuggestContext = t;
+              break;
+            }
+          }
+        }
       });
     } catch (e) {
       if (kDebugMode) debugPrint('JAV AI history restore failed: $e');
@@ -22742,6 +23577,119 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
         .toList();
     await setPref('javAiHistory',
         jsonEncode(out.length > 40 ? out.sublist(out.length - 40) : out));
+  }
+
+
+  /// Count the user asked for, or null (default 6). Bangla and
+  /// English digits + number words, only next to a count unit
+  /// (টা/টি/video/code/suggest...) so code numbers and durations
+  /// never read as a count. ১০০০/1000/হাজার parse too; the caller
+  /// caps and explains instead of fetching that many.
+  int? _wantCount(String q) {
+    String t = q.toLowerCase();
+    const String bn = '০১২৩৪৫৬৭৮৯';
+    for (int i = 0; i < 10; i++) {
+      t = t.replaceAll(bn[i], '$i');
+    }
+    // Strip JAV codes first: START-255 is not a count of 255.
+    t = t.replaceAll(
+        RegExp(r'\b[a-z][a-z0-9]{1,14}-\d[0-9_-]*\b'), ' ');
+    const Map<String, int> words = <String, int>{
+      'এক': 1, 'দুই': 2, 'তিন': 3, 'চার': 4, 'পাঁচ': 5, 'ছয়': 6,
+      'সাত': 7, 'আট': 8, 'নয়': 9, 'দশ': 10, 'এগারো': 11,
+      'বারো': 12, 'তেরো': 13, 'চৌদ্দ': 14, 'পনেরো': 15, 'ষোলো': 16,
+      'সতেরো': 17, 'আঠারো': 18, 'উনিশ': 19, 'বিশ': 20,
+      'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5,
+      'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10,
+      'eleven': 11, 'twelve': 12, 'fifteen': 15, 'twenty': 20,
+      'panchta': 5, 'pachta': 5, 'doshta': 10, 'panch': 5,
+      'pach': 5, 'dosh': 10, 'bish': 20, 'tin': 3, 'ek': 1, 'dui': 2,
+      'char': 4, 'choy': 6, 'shat': 7, 'noy': 9,
+    };
+    final RegExp unit = RegExp(
+        r'(টা|টি|খানা|\bta\b|\bti\b|video|videos|code|codes|ভিডিও|কোড|suggest|recommend|সাজেস্ট|dao|dekhao|দাও|দেখাও|more|aro|আরো|give)');
+    int? best;
+    for (final RegExpMatch m
+        in RegExp(r'(\d{1,6})\s*(টা|টি|খানা|ta|ti|videos?|codes?|ভিডিও|কোড)?')
+            .allMatches(t)) {
+      final int n = int.parse(m.group(1)!);
+      final int end = m.end;
+      final String around = t.substring(
+          m.start > 24 ? m.start - 24 : 0,
+          end + 24 > t.length ? t.length : end + 24);
+      final String near = t.substring(
+          m.start > 3 ? m.start - 3 : 0,
+          end + 10 > t.length ? t.length : end + 10);
+      final bool yearOrDur = RegExp(
+              r'sal|সাল|year|hour|ghonta|ঘণ্টা|ঘন্টা|minute|মিনিট|\bmin\b|bochor|বছর')
+          .hasMatch(near) ||
+          (n >= 1900 && n <= 2099 && m.group(2) == null);
+      if (!yearOrDur && (m.group(2) != null || unit.hasMatch(around))) {
+        best = n;
+      }
+    }
+    if (best != null) {
+      if (t.contains('হাজার') || t.contains('thousand')) {
+        return best < 1000 ? best * 1000 : best;
+      }
+      return best;
+    }
+    final RegExpMatch? haj = RegExp(
+            r'(\d+|এক|দুই|তিন|ek|dui|tin|one|two|three)?\s*(হাজার|hajar|thousand)')
+        .firstMatch(t);
+    if (haj != null) {
+      const Map<String, int> mult = <String, int>{
+        'এক': 1, 'দুই': 2, 'তিন': 3, 'ek': 1, 'dui': 2, 'tin': 3,
+        'one': 1, 'two': 2, 'three': 3,
+      };
+      final String? pre = haj.group(1);
+      final int mlt = pre == null
+          ? 1
+          : (int.tryParse(pre) ?? mult[pre] ?? 1);
+      return mlt * 1000;
+    }
+    for (final MapEntry<String, int> e in words.entries) {
+      int at = RegExp(r'^[a-z]+$').hasMatch(e.key)
+          ? (RegExp('\\b${e.key}\\b').firstMatch(t)?.start ?? -1)
+          : t.indexOf(e.key);
+      // একজন/দুইজন = people, not a video count.
+      while (at >= 0 &&
+          t.substring(at + e.key.length).startsWith('জন')) {
+        at = t.indexOf(e.key, at + e.key.length);
+      }
+      if (at < 0) continue;
+      final String around = t.substring(
+          at > 24 ? at - 24 : 0,
+          at + e.key.length + 24 > t.length
+              ? t.length
+              : at + e.key.length + 24);
+      if (unit.hasMatch(around)) return e.value;
+    }
+    if (t.contains('হাজার') || t.contains('thousand')) return 1000;
+    return null;
+  }
+
+  /// Codes already suggested in this chat (cards + codes named in
+  /// assistant replies, incl. restored history text). These are
+  /// excluded from later suggestions so 'আরো' brings NEW codes of
+  /// the same type, never the same ones again.
+  Set<String> _shownCodes() {
+    final Set<String> out = <String>{};
+    final RegExp codeRe = RegExp(
+        r'\b([A-Za-z][A-Za-z0-9]{1,14}-\d[0-9_-]*|\d{6}-\d{2,3})\b');
+    for (final Map<String, dynamic> m in _chat) {
+      if (m['r'] != 'm') continue;
+      final dynamic cards = m['cards'];
+      if (cards is List) {
+        for (final dynamic c in cards) {
+          if (c is JavItem) out.add(c.code);
+        }
+      }
+      for (final RegExpMatch mm in codeRe.allMatches('${m['t']}')) {
+        out.add((mm.group(1) ?? '').toUpperCase());
+      }
+    }
+    return out;
   }
 
   @override
@@ -22799,17 +23747,49 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
     final String scanQ = q.runes.length > 600
         ? String.fromCharCodes(q.runes.take(600))
         : q;
-    final String ql = scanQ.toLowerCase();
+    // Exact count + no-repeat (Ruposh 2027-01-01): default 6,
+    // asked count honoured exactly, cap 20 per reply with a
+    // friendly explanation above that (never fetch 1000).
+    final int? wantRaw = _wantCount(q);
+    final int want = wantRaw == null || wantRaw == 0
+        ? 6
+        : (wantRaw < 1 ? 1 : (wantRaw > 20 ? 20 : wantRaw));
+    final bool overCap = wantRaw != null && wantRaw > 20;
+    final bool moreIntent = RegExp(
+            r'আরো|আরও|\baro\b|\bmore\b|আবার.*(দাও|দেখাও)|এই ধরনের|ওই ধরনের|ei dhoroner|oi dhoroner|same type|এরকম আর|erokom aro',
+            caseSensitive: false)
+        .hasMatch(q);
+    final bool repeatAllowed = RegExp(
+            r'আগেরগুলোই|সেইগুলোই|ওইগুলোই|same ones|those again',
+            caseSensitive: false)
+        .hasMatch(q);
+    final Set<String> shownCodes =
+        repeatAllowed ? <String>{} : _shownCodes();
+    // Bare 'আরো দাও' carries no type: retrieval reuses the last
+    // suggestion context, shown codes excluded -> new same-type.
+    final String bareMore = scanQ
+        .replaceAll(
+            RegExp(
+                r'আরো|আরও|aro|more|দাও|দেখাও|dao|dekhao|video|ভিডিও|টা|টি|ta|ti|ei dhoroner|oi dhoroner|please|panchta|doshta|panch|dosh|five|ten|\d+|[০-৯]+',
+                caseSensitive: false),
+            ' ')
+        .trim();
+    final String scanQ2 = moreIntent && _lastSuggestContext.isNotEmpty
+        ? (bareMore.isEmpty
+            ? _lastSuggestContext
+            : '$scanQ $_lastSuggestContext')
+        : scanQ;
+    final String ql = scanQ2.toLowerCase();
     // (4) ONE uncensored intent for every evidence path (early,
     // theme, star, pool). The old wantUnc2 missed 'no mosaic' /
     // 'মোজাইক নেই', so theme/star evidence ignored those asks.
     final bool wantUnc = ql.contains('uncensored') ||
-        scanQ.contains('আনসেন্সর') ||
-        scanQ.contains('無修正') ||
+        scanQ2.contains('আনসেন্সর') ||
+        scanQ2.contains('無修正') ||
         ql.contains('no mosaic') ||
         ql.contains('no-mosaic') ||
-        scanQ.contains('মোজাইক নেই') ||
-        scanQ.contains('মোজাইক ছাড়া');
+        scanQ2.contains('মোজাইক নেই') ||
+        scanQ2.contains('মোজাইক ছাড়া');
     // Exact codes named anywhere in the ask (compare asks:
     // "Meguri vs START-255 konta best"), capped at 3. Reserved
     // in the evidence merge (6) instead of being pushed out by
@@ -22854,24 +23834,30 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
       evidence = exactItems.isNotEmpty
           ? <JavItem>[...exactItems]
           : cat
-              .search(scanQ, limit: wantUnc ? 400 : 6)
-              .where((JavItem i) => !wantUnc || i.isUncensored)
-              .take(6)
+              .search(scanQ2, limit: wantUnc ? 400 : 200)
+              .where((JavItem i) =>
+                  (!wantUnc || i.isUncensored) &&
+                  !shownCodes.contains(i.code))
+              .take(want + 6)
               .toList();
       if (exactItems.isEmpty &&
           evidence.isEmpty &&
           (ql.contains('married') || ql.contains('wife') ||
-              scanQ.contains('বউ') || scanQ.contains('স্ত্রী'))) {
+              scanQ2.contains('বউ') || scanQ2.contains('স্ত্রী'))) {
         evidence = cat
-            .search('married wife', limit: wantUnc ? 400 : 6)
-            .where((JavItem i) => !wantUnc || i.isUncensored)
-            .take(6)
+            .search('married wife', limit: 400)
+            .where((JavItem i) =>
+                (!wantUnc || i.isUncensored) &&
+                !shownCodes.contains(i.code))
+            .take(want + 6)
             .toList();
         if (evidence.isEmpty) {
           evidence = cat
-              .search('housewife', limit: wantUnc ? 400 : 6)
-              .where((JavItem i) => !wantUnc || i.isUncensored)
-              .take(6)
+              .search('housewife', limit: 400)
+              .where((JavItem i) =>
+                  (!wantUnc || i.isUncensored) &&
+                  !shownCodes.contains(i.code))
+              .take(want + 6)
               .toList();
         }
       }
@@ -22880,8 +23866,8 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
               caseSensitive: false)
           .hasMatch(scanQ);
       if (exactItems.isEmpty &&
-          evidence.length < 6 &&
-          askedType &&
+          evidence.length < want + 6 &&
+          (askedType || moreIntent) &&
           cat.items.isNotEmpty) {
         // Verified pool: proven-uncensored when asked, else any;
         // most sources first (likeliest to play), rotated by chat
@@ -22895,7 +23881,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
         for (int idx = 0; idx < cat.items.length; idx++) {
           final JavItem i = cat.items[idx];
           if (!wantUnc || i.isUncensored) {
-            if (pool.length < 60 ||
+            if (pool.length < 300 ||
                 i.sources.length > pool.last.sources.length) {
               int at = pool.length;
               while (at > 0 &&
@@ -22903,7 +23889,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
                 at--;
               }
               pool.insert(at, i);
-              if (pool.length > 60) pool.removeLast();
+              if (pool.length > 300) pool.removeLast();
             }
           }
           if (idx % 4000 == 3999) {
@@ -22918,10 +23904,12 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
             for (final JavItem i in evidence) i.code
           };
           for (int k = 0;
-              k < pool.length && evidence.length < 6;
+              k < pool.length && evidence.length < want + 6;
               k++) {
             final JavItem i = pool[(start + k) % pool.length];
-            if (have.add(i.code)) evidence.add(i);
+            if (!shownCodes.contains(i.code) && have.add(i.code)) {
+              evidence.add(i);
+            }
           }
         }
       }
@@ -22959,7 +23947,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
     // case suffixes: মাকে/মায়ের, শিক্ষকের, বউয়ের...), never as a
     // substring: a bare contains-মা fired on তোমার/আমার/মানে, so
     // almost every Bangla message pulled mother evidence (9).
-    final Set<String> bnTokens = scanQ
+    final Set<String> bnTokens = scanQ2
         .split(RegExp(r'[\s,।.!?;:()\[\]{}"“”‘’/\\|_-]+'))
         .where((String t) => t.isNotEmpty)
         .toSet();
@@ -22989,9 +23977,9 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
       if (bnHas('বোন')) 'sister',
       if (bnHas('খালা') || bnHas('ফুফু')) 'aunt',
       if (bnHas('নার্স')) 'nurse',
-      if (scanQ.contains('কাজের মেয়ে') || bnHas('মেইড')) 'maid',
+      if (scanQ2.contains('কাজের মেয়ে') || bnHas('মেইড')) 'maid',
       if (bnHas('ছাত্রী')) 'student',
-      if (scanQ.contains('বড় বুক')) 'big bust',
+      if (scanQ2.contains('বড় বুক')) 'big bust',
     };
     // (7) Cap theme terms: a paste full of theme words used to
     // run one synchronous 96k cat.search per term on the UI
@@ -23014,7 +24002,8 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
       ];
       for (int idx = 0; idx < cat.items.length; idx++) {
         final JavItem i = cat.items[idx];
-        if (!wantUnc || i.isUncensored) {
+        if ((!wantUnc || i.isUncensored) &&
+            !shownCodes.contains(i.code)) {
           final String hay = '${i.code} ${i.title}'.toLowerCase();
           int hits = 0;
           for (final List<String> tw in termWords) {
@@ -23057,7 +24046,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
         for (int h = termList.length; h >= 2; h--) ...buckets[h],
       ];
       final List<JavItem> themed =
-          (multi.isNotEmpty ? multi : ranked).toList();
+          (multi.length >= want ? multi : ranked).toList();
       if (themed.isNotEmpty) {
         final Set<String> seenCodes = <String>{};
         evidence = <JavItem>[
@@ -23066,7 +24055,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
             ...themed,
           ])
             if (seenCodes.add(i.code)) i,
-        ].take(12).toList();
+        ].take(want + 12).toList();
       }
     }
     // Stars seed match: full name, alias, or a name token the
@@ -23346,6 +24335,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
           final Set<String> seenCodes = <String>{};
           hers.retainWhere((JavItem i) =>
               (!wantUnc || i.isUncensored) &&
+              !shownCodes.contains(i.code) &&
               seenCodes.add(i.code));
           hers.sort((JavItem x, JavItem y) =>
               y.sources.length.compareTo(x.sources.length));
@@ -23354,7 +24344,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
               'aliases=${s.aliases.join(', ')} | '
               'catalogue videos=${cat.actressCount(s.name)} | '
               'seed fields: $dump');
-          starLists.add(hers.take(24).toList());
+          starLists.add(hers.take(want + 18).toList());
         }
         final List<List<JavItem>> activeStars = <List<JavItem>>[
           for (final List<JavItem> l in starLists)
@@ -23368,17 +24358,18 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
           // (2 stars 8+4, 3 stars 6+3+3, star+code 8), exact
           // codes first, then prior theme evidence, then any
           // leftover star rows fill what is still empty.
+          final int capTotal = want + 12;
           final List<int> caps = activeStars.length >= 3
-              ? <int>[6, 3, 3]
+              ? <int>[capTotal ~/ 2, capTotal ~/ 4, capTotal ~/ 4]
               : activeStars.length == 2
-                  ? <int>[8, 4]
+                  ? <int>[(capTotal * 2) ~/ 3, capTotal ~/ 3]
                   : exactItems.isNotEmpty
-                      ? <int>[8]
-                      : <int>[12];
+                      ? <int>[(capTotal * 2) ~/ 3]
+                      : <int>[capTotal];
           // Shrink the largest cap until stars + exact codes
           // fit 12, so every reserved party keeps slots.
           while (caps.fold<int>(0, (int a, int b) => a + b) >
-              12 - exactItems.length) {
+              want + 12 - exactItems.length) {
             int big = 0;
             for (int i = 1; i < caps.length; i++) {
               if (caps[i] > caps[big]) big = i;
@@ -23389,7 +24380,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
           final List<JavItem> merged = <JavItem>[];
           final Set<String> mergedSeen = <String>{};
           void addMerged(JavItem i) {
-            if (merged.length < 12 && mergedSeen.add(i.code)) {
+            if (merged.length < want + 12 && mergedSeen.add(i.code)) {
               merged.add(i);
             }
           }
@@ -23432,7 +24423,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
                 y.sources.length.compareTo(x.sources.length));
           studioPacket.writeln(
               'PREFIX/STUDIO $up: $n catalogue videos; top codes: '
-              '${top.take(8).map((JavItem i) => i.code).join(', ')}');
+              '${top.where((JavItem i) => !shownCodes.contains(i.code)).take(8).map((JavItem i) => i.code).join(', ')}');
         }
       }
       for (final String st in cat.javStudios) {
@@ -23463,10 +24454,12 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
           }
           if (mjItems.isNotEmpty) {
             evidence = <JavItem>[
-              ...mjItems.take(6),
+              ...mjItems
+                  .where((JavItem i) => !shownCodes.contains(i.code))
+                  .take(want),
               ...evidence.where(
                   (JavItem i) => !mjSeen.contains(i.code)),
-            ].take(12).toList();
+            ].take(want + 12).toList();
           }
         }
       } catch (e) {
@@ -23504,13 +24497,16 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
               '${i.durationSec > 0 ? ' | ${i.durationSec ~/ 60} min' : ''}'
               '${actress.isEmpty ? '' : ' | actress: $actress'} | $title';
         }).join('\n'),
-        3400);
+        3400 + want * 170);
     String evidenceText = <String>[
       'CATALOGUE ACCESS: ${cat.items.length} JAV codes, '
           '$_srcTotal sources, ${cat.prefixes.length} code '
           'prefixes/studios, ${cat.javStudios.length} JAV studios'
           '${starsTotal > 0 ? ', Stars seed $starsTotal stars ($starsJav JAV)' : ''}. '
           'Below is retrieval from that full data for this question.',
+      'WANT_COUNT: exactly $want code(s) if suggesting. '
+          'ALREADY_SHOWN (never suggest again): '
+          '${shownCodes.toList().reversed.take(200).join(', ')}',
       'EVIDENCE CODES:',
       if (evidenceLines.isNotEmpty) evidenceLines,
       if (myJavPacket.isNotEmpty) capLines(myJavPacket, 1600),
@@ -23529,7 +24525,10 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
     String reply = greeting
         ? ''
         : await javAiReply(q, history,
-            evidence: evidenceText, userName: profileName.value);
+            evidence: evidenceText,
+            userName: profileName.value,
+            wantCount: want,
+            shownCodes: shownCodes.toList().reversed.toList());
     if (!mounted || gen != _gen) return; // new chat meanwhile
     // Cards: codes named in the reply that exist in the catalogue,
     // max 6. If the Worker named none, fall back to the evidence list
@@ -23540,14 +24539,53 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
             r'\b([A-Za-z][A-Za-z0-9]{1,14}-\d[0-9_-]*|\d{6}-\d{2,3})\b')
         .allMatches(reply)) {
       final JavItem? it = cat.exact(m.group(1) ?? '');
-      if (it != null && seen.add(it.code) && cards.length < 6) cards.add(it);
+      if (it != null &&
+          seen.add(it.code) &&
+          cards.length < want &&
+          (!shownCodes.contains(it.code) ||
+              exactItems.any((JavItem e) => e.code == it.code))) {
+        cards.add(it);
+      }
     }
     final bool asked = RegExp(
             r'দাও|দেখাও|সাজেস্ট|চমক|suggest|recommend|surprise|ভিডিও|code|কোড|খুঁজ|uncensored|আনসেন্সর|no[ -]mosaic|মোজাইক নেই|মোজাইক ছাড়া|married|wife|details|বিস্তারিত|সম্পর্কে|actress|অভিনেত্রী|studio|স্টুডিও|list|লিস্ট|myjavlist|おすすめ|動画|無修正|人妻',
             caseSensitive: false)
-        .hasMatch(q);
-    if (cards.isEmpty && asked && evidence.isNotEmpty) {
-      cards.addAll(evidence.take(6));
+        .hasMatch(q) ||
+        RegExp(r'\b(dao|dekhao|video|suggest)\b').hasMatch(ql);
+    final bool suggestAsk = asked || moreIntent || wantRaw != null;
+    // Exact count enforcement (client-side, not prompt-only):
+    // top up from shown-filtered evidence, then a wider same-
+    // context catalogue search, until exactly `want` verified
+    // NEW cards — or the verified pool honestly runs out.
+    if (suggestAsk && (exactItems.isEmpty || moreIntent || wantRaw != null)) {
+      for (final JavItem i in evidence) {
+        if (cards.length >= want) break;
+        if (!shownCodes.contains(i.code) && seen.add(i.code)) {
+          cards.add(i);
+        }
+      }
+      if (cards.length < want && exactItems.isNotEmpty) {
+        final String pfx =
+            exactItems.first.code.split('-').first;
+        for (final JavItem i in cat.byPrefix(pfx, limit: 200)) {
+          if (cards.length >= want) break;
+          if (!shownCodes.contains(i.code) && seen.add(i.code)) {
+            cards.add(i);
+          }
+        }
+      }
+      if (cards.length < want) {
+        for (final JavItem i in cat.search(scanQ2, limit: 400)) {
+          if (cards.length >= want) break;
+          if ((!wantUnc || i.isUncensored) &&
+              !shownCodes.contains(i.code) &&
+              seen.add(i.code)) {
+            cards.add(i);
+          }
+        }
+      }
+    } else if (cards.isEmpty && asked && evidence.isNotEmpty) {
+      cards.addAll(evidence.take(want));
     }
     // A provider refusal must never reach the user when verified
     // catalogue cards exist (phone 2026-12-23: "দুঃখিত, আমি
@@ -23558,7 +24596,9 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
         .hasMatch(reply)) {
       reply = '';
       if (cards.isEmpty && evidence.isNotEmpty) {
-        cards.addAll(evidence.take(6));
+        cards.addAll(evidence
+            .where((JavItem i) => !shownCodes.contains(i.code))
+            .take(want));
       }
     }
     if (reply.isEmpty) {
@@ -23591,6 +24631,62 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
                       'কোড এনে দিচ্ছি।',
                   '今回は答えが届かなかった。もう一度送って ― 女優かタイプを言えば'
                       '確認済みコードを持ってくるよ。');
+    }
+    // Text sanitize: model must not repeat shown codes or name
+    // more than `want` in prose either — drop offending lines.
+    if (suggestAsk && reply.isNotEmpty) {
+      final Set<String> cardCodes = <String>{
+        for (final JavItem i in cards) i.code
+      };
+      final List<String> kept = <String>[];
+      for (final String line in reply.split('\n')) {
+        bool bad = false;
+        for (final RegExpMatch m in RegExp(
+                r'\b([A-Za-z][A-Za-z0-9]{1,14}-\d[0-9_-]*|\d{6}-\d{2,3})\b')
+            .allMatches(line)) {
+          final String c = (m.group(1) ?? '').toUpperCase();
+          if (shownCodes.contains(c) &&
+              !exactItems.any((JavItem e) => e.code == c)) {
+            bad = true;
+          }
+          if (!cardCodes.contains(c) && cat.exact(c) != null) {
+            bad = true;
+          }
+        }
+        if (!bad) kept.add(line);
+      }
+      reply = kept.join('\n').trim().isNotEmpty
+          ? kept.join('\n').trim()
+          : (cards.isEmpty
+              ? ''
+              : 'এইগুলো দেখো: '
+                  '${cards.map((JavItem i) => i.code).join(', ')}');
+    }
+    // Over-cap / short-pool honesty in Bangla (Ruposh: 1000
+    // চাইলে বুঝিয়ে বলবে, যতগুলো সম্ভব ততগুলোই দেবে এখন).
+    if (overCap && suggestAsk) {
+      reply = '$reply\n\nএকসাথে $wantRawটা আনা একটু কষ্টকর, '
+          'তাই এখন যতগুলো পারলাম ${cards.length}টাই দিলাম। '
+          'আরো চাইলে শুধু বলো "আরো দাও", নতুন নতুন করে '
+          'পরেরগুলো এনে দেব, আগেরগুলো repeat হবে না।';
+    }
+    if (suggestAsk &&
+        exactItems.isEmpty &&
+        cards.length < want) {
+      reply = '$reply\n\nএই ধরনের যাচাই করা নতুন আর পেলাম না, '
+          'যতগুলো পেয়েছি ${cards.length}টাই দিলাম — '
+          'repeat বা বানানো code দিইনি।'
+          '${cards.isEmpty ? ' অন্য ধরন বা অভিনেত্রীর নাম বললে আবার খুঁজব।' : ''}';
+    }
+    if (suggestAsk && cards.isNotEmpty && !moreIntent) {
+      final String typePart = q
+          .replaceAll(
+              RegExp(
+                  r'\d+|[০-৯]+|টা|টি|ta|ti|দাও|দেখাও|dao|dekhao|suggest|সাজেস্ট|video|ভিডিও|code|কোড|panchta|doshta|panch|dosh|five|ten|পাঁচ|দশ',
+                  caseSensitive: false),
+              ' ')
+          .trim();
+      if (typePart.length >= 3) _lastSuggestContext = q;
     }
     if (!mounted || gen != _gen) return;
     setState(() {
@@ -26573,6 +27669,7 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
     pushOnce(
         context,
         opaqueRoute<void>((_) => MiniWatchScreen(
+                  allowEmbedBrowser: false,
                   title: _meta?.title.isNotEmpty == true
                       ? _meta!.title
                       : post.title,

@@ -218,6 +218,7 @@ class MiniWatchScreen extends StatefulWidget {
     this.prefetchEpisode,
     this.onEpisodeSeated,
     this.allowPreview = false,
+    this.allowEmbedBrowser = true,
   });
   final String title;
   final String poster;
@@ -299,6 +300,11 @@ class MiniWatchScreen extends StatefulWidget {
   // so fullscreen must not drop it as an ad/preview (bridge
   // allowPreview, no shorts orientation/loop).
   final bool allowPreview;
+  // Adult detail (Ruposh 2027-01-01): Play Now/Source never
+  // leave the mini page for a browser embed sniff. Browser
+  // is only Where external button / real Verify. Show API
+  // embed fallback keeps its existing behaviour by default.
+  final bool allowEmbedBrowser;
   @override
   State<MiniWatchScreen> createState() => _MiniWatchState();
 }
@@ -1433,9 +1439,18 @@ class _MiniWatchState extends State<MiniWatchScreen>
       // In-app only (Ruposh Beta 201): hidden autoPlay sniff
       // hands the stream to Onair's player; a plain browse
       // showed the website FETCHING DATA page as the player.
-      if (manual) {
+      if (manual && widget.allowEmbedBrowser) {
         browse(_variants[i].url,
             hideBar: true, returnToCaller: true, autoPlay: true);
+      } else if (manual &&
+          _current == null &&
+          !_variants.any((MiniVariant v) =>
+              !v.loading && !v.embed && !_failed.contains(v.url))) {
+        setState(() {
+          _buffering = false;
+          _error =
+              tr('This video could not be played. Try another source.');
+        });
       }
       return;
     }
@@ -2115,6 +2130,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   /// 2026-12-30). Once per embed identity; if the sniff
   /// produces no playback in 25s, honest error + report.
   bool _maybeAutoEmbed() {
+    if (!widget.allowEmbedBrowser) return false;
     final int i = _variants.indexWhere((MiniVariant v) =>
         v.embed &&
         !v.loading &&

@@ -5982,13 +5982,80 @@ class JavTrailer {
 
 /// Player/probe referer for a trailer stream: DMM CDN wants a
 /// dmm.co.jp referer, everything else its own detail page.
+bool _isDmmTrailerHost(String host) =>
+    host == 'dmm.co.jp' ||
+    host.endsWith('.dmm.co.jp') ||
+    host == 'dmm.com' ||
+    host.endsWith('.dmm.com') ||
+    host == 'r18.com' ||
+    host.endsWith('.r18.com') ||
+    // Same freepv file mirrored (phone 2027-01-01:
+    // media.javtrailers.com/..._dmb_s.mp4 BAD_HTTP_STATUS).
+    host == 'media.javtrailers.com';
+
 String trailerRefererFor(String stream, String pageUrl) {
   final String host = (Uri.tryParse(stream)?.host ?? '').toLowerCase();
-  if (host.endsWith('dmm.co.jp') || host.endsWith('dmm.com')) {
-    return 'https://www.dmm.co.jp/';
+  if (host == 'media.javtrailers.com') {
+    return 'https://javtrailers.com/';
   }
+  if (host.endsWith('.r18.com') || host == 'r18.com') {
+    return 'https://www.r18.com/';
+  }
+  if (_isDmmTrailerHost(host)) return 'https://www.dmm.co.jp/';
   return pageUrl;
 }
+
+/// DMM/R18 freepv variants of one trailer file (phone
+/// 2027-01-01: awscc3001.r18.com ..._dmb_w.mp4 seated
+/// probe-unknown, player NETWORK_CONNECTION_FAILED — r18.com
+/// was missing from the DMM reject gate). Same file on the
+/// sibling CDN hosts and lower rungs, best first; every
+/// variant still has to probe-prove before it seats.
+List<String> _dmmTrailerVariants(String stream) {
+  final Uri? u = Uri.tryParse(stream);
+  if (u == null || !_isDmmTrailerHost(u.host.toLowerCase())) {
+    return <String>[stream];
+  }
+  final List<String> hosts = <String>[
+    u.host,
+    'media.javtrailers.com',
+    'awscc3001.r18.com',
+    'cc3001.dmm.co.jp',
+    'cc3001.r18.com',
+  ];
+  final List<String> paths = <String>[u.path];
+  for (final String rung in <String>['_mhb_w', '_dmb_s', '_sm_w']) {
+    final String alt = u.path.replaceFirst(
+        RegExp(r'_(?:dmb|mhb|sm)_[ws](?=\.)'), rung);
+    if (alt != u.path) paths.add(alt);
+  }
+  final List<String> out = <String>[];
+  // Original first, then same-host lower rungs, then sibling
+  // hosts at the original rung, then the rest.
+  void add(String h, String path) {
+    final String v = u.replace(host: h, path: path).toString();
+    if (!out.contains(v)) out.add(v);
+  }
+
+  // Host-level block (NETWORK_CONNECTION_FAILED) is likelier
+  // than rung-level: sibling hosts at the original rung
+  // before any lower rung (dummy round 1 budget bug).
+  // Interleave rung x host so every rung (_dmb_s included)
+  // is reached inside the tried cap (dummy round 2).
+  for (final String path in paths) {
+    for (final String h in hosts) {
+      add(h, path);
+    }
+  }
+  return out.take(20).toList();
+}
+
+/// Worker stream proxy for a DMM/R18 trailer file only
+/// (direct proven blocked on phone; Worker route allowlists
+/// freepv mp4 on r18/dmm hosts, Range passthrough, no key).
+String _trailerProxyUrl(String stream, String detail) =>
+    '$adultWorkerUrl/trailer?u=${Uri.encodeComponent(stream)}'
+    '&r=${Uri.encodeComponent(detail)}';
 
 final Map<String, (JavTrailer, int)> _javTrailerCache =
     <String, (JavTrailer, int)>{};
@@ -6011,12 +6078,27 @@ final Map<String, Future<JavTrailer?>> _javTrailerFlight =
 final ValueNotifier<bool> javFilmsTrailerVerify =
     ValueNotifier<bool>(false);
 
+/// UncensoredHentai/MuchoHentai detail wall (phone
+/// 2027-01-01 both FAIL; Mucho Cloudflare verify looped in
+/// browser evidence): 'siteId|episodeUrl' only when the
+/// detail fetch/render proved a real Cloudflare challenge
+/// (_trailerChallengeBody machinery + heading) and no
+/// stream/embed seated. A normal page's reCAPTCHA comment
+/// widget is NOT a wall and never raises this. The detail
+/// surfaces a Verify chip off it; tap opens the episode
+/// page in the in-app browser (same jar), return
+/// re-resolves. Cleared when either extractor seats a
+/// stream/embed. No bypass, no fake server.
+final ValueNotifier<String> hentaiDetailVerifyC =
+    ValueNotifier<String>('');
+
 /// Both trailer legs of the in-flight/last check per code, so
 /// fetchJavTrailers joins the SAME search/detail loads instead
 /// of doubling hidden-WebView cost.
 final Map<String, (Future<JavTrailer?>, Future<JavTrailer?>)>
     _javTrailerLegs =
     <String, (Future<JavTrailer?>, Future<JavTrailer?>)>{};
+final Map<String, int> _javTrailerLegsAt = <String, int>{};
 final Map<String, (List<JavTrailer>, int)> _javTrailerListCache =
     <String, (List<JavTrailer>, int)>{};
 
@@ -6029,6 +6111,8 @@ void invalidateJavTrailer(String code) {
   _javTrailerCache.remove(c);
   _javTrailerMiss.remove(c);
   _javTrailerLegs.remove(c);
+  _javTrailerLegsAt.remove(c);
+  _javTrailerFlight.remove(c);
   _javTrailerListCache.remove(c);
 }
 
@@ -6720,7 +6804,7 @@ Future<JavTrailer?> _trailerFromSite(
     reachable = reachable ||
         pages.any((AdultFetchResult p) =>
             p.ok && !_trailerChallengeBody(p.body));
-    int probeBudget = 8;
+    int probeBudget = 24;
     for (int i = 0; i < details.length; i++) {
       final String detail = details[i];
       final AdultFetchResult page = pages[i];
@@ -6730,9 +6814,31 @@ Future<JavTrailer?> _trailerFromSite(
       // usable (timeout != dead, standing rule).
       Future<JavTrailer?> tryCandidates(List<String> candidates) async {
         int tried = 0;
-        JavTrailer? fallback;
-        for (final String stream in candidates) {
-          if (tried >= 3 || probeBudget <= 0) break;
+        final Set<String> proxyHosts = <String>{};
+        // DMM/R18 candidates expand to host/rung variants;
+        // the cap counts probed streams, not source rows.
+        // Interleave candidates: first 8 variants of the
+        // first, then other candidates, then the rest — one
+        // dead candidate never starves a working second.
+        final List<List<String>> perCand = <List<String>>[
+          for (final String c0 in candidates) _dmmTrailerVariants(c0),
+        ];
+        final List<String> expanded = <String>[];
+        void addV(String v) {
+          if (!expanded.contains(v)) expanded.add(v);
+        }
+        if (perCand.isNotEmpty) {
+          perCand.first.take(8).forEach(addV);
+          for (final List<String> l in perCand.skip(1)) {
+            l.take(4).forEach(addV);
+          }
+          perCand.first.skip(8).forEach(addV);
+          for (final List<String> l in perCand.skip(1)) {
+            l.skip(4).forEach(addV);
+          }
+        }
+        for (final String stream in expanded) {
+          if (tried >= 20 || probeBudget <= 0) break;
           tried++;
           probeBudget--;
           if (await _trailerTooLong(stream, detail)) {
@@ -6746,12 +6852,16 @@ Future<JavTrailer?> _trailerFromSite(
           String tRef = trailerRefererFor(stream, detail);
           int probe = 0;
           final Uri? dUri = Uri.tryParse(detail);
-          final List<String> refTries = <String>[
-            tRef,
-            if (dUri != null) '${dUri.origin}/',
-            'https://www.$host/',
-            'https://$host/',
-          ];
+          final bool dmmStream = _isDmmTrailerHost(
+              (Uri.tryParse(stream)?.host ?? '').toLowerCase());
+          final List<String> refTries = dmmStream
+              ? <String>[tRef, detail]
+              : <String>[
+                  tRef,
+                  if (dUri != null) '${dUri.origin}/',
+                  'https://www.$host/',
+                  'https://$host/',
+                ];
           final Set<String> refSeen = <String>{};
           for (final String r in refTries) {
             if (!refSeen.add(r)) continue;
@@ -6782,20 +6892,49 @@ Future<JavTrailer?> _trailerFromSite(
           // reject it so the other site (javfilms) can seat.
           final String sHost =
               (Uri.tryParse(stream)?.host ?? '').toLowerCase();
-          if (sHost.endsWith('dmm.co.jp') || sHost.endsWith('dmm.com')) {
+          if (_isDmmTrailerHost(sHost)) {
+            // Direct unproven: ONE Worker-proxy probe per
+            // candidate set (first variant only). Seats only
+            // on probe + duration proof on proxied stream.
+            if (proxyHosts.length < 8 &&
+                proxyHosts.add('$sHost|${Uri.tryParse(stream)?.path ?? ''}') &&
+                probeBudget > 0) {
+              probeBudget--;
+              final String px = _trailerProxyUrl(stream, detail);
+              final int pr = await probeStreamUrl(px,
+                  referer: detail, allowPreview: true);
+              if (pr == 2 && !await _trailerTooLong(px, detail)) {
+                return JavTrailer(
+                    streamUrl: px,
+                    pageUrl: detail,
+                    siteName: siteName,
+                    referer: detail,
+                    status: 2);
+              }
+            }
             continue;
           }
-          // probe 1 = unknown/gated/timeout: keep as fallback
-          // and still try the next candidate for a proven one.
-          if (probe == 1) {
-            fallback ??= JavTrailer(
-                streamUrl: stream,
-                pageUrl: detail,
-                siteName: siteName,
-                referer: tRef);
+          // ALL trailer links must work (Ruposh 2027-01-01):
+          // any host, direct unproven -> Worker proxy probe
+          // with the proven detail page as referer. Only
+          // probe-proven trailers seat; an unproven fallback
+          // is a dead button, never seated.
+          if (probeBudget > 0) {
+            probeBudget--;
+            final String px = _trailerProxyUrl(stream, detail);
+            final int pr = await probeStreamUrl(px,
+                referer: detail, allowPreview: true);
+            if (pr == 2 && !await _trailerTooLong(px, detail)) {
+              return JavTrailer(
+                  streamUrl: px,
+                  pageUrl: detail,
+                  siteName: siteName,
+                  referer: detail,
+                  status: 2);
+            }
           }
         }
-        return fallback;
+        return null;
       }
 
       final String finalHost = (Uri.tryParse(page.url)?.host ?? '')
@@ -7000,6 +7139,14 @@ Future<List<JavTrailer>> fetchJavTrailers(String code) async {
   // Kick the shared flight (fast single + both legs), then
   // join the legs themselves for the full pair.
   unawaited(fetchJavTrailer(c).catchError((Object _) => null));
+  // Stale legs (>10 min) never join: they hid a late
+  // JavFilms row indefinitely (dummy round 2).
+  if (now - (_javTrailerLegsAt[c] ?? 0) > 10 * 60 * 1000) {
+    _javTrailerLegs.remove(c);
+    _javTrailerLegsAt.remove(c);
+    invalidateJavTrailer(c);
+    unawaited(fetchJavTrailer(c).catchError((Object _) => null));
+  }
   final (Future<JavTrailer?>, Future<JavTrailer?>)? legs =
       _javTrailerLegs[c];
   if (legs == null) {
@@ -7016,14 +7163,17 @@ Future<List<JavTrailer>> fetchJavTrailers(String code) async {
   final List<JavTrailer> out = <JavTrailer>[
     for (final JavTrailer? t in both)
       if (t != null) t,
-  ]..sort((JavTrailer a, JavTrailer b) =>
-      b.status.compareTo(a.status));
+  ]..sort((JavTrailer a, JavTrailer b) {
+      final int byStatus = b.status.compareTo(a.status);
+      if (byStatus != 0) return byStatus;
+      return (a.siteName == 'JavTrailers' ? 0 : 1) -
+          (b.siteName == 'JavTrailers' ? 0 : 1);
+    });
   // Never cache a JavTrailers-only pair while JavFilms is
   // Cloudflare-walled: after Verify that stale pair hid the
   // JavFilms row for 30 minutes (phone 2026-12-30).
-  if (out.isNotEmpty &&
-      (out.any((JavTrailer t) => t.siteName == 'JAVFilms') ||
-          !javFilmsTrailerVerify.value)) {
+  if (out.length >= 2 &&
+      out.every((JavTrailer t) => t.status >= 2)) {
     _javTrailerListCache[c] =
         (out, DateTime.now().millisecondsSinceEpoch);
   }
@@ -7044,10 +7194,21 @@ Future<JavTrailer?> _fetchJavTrailerNow(String c) async {
 
   void settle() {
     if (done.isCompleted) return;
-    if (first != null) {
+    if (first != null && first!.status >= 2) {
       finish(first);
     } else if (firstDone && secondDone) {
-      finish(second);
+      // Proven javfilms beats unproven javtrailers; both
+      // rows still seat in fetchJavTrailers for Source/auto-next.
+      finish((second != null &&
+              (first == null || second!.status > first!.status))
+          ? second
+          : (first ?? second));
+    } else if (first != null && grace == null) {
+      grace = Timer(const Duration(seconds: 5),
+          () => finish((second != null &&
+                  second!.status > first!.status)
+              ? second
+              : first));
     } else if (second != null && grace == null) {
       // javfilms hit first: give javtrailers a short grace
       // to win, never hold the hit for the full 40s (M4).
@@ -7066,7 +7227,14 @@ Future<JavTrailer?> _fetchJavTrailerNow(String c) async {
     // entry never blocks a late javfilms hit seating.
     if (!isFirst &&
         existing != null &&
-        now - existing.$2 < 30 * 60 * 1000) {
+        now - existing.$2 < 30 * 60 * 1000 &&
+        existing.$1.status >= v.status) {
+      return;
+    }
+    if (isFirst &&
+        existing != null &&
+        now - existing.$2 < 30 * 60 * 1000 &&
+        existing.$1.status > v.status) {
       return;
     }
     _javTrailerCache[c] = (v, now);
@@ -7084,6 +7252,7 @@ Future<JavTrailer?> _fetchJavTrailerNow(String c) async {
       'javfilms.com', 'JAVFilms', c,
       trailerOnlySite: false, hiddenBudget: 3);
   _javTrailerLegs[c] = (legFirst, legSecond);
+  _javTrailerLegsAt[c] = DateTime.now().millisecondsSinceEpoch;
   legFirst.then((JavTrailer? v) {
     first = v;
     firstDone = true;
@@ -7111,7 +7280,12 @@ Future<JavTrailer?> _fetchJavTrailerNow(String c) async {
   });
   final int now = DateTime.now().millisecondsSinceEpoch;
   if (found != null) {
-    _javTrailerCache[c] = (found, now);
+    final (JavTrailer, int)? cur = _javTrailerCache[c];
+    if (cur == null ||
+        now - cur.$2 >= 30 * 60 * 1000 ||
+        cur.$1.status <= found.status) {
+      _javTrailerCache[c] = (found, now);
+    }
     _javTrailerMiss.remove(c);
   } else if (!timedOut) {
     // Miss cache only when BOTH legs really finished null:
@@ -9285,7 +9459,7 @@ List<JavItem> _allPornStreamListing(String html, AdultSite site,
 List<JavItem> _pornDishListing(String html, AdultSite site,
     String pageUrl, int limit, String exactCode) {
   final RegExp artRe = RegExp(
-      r'''<article\b[^>]*class=["'][^"']*entry-tpl-(?:grid|list-fancy)[^"']*["'][^>]*>''',
+      r'''<article\b[^>]*class=["'][^"']*entry-tpl-[a-z0-9-]+[^"']*["'][^>]*>''',
       caseSensitive: false);
   final List<RegExpMatch> arts = artRe.allMatches(html).toList();
   if (arts.isEmpty) return <JavItem>[];
@@ -9337,6 +9511,9 @@ List<JavItem> _pornDishListing(String html, AdultSite site,
         'data-src',
         'data-lazy-src',
         'data-original',
+        'data-bg',
+        'data-background',
+        'data-thumb',
         'src',
       ]) {
         final String v = attrOf(tag, a);
@@ -9372,6 +9549,21 @@ List<JavItem> _pornDishListing(String html, AdultSite site,
         }
       }
       if (poster.isNotEmpty) break;
+    }
+    if (poster.isEmpty) {
+      // Bimber variant: thumb as CSS background on the media
+      // div (no <img> at all) — seat it, never a blank card
+      // when the site carries a thumb (phone 2027-01-01).
+      for (final RegExpMatch bg in RegExp(
+              r'''url\(\s*["']?([^"')]+)["']?\s*\)''',
+              caseSensitive: false)
+          .allMatches(media)) {
+        final String abs = _abs(pageUrl, bg.group(1) ?? '');
+        if (isRealPosterUrl(abs)) {
+          poster = abs;
+          break;
+        }
+      }
     }
     if (poster.isEmpty) continue;
     final String code = provenWesternJavCode(title);
@@ -15761,15 +15953,21 @@ List<JavItem> _watchBelt(List<JavItem> items) {
 /// image-{n}.png, alt "HentaiStream.com {Title}". Take
 /// the card region's own proven-host image first; the
 /// generic first-img scan seated sidebar/banner art.
-String _hentaiStreamPoster(String region, String pageUrl) {
-  for (final RegExpMatch m in RegExp(
+String _hentaiStreamPoster(String region, String pageUrl,
+    [String anchorInner = '']) {
+  // Card's own anchor first: the +-2500 region can carry a
+  // neighbour card's poster before this card's anchor.
+  for (final String zone in <String>[anchorInner, region]) {
+    if (zone.isEmpty) continue;
+    for (final RegExpMatch m in RegExp(
           r'''(?:https?:)?//[^\s"'<>()]*eroeronews\.com/wp-content/uploads/[^\s"'<>()]+\.(?:png|jpe?g|webp)(?:\?[^\s"'<>()]*)?''',
-          caseSensitive: false)
-      .allMatches(_unescape(region))) {
-    String u = m.group(0) ?? '';
-    if (u.startsWith('//')) u = 'https:$u';
-    final String abs = _abs(pageUrl, u);
-    if (isRealPosterUrl(abs)) return abs;
+            caseSensitive: false)
+        .allMatches(_unescape(zone))) {
+      String u = m.group(0) ?? '';
+      if (u.startsWith('//')) u = 'https:$u';
+      final String abs = _abs(pageUrl, u);
+      if (isRealPosterUrl(abs)) return abs;
+    }
   }
   return '';
 }
@@ -15789,6 +15987,7 @@ String _uncensoredPoster(String anchorInner, String pageUrl) {
       'data-src',
       'data-lazy-src',
       'data-original',
+      'data-srcset',
       'srcset',
       'src',
     ]) {
@@ -15797,14 +15996,29 @@ String _uncensoredPoster(String anchorInner, String pageUrl) {
               caseSensitive: false)
           .firstMatch(tag);
       String cand = (m?.group(1) ?? '').trim();
-      if (attrName == 'srcset' && cand.isNotEmpty) {
-        // Largest rung last in a width-ordered srcset.
-        final List<String> parts = cand
-            .split(',')
-            .map((String e) => e.trim().split(RegExp(r'\s+')).first)
-            .where((String e) => e.isNotEmpty)
-            .toList();
-        cand = parts.isEmpty ? '' : parts.last;
+      if ((attrName == 'srcset' || attrName == 'data-srcset') &&
+          cand.isNotEmpty) {
+        // Widest rung by its width descriptor (srcset order
+        // is not guaranteed ascending; last was not always
+        // the portrait poster rung).
+        String best = '';
+        int bestW = -1;
+        for (final String e in cand.split(',')) {
+          final List<String> bits =
+              e.trim().split(RegExp(r'\s+'));
+          if (bits.isEmpty || bits.first.isEmpty) continue;
+          int w = 0;
+          if (bits.length > 1) {
+            w = int.tryParse(
+                    bits[1].replaceAll(RegExp(r'[^0-9]'), '')) ??
+                0;
+          }
+          if (w >= bestW) {
+            bestW = w;
+            best = bits.first;
+          }
+        }
+        cand = best;
       }
       if (cand.isEmpty || cand.startsWith('data:')) continue;
       String u = cand;
@@ -15823,15 +16037,21 @@ String _uncensoredPoster(String anchorInner, String pageUrl) {
 /// generic first-img seated ad/logo-adjacent art that then
 /// blanked, and the region rescue only ran when generic
 /// returned empty.
-String _oppaiPoster(String region, String pageUrl) {
-  for (final RegExpMatch m in RegExp(
+String _oppaiPoster(String region, String pageUrl,
+    [String anchorInner = '']) {
+  // Card's own anchor first: the +-2500 region can carry a
+  // neighbour card's thumbnail before this card's anchor.
+  for (final String zone in <String>[anchorInner, region]) {
+    if (zone.isEmpty) continue;
+    for (final RegExpMatch m in RegExp(
           r'''(?:https?:)?//(?:media\.oppai\.stream|s2\.myspacecat\.pictures)/[^\s"'<>()]+/thumbnail\d*\.(?:jpe?g|webp)(?:\?[^\s"'<>()]*)?''',
-          caseSensitive: false)
-      .allMatches(_unescape(region))) {
-    String u = m.group(0) ?? '';
-    if (u.startsWith('//')) u = 'https:$u';
-    final String abs = _abs(pageUrl, u);
-    if (isRealPosterUrl(abs)) return abs;
+            caseSensitive: false)
+        .allMatches(_unescape(zone))) {
+      String u = m.group(0) ?? '';
+      if (u.startsWith('//')) u = 'https:$u';
+      final String abs = _abs(pageUrl, u);
+      if (isRealPosterUrl(abs)) return abs;
+    }
   }
   return '';
 }
@@ -15960,11 +16180,14 @@ String _muchoPoster(String region, String pageUrl) {
   // prefer 320x180, else the largest sized rung present.
   final List<String> cands = <String>[];
   for (final RegExpMatch m in RegExp(
-          r'''(?:https?:)?//[^\s"'<>()]*wp-content/uploads/[^\s"'<>()]+\.(?:jpe?g|webp)(?:\?[^\s"'<>()]*)?|/wp-content/uploads/[^\s"'<>()]+\.(?:jpe?g|webp)(?:\?[^\s"'<>()]*)?''',
+          r'''(?:https?:)?//[^\s"'<>()]*wp-content/uploads/[^\s"'<>()]+\.(?:jpe?g|webp)(?:\?[^\s"'<>()]*)?|/?wp-content/uploads/[^\s"'<>()]+\.(?:jpe?g|webp)(?:\?[^\s"'<>()]*)?''',
           caseSensitive: false)
       .allMatches(_unescape(region))) {
     String u = m.group(0) ?? '';
     if (u.startsWith('//')) u = 'https:$u';
+    // Bare relative wp-content path resolves from the site
+    // root, never from the listing page's directory.
+    if (u.startsWith('wp-content/')) u = '/$u';
     final String abs = _abs(pageUrl, u);
     if (isRealPosterUrl(abs) && !cands.contains(abs)) {
       cands.add(abs);
@@ -16083,7 +16306,7 @@ String _ohentaiPoster(String region, String pageUrl) {
   // forms are the same card art (evidence records the
   // path shape, not its leading form).
   final RegExpMatch? m = RegExp(
-          r'''(?:https?:)?//[^\s"'<>()]*video_data/[^\s"'<>()]+\.(?:png|jpe?g|webp)(?:\?[^\s"'<>()]*)?|/?video_data/[^\s"'<>()]+\.(?:png|jpe?g|webp)(?:\?[^\s"'<>()]*)?''',
+          r'''(?:https?:)?//[^\s"'<>()]*video_data/[^\s"'<>()]+\.(?:png|jpe?g|webp|gif)(?:\?[^\s"'<>()]*)?|/?video_data/[^\s"'<>()]+\.(?:png|jpe?g|webp|gif)(?:\?[^\s"'<>()]*)?''',
           caseSensitive: false)
       .firstMatch(_unescape(region));
   if (m != null) {
@@ -17204,9 +17427,21 @@ List<JavItem> parseHentaiListing(String html, AdultSite site, String pageUrl,
     // HentaiCity: proven CDN poster from the card region
     // first (generic first-img seated neighbour/ad art).
     String poster = site.id == 'oppaistream'
-        ? _oppaiPoster(region, pageUrl)
+        ? _oppaiPoster(
+            region,
+            pageUrl,
+            occ
+                .sublist(i, last + 1)
+                .map((_HAnchor e) => e.inner)
+                .join(' '))
         : site.id == 'hentaistream'
-            ? _hentaiStreamPoster(region, pageUrl)
+            ? _hentaiStreamPoster(
+                region,
+                pageUrl,
+                occ
+                    .sublist(i, last + 1)
+                    .map((_HAnchor e) => e.inner)
+                    .join(' '))
             : site.id == 'uncensoredhentai'
                 ? _uncensoredPoster(
                     occ.sublist(i, last + 1)
@@ -17236,7 +17471,6 @@ List<JavItem> parseHentaiListing(String html, AdultSite site, String pageUrl,
     if (poster.isEmpty &&
         (site.id == 'hentaicity' ||
             site.id == 'muchohentai' ||
-            site.id == 'ohentai' ||
             site.id == 'hentaifreak' ||
             site.id == 'miohentai' ||
             site.id == 'tiohentai' ||
@@ -17270,7 +17504,6 @@ List<JavItem> parseHentaiListing(String html, AdultSite site, String pageUrl,
     if (poster.isEmpty &&
         (site.id == 'hentaicity' ||
         site.id == 'muchohentai' ||
-        site.id == 'ohentai' ||
         site.id == 'hentaiworld' ||
         site.id == 'hentaifreak' ||
         site.id == 'miohentai' ||
@@ -17768,7 +18001,37 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
       final List<JavItem> api = parseHentaiApiListing(ar.body, site);
       adultDiag[site.id] =
           '${site.name}: API HTTP ${ar.status}, ${api.length} cards';
-      if (api.isNotEmpty) return api;
+      if (api.isNotEmpty) {
+        // Hentai.tv search API is single-page (provider
+        // catalog, crawled 2026-12-30: page param ignored,
+        // page>1 returns page 1 again). Returning those
+        // duplicates pinned search pagination on repeats;
+        // compare against page 1 and answer honest-empty
+        // when identical. If the API ever really paginates,
+        // fresh urls pass through unchanged. AnimeID search
+        // paginates for real and is untouched.
+        if (site.id == 'hentaitv' &&
+            query.trim().isNotEmpty &&
+            page > 1) {
+          final AdultFetchResult first = await adultGet(
+              '${site.base}/api/search?q='
+              '${Uri.encodeQueryComponent(query.trim())}&page=1',
+              timeoutSec: 8);
+          if (first.ok && !first.blocked) {
+            final Set<String> firstUrls = parseHentaiApiListing(
+                    first.body, site)
+                .map((JavItem e) => e.url)
+                .toSet();
+            if (firstUrls.isNotEmpty &&
+                api.every((JavItem e) => firstUrls.contains(e.url))) {
+              adultDiag[site.id] =
+                  '${site.name}: search single-page, page $page empty';
+              return <JavItem>[];
+            }
+          }
+        }
+        return api;
+      }
       // Genuine API empty on a search = title absent, not a
       // wall: no Verify chip, no HTML scrape of chrome.
       if (query.trim().isNotEmpty &&
@@ -17822,9 +18085,11 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
     'hentaistream' => 'eroeronews.com/wp-content/uploads',
     'watchhentai' => '/videos/',
     // Oppai listing is JS-rendered (skeleton first): wait
-    // for real /watch/{title}-{ep} anchors, never scrape
-    // the skeleton shell.
-    'oppaistream' => '/watch/',
+    // for real cards ('thumbnail' is card-only: poster URL
+    // thumbnail{ep}.jpg + alt "... Episode n thumbnail";
+    // '/watch/' could match nav/skeleton early and return
+    // the shell with ~1 card).
+    'oppaistream' => 'thumbnail',
     'hentaiworld' => '/videos/',
     'tiohentai' => '/ver/',
     // Card hrefs are -sub-eng/ root slugs; bare
@@ -18012,6 +18277,13 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
   String diag = '${site.name}: '
       '${r.status == 0 ? 'no direct answer' : 'HTTP ${r.status}'}, '
       '${r.body.length} bytes, ${items.length} cards$diagRoute';
+  // UncensoredHentai/MuchoHentai only: Verify surfaces
+  // only on a proven Cloudflare challenge body (plain or
+  // rendered), never on a bare 403/timeout/genuine empty
+  // and never on a normal page's reCAPTCHA widget.
+  bool realWallC = (site.id == 'uncensoredhentai' ||
+          site.id == 'muchohentai') &&
+      _trailerChallengeBody(r.body);
   // Plain request gave nothing (Cloudflare check / JS-built list):
   // open the page in a hidden browser and read the rendered HTML
   // (old hiddenPageText fallback).
@@ -18156,8 +18428,41 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
           filled++;
         }
       }
+      if (_trailerChallengeBody(hp)) realWallC = true;
       diag += ' · poster-render: $filled/${items.length} filled';
       if (filled > 0) _needsBrowser.add(site.id);
+    }
+  }
+  // Oppai thin-seat rescue (phone: only ~1 video): static
+  // HTML can seat a few canonical cards while the JS list
+  // carries 48 (/new-releases) / 15-per-page (/search);
+  // items.isNotEmpty then blocks the empty-items render
+  // below and the grid stays near-empty. Browse only
+  // (a thin search result can be genuine): one render,
+  // fuller shaped+belted list wins, static kept otherwise.
+  if (site.id == 'oppaistream' &&
+      !catMode &&
+      query.trim().isEmpty &&
+      items.isNotEmpty &&
+      items.length < 15 &&
+      !catWrongPage) {
+    final String? hp = await nativeHiddenPage(renderUrl,
+        waitFor: 'thumbnail', timeoutSec: 15);
+    if (hp != null && hp.isNotEmpty) {
+      final Set<String> seenThin = <String>{};
+      final List<JavItem> rendered = parseHentaiListing(
+              hp, site, renderUrl)
+          .where((JavItem it) {
+        final String c = _oppaiCanonical(it.url);
+        return c.isNotEmpty && seenThin.add(c);
+      }).toList();
+      diag += ' · thin-render: ${rendered.length} cards';
+      if (rendered.length > items.length) {
+        items = rendered;
+        reachable = true;
+        blocked = false;
+        _needsBrowser.add(site.id);
+      }
     }
   }
   if ((hentai || western || javBrowse || supMissSearch) &&
@@ -18220,6 +18525,7 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
           }
         }
       }
+      if (_trailerChallengeBody(hp)) realWallC = true;
       diag += ' · browser: ${hp.length} bytes, ${items.length} cards';
       if (items.isNotEmpty) {
         reachable = true;
@@ -18288,10 +18594,28 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
       site.id != 'hqporner' &&
       site.id != 'javmost' &&
       site.id != 'porntrex' &&
+      // Uncensored/Mucho: real challenge only (above).
+      ((site.id != 'uncensoredhentai' &&
+              site.id != 'muchohentai') ||
+          realWallC) &&
       (site.tag != 'jav' ||
           ((site.id == 'supjav' || site.id == 'missav') &&
               !provenEmptyPage) ||
           (!reachable && blocked))) {
+    onVerify(site);
+  }
+  // Uncensored/Mucho cards seated but majority posterless
+  // behind a proven challenge render: the wall is why the
+  // posters are blank, so Verify surfaces beside the cards
+  // instead of a silent blank grid. Real challenge only.
+  if ((site.id == 'uncensoredhentai' ||
+          site.id == 'muchohentai') &&
+      items.isNotEmpty &&
+      page <= 1 &&
+      realWallC &&
+      onVerify != null &&
+      items.where((JavItem it) => it.poster.isEmpty).length * 2 >=
+          items.length) {
     onVerify(site);
   }
   // HQPorner only: removed videos never seat as cards.
@@ -20269,26 +20593,62 @@ Future<List<AdultServer>> _nhplayerPageServers(
   final String canon = _uncensoredCanonical(pageUrl);
   final String url = canon.isNotEmpty ? canon : pageUrl;
   String? embedOf(String body) {
+    final String flat = _unescape(body).replaceAll(r'\/', '/');
     final RegExpMatch? m = RegExp(
-            r"""<iframe[^>]*(?:src|data-src)=["']([^"']*nhplayer\.com/v/[^"']*)["']""",
+            r"""<iframe[^>]*(?:src|data-src|data-lazy-src)=["']([^"']*nhplayer\.com/v/[^"']*)["']""",
             caseSensitive: false)
-        .firstMatch(_unescape(body).replaceAll(r'\/', '/'));
-    if (m == null) return null;
-    final String e = _abs(url, m.group(1) ?? '');
-    return e.startsWith('http') ? e : null;
+        .firstMatch(flat);
+    if (m != null) {
+      final String e = _abs(url, m.group(1) ?? '');
+      if (e.startsWith('http')) return e;
+    }
+    // SPA JSON shape: the embed URL can sit in Next data
+    // with no iframe tag in the plain fetch. Seat it only
+    // when exactly ONE distinct nhplayer id exists in the
+    // body — several ids are related episodes, and picking
+    // one would play the wrong video.
+    final Set<String> ids = <String>{
+      for (final RegExpMatch x in RegExp(
+              r'nhplayer\.com/v/([A-Za-z0-9_-]+)',
+              caseSensitive: false)
+          .allMatches(flat))
+        x.group(1) ?? '',
+    }..remove('');
+    if (ids.length == 1) {
+      return 'https://nhplayer.com/v/${ids.first}/';
+    }
+    return null;
   }
 
   final AdultFetchResult page = await adultGet(url, timeoutSec: 7);
   String? embed =
       (page.ok && !page.blocked) ? embedOf(page.body) : null;
+  bool walled = _trailerChallengeBody(page.body);
   if (embed == null) {
     final String? rendered = await nativeHiddenPage(url,
         waitFor: 'nhplayer.com/v/', timeoutSec: 12);
     if (rendered != null && rendered.isNotEmpty) {
+      if (_trailerChallengeBody(rendered)) walled = true;
       embed = embedOf(rendered);
     }
   }
-  if (embed == null) return <AdultServer>[];
+  if (embed == null) {
+    // Real challenge only: honest empty + Verify chip on
+    // the detail, never a fake server or a bypass.
+    if (walled) {
+      hentaiDetailVerifyC.value = 'uncensoredhentai|$url';
+      adultDiag['uncensoredhentai'] =
+          'UncensoredHentai: detail walled';
+    }
+    return <AdultServer>[];
+  }
+  // Clear only THIS episode's chip: seating ep2 must
+  // not clear ep1's wall state (and vice versa the
+  // chip is bound to its episode in adult.dart).
+  if (hentaiDetailVerifyC.value ==
+      'uncensoredhentai|$url') {
+    hentaiDetailVerifyC.value = '';
+  }
   return _nhplayerEmbedServers(source, url, label, embed,
       stampOnly: true);
 }
@@ -20406,8 +20766,17 @@ Future<List<AdultServer>> _mioServers(
   final String canon = _mioCanonical(pageUrl);
   if (canon.isEmpty) return <AdultServer>[];
   pageUrl = canon;
+  // One budget clock: render + static + variant fetch must
+  // end inside raceResolve's 30 s cap or a slow success is
+  // discarded whole (old stack: 18 s render + 9 s static +
+  // 7 s per m3u8 variant, sequential, past the cap).
+  final Stopwatch clock = Stopwatch()..start();
   final List<String> stamped = <String>[];
   final List<String> statik = <String>[];
+  // Bare whole-page hits are provisional: a related
+  // episode's file in the page scripts must not seat as
+  // this episode (phone: ads / wrong file, no play).
+  final List<String> bare = <String>[];
   final Set<String> seen = <String>{};
   void collect(String body, String base, List<String> into) {
     final List<String> tmpStreams = <String>[];
@@ -20417,8 +20786,8 @@ Future<List<AdultServer>> _mioServers(
       if (!_mioJunkUrl(u) &&
           !_whAssetUrl(u) &&
           _streamRe.hasMatch(u) &&
-          !into.contains(u)) {
-        into.add(u);
+          !bare.contains(u)) {
+        bare.add(u);
       }
     }
     // Page iframes are ad slots: never fetched, never
@@ -20445,14 +20814,42 @@ Future<List<AdultServer>> _mioServers(
   // scripts, only the duration-guarded runtime src is
   // proven episode-length.
   const String stampJs = '(function(){try{'
+      // Age gate first (site modal: I AM 18 OR OLDER -
+      // ENTER), one click per poll; nested matches must
+      // not double-click the gate.
       'var bs=document.querySelectorAll("button,a,div,span");'
       'for(var j=0;j<bs.length;j++){'
       'var t=(bs[j].textContent||"").trim().toLowerCase();'
       'if(t.length>40)continue;'
-      'if(t==="skip"||t==="skip ad"||t.indexOf("skip ad")===0||'
-      't.indexOf("i am 18")>=0||t.indexOf("over 18")>=0||'
+      'if(t.indexOf("i am 18")>=0||t.indexOf("over 18")>=0||'
       't==="18+"||(t.indexOf("enter")===0&&t.indexOf("adult")>=0)){'
-      'try{bs[j].click();}catch(e){}}}'
+      'try{bs[j].click();}catch(e){}break;}}'
+      // Play cover: the native player builds/starts only
+      // after its cover is clicked (browser: Play ->
+      // spinner -> preroll); muted play() alone never
+      // started it in the hidden page (gesture-required
+      // WebView), so nothing ever stamped. Visible only,
+      // so a hidden cover never toggles pause.
+      'var pc=document.querySelector('
+      '".vjs-big-play-button,.jw-icon-display,.plyr__control--overlaid,'
+      '.play-button,.video-play-button,button[aria-label=\\"Play\\"]");'
+      'if(pc&&pc.offsetWidth>0&&!pc.dataset.onaClicked){'
+      'pc.dataset.onaClicked="1";'
+      'try{pc.click();}catch(e){}}'
+      // Preroll Skip (skip ~9 s into a ~30 s ad), incl.
+      // Skip >> / aria-labelled shapes; one per poll.
+      'for(var j2=0;j2<bs.length;j2++){'
+      'var t2=(bs[j2].textContent||"").trim().toLowerCase();'
+      'var al=(bs[j2].getAttribute&&'
+      '(bs[j2].getAttribute("aria-label")||"")).toLowerCase();'
+      'if(t2==="skip"||t2.indexOf("skip ad")===0||'
+      't2.indexOf("skip >>")===0||t2.indexOf("skip»")===0||'
+      'al.indexOf("skip")===0){'
+      'try{bs[j2].click();}catch(e){}break;}}'
+      // Pause-ad overlay close (ADClose in page snapshot).
+      'var ac=document.querySelectorAll("[class*=ADClose],[id*=ADClose]");'
+      'for(var j3=0;j3<ac.length;j3++){'
+      'if(ac[j3].offsetWidth>0){try{ac[j3].click();}catch(e){}break;}}'
       'var vs=document.querySelectorAll("video");'
       'var urls=[];'
       'for(var i=0;i<vs.length;i++){var v=vs[i];'
@@ -20465,9 +20862,14 @@ Future<List<AdultServer>> _mioServers(
       'cand.push(sos[k].src||sos[k].getAttribute("data-src")||"");}'
       'for(var q=0;q<cand.length;q++){var u=cand[q]||"";'
       'var l=u.toLowerCase();'
+      // Duration >180 already proves episode-length, so
+      // an extensionless signed CDN file stamps too; a
+      // blob: MSE src never does (static config is the
+      // fallback then). Image/html never stamps.
       'if(u.indexOf("http")===0&&'
-      '(l.indexOf(".mp4")>=0||l.indexOf(".m3u8")>=0||'
-      'l.indexOf(".webm")>=0||l.indexOf(".mkv")>=0)&&'
+      'l.indexOf(".jpg")<0&&l.indexOf(".jpeg")<0&&'
+      'l.indexOf(".png")<0&&l.indexOf(".webp")<0&&'
+      'l.indexOf(".gif")<0&&l.indexOf(".html")<0&&'
       'l.indexOf("preview")<0&&l.indexOf("preroll")<0&&'
       'l.indexOf("/ads/")<0&&l.indexOf("doubleclick")<0&&'
       'l.indexOf("vast")<0&&l.indexOf("/download/")<0&&'
@@ -20479,8 +20881,8 @@ Future<List<AdultServer>> _mioServers(
       'box.textContent="onaMioSrc "+urls.join(" ");}'
       '}catch(e){}})()';
   final String? rendered = await nativeHiddenPage(pageUrl,
-          waitFor: 'onaMioSrc', timeoutSec: 18, initJs: stampJs)
-      .timeout(const Duration(seconds: 20), onTimeout: () => null);
+          waitFor: 'onaMioSrc', timeoutSec: 17, initJs: stampJs)
+      .timeout(const Duration(seconds: 19), onTimeout: () => null);
   if (rendered != null && rendered.isNotEmpty) {
     // Only the duration-guarded stamp box counts: parsing
     // the whole rendered page would seat related/preroll
@@ -20490,10 +20892,14 @@ Future<List<AdultServer>> _mioServers(
     if (box != null) {
       for (final String u in (box.group(1) ?? '').split(' ')) {
         final String t = u.trim();
+        // Stamp is duration-proven in JS: extensionless
+        // signed file seats; image/html never does.
         if (t.startsWith('http') &&
             !_mioJunkUrl(t) &&
             !_whAssetUrl(t) &&
-            _streamRe.hasMatch(t) &&
+            !RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico|html?)(?:[/?#]|$)',
+                    caseSensitive: false)
+                .hasMatch(t) &&
             seen.add(t) &&
             !stamped.contains(t)) {
           stamped.add(t);
@@ -20501,11 +20907,27 @@ Future<List<AdultServer>> _mioServers(
       }
     }
   }
-  if (stamped.isEmpty) {
-    final AdultFetchResult page =
-        await adultGet(pageUrl, timeoutSec: 9);
+  if (stamped.isEmpty && clock.elapsed.inSeconds < 21) {
+    final AdultFetchResult page = await adultGet(pageUrl,
+        timeoutSec: (24 - clock.elapsed.inSeconds).clamp(3, 6));
     if (page.ok && !page.blocked) {
       collect(page.body, pageUrl, statik);
+    }
+  }
+  // Bare hits seat only when no stamped/config file
+  // exists AND the file carries this episode's slug —
+  // a related file never seats as this episode.
+  if (stamped.isEmpty && statik.isEmpty && bare.isNotEmpty) {
+    final String slug = Uri.tryParse(pageUrl)
+            ?.pathSegments
+            .where((String e) => e.isNotEmpty)
+            .lastOrNull ??
+        '';
+    for (final String u in bare) {
+      if (slug.isNotEmpty &&
+          u.toLowerCase().contains(slug.toLowerCase())) {
+        statik.add(u);
+      }
     }
   }
   final List<String> streams =
@@ -20514,7 +20936,8 @@ Future<List<AdultServer>> _mioServers(
       _qualityOf(b).compareTo(_qualityOf(a)));
   final List<AdultServer> out = <AdultServer>[];
   for (final String u in streams.take(4)) {
-    if (u.toLowerCase().contains('.m3u8')) {
+    if (u.toLowerCase().contains('.m3u8') &&
+        clock.elapsed.inSeconds <= 20) {
       out.addAll(await _hlsVariantServers(
           source, pageUrl, 'MioHentai', u, pageUrl));
     } else {
@@ -21690,67 +22113,313 @@ Future<List<AdultServer>> _oppaiServers(
     JavSource source, String pageUrl) async {
   final String canon = _oppaiCanonical(pageUrl);
   if (canon.isNotEmpty) pageUrl = canon;
-  final List<String> streams = <String>[];
+  // Player-own files first (extension evidence: #player
+  // <source src size> renditions, data-poster on #player).
+  // A whole-page scan seats related/hover-preview/logo
+  // files and then suppresses the render stamp, so bare
+  // page hits are provisional only, never the first seat.
+  final Map<String, int> playerFiles = <String, int>{};
+  final List<String> bareStreams = <String>[];
   final Set<String> seen = <String>{};
-  void collect(String body, String base) {
+  void addPlayer(String raw, int quality) {
+    String u = raw.trim();
+    if (u.startsWith('//')) u = 'https:$u';
+    u = _abs(pageUrl, u);
+    final String lowU = u.toLowerCase();
+    if (!u.startsWith('http') ||
+        _whAssetUrl(u) ||
+        _oppaiJunkUrl(u) ||
+        lowU.contains('preview') ||
+        lowU.contains('preroll') ||
+        lowU.contains('/ads/') ||
+        lowU.contains('doubleclick') ||
+        lowU.contains('vast') ||
+        !_streamRe.hasMatch(u)) {
+      return;
+    }
+    final int q = quality > 0 ? quality : _qualityOf(u);
+    if (!playerFiles.containsKey(u) || playerFiles[u]! < q) {
+      playerFiles[u] = q;
+    }
+  }
+
+  void collectPlayer(String body) {
+    String html = _unescape(body);
+    // Player zone ONLY (#player / player container): a
+    // page with no player zone seats NOTHING here — the
+    // old whole-page fallback seated a related/hover
+    // <source> as playerFiles and suppressed the stamp
+    // render whole (dummy FAIL). No zone = stamp runs.
+    // Word-boundary id: data-id="player" is not #player.
+    final RegExpMatch? idM = RegExp(
+            r'''(?:^|\s)id\s*=\s*["']player["']''',
+            caseSensitive: false)
+        .firstMatch(html);
+    int zoneAt = idM?.start ?? -1;
+    if (zoneAt < 0) {
+      // Player container shape: an element whose class
+      // carries a player token AND wraps a <video>/
+      // <source> shortly after it (related cards carry
+      // neither pairing).
+      for (final RegExpMatch m in RegExp(
+              r'''<(?:div|section|figure)\b[^>]*class\s*=\s*["'][^"']*\b(?:player|video-player|plyr|vjs|jwplayer)\b[^"']*["'][^>]*>''',
+              caseSensitive: false)
+          .allMatches(html)) {
+        final String after = html.substring(
+            m.end, (m.end + 2500).clamp(0, html.length));
+        if (RegExp(r'<(?:video|source)\b', caseSensitive: false)
+            .hasMatch(after)) {
+          zoneAt = m.start;
+          break;
+        }
+      }
+    }
+    if (zoneAt < 0) return;
+    // Zone starts at the tag open (a src= before id=
+    // on <video id="player"> was cut off before).
+    final int tagAt = html.lastIndexOf('<', zoneAt);
+    final int zoneStart = tagAt >= 0 ? tagAt : zoneAt;
+    // Zone end capped (dummy round2): max ~4000 chars
+    // from the tag open, or the matching container
+    // close / first </video>, whichever comes first.
+    // An empty/lazy #player followed far later by a
+    // related <video><source> must seat nothing here —
+    // the old unbounded </video> search swallowed the
+    // related file as the episode and suppressed the
+    // stamp render. No seat = stamp runs, honest.
+    int zoneEnd = (zoneStart + 4000).clamp(0, html.length);
+    final String tagName = RegExp(r'<([a-zA-Z][\w-]*)')
+            .firstMatch(html.substring(zoneStart,
+                (zoneStart + 32).clamp(0, html.length)))
+            ?.group(1)
+            ?.toLowerCase() ??
+        '';
+    if (tagName.isNotEmpty) {
+      // Matching close, nesting counted (an inner
+      // controls </div> must not cut the zone before
+      // the <video>); search stays inside the cap.
+      int depth = 0;
+      for (final RegExpMatch m in RegExp(
+              '<(/?)$tagName\\b[^>]*?(/?)>',
+              caseSensitive: false)
+          .allMatches(html.substring(zoneStart, zoneEnd))) {
+        if ((m.group(1) ?? '') == '/') {
+          depth--;
+          if (depth <= 0) {
+            zoneEnd = zoneStart + m.start;
+            break;
+          }
+        } else if ((m.group(2) ?? '') == '/') {
+          if (depth == 0) {
+            zoneEnd = zoneStart + m.end;
+            break;
+          }
+        } else {
+          depth++;
+        }
+      }
+    }
+    final int videoRel = RegExp(r'</video>', caseSensitive: false)
+            .firstMatch(html.substring(zoneStart, zoneEnd))
+            ?.start ??
+        -1;
+    if (videoRel > 0) zoneEnd = zoneStart + videoRel;
+    html = html.substring(zoneStart, zoneEnd);
+    // <source src="..." size="1080"> renditions (src may
+    // be relative — _streamRe alone requires '//' and
+    // missed those whole).
+    for (final RegExpMatch m in RegExp(
+            r'''<source\b([^>]*)>''', caseSensitive: false)
+        .allMatches(html)) {
+      final String attrs = m.group(1) ?? '';
+      final String src = RegExp(
+                  r'''(?:src|data-src)\s*=\s*["']([^"']+)["']''',
+                  caseSensitive: false)
+              .firstMatch(attrs)
+              ?.group(1) ??
+          '';
+      final int size = int.tryParse(RegExp(
+                  r'''size\s*=\s*["']?(\d+)''',
+                  caseSensitive: false)
+              .firstMatch(attrs)
+              ?.group(1) ??
+          '') ??
+          0;
+      if (src.isNotEmpty) addPlayer(src, size);
+    }
+    // <video id="player" src/data-src=...> itself.
+    for (final RegExpMatch m in RegExp(
+            r'''<video\b([^>]*)>''', caseSensitive: false)
+        .allMatches(html)) {
+      final String attrs = m.group(1) ?? '';
+      if (!RegExp(r'''(?:^|\s)id\s*=\s*["']player["']''',
+              caseSensitive: false)
+          .hasMatch(attrs)) {
+        continue;
+      }
+      final String src = RegExp(
+                  r'''(?:src|data-src)\s*=\s*["']([^"']+)["']''',
+                  caseSensitive: false)
+              .firstMatch(attrs)
+              ?.group(1) ??
+          '';
+      if (src.isNotEmpty) addPlayer(src, 0);
+    }
+  }
+
+  // Bare whole-page hits seat ONLY slug/id-bound
+  // (dummy round2, like Mio): the file URL must carry
+  // this episode's slug (title-ep, separators ignored,
+  // so title/ep and title_ep bind; a related episode
+  // of the same series does not). No binding = drop,
+  // honest empty — a clean-named related file must
+  // never pose as this episode.
+  bool bareBound(String u) {
+    final List<String> segs =
+        (Uri.tryParse(pageUrl)?.pathSegments ??
+                const <String>[])
+            .where((String e) => e.isNotEmpty)
+            .toList();
+    if (segs.isEmpty) return false;
+    // pathSegments is already percent-decoded. Slug
+    // parts may be joined by any separator (or none)
+    // in the file URL: my-title-2 binds my_title/2
+    // and mytitle2_1080. Digit boundary after the
+    // slug: ep2 must not bind ep20's file, while
+    // ep2-720 (separator before quality) still binds.
+    final List<String> parts = segs.last
+        .toLowerCase()
+        .split(RegExp(r'[^a-z0-9]+'))
+        .where((String e) => e.isNotEmpty)
+        .toList();
+    if (parts.join().length < 5) return false;
+    final String pat = parts
+        .map((String e) => RegExp.escape(e))
+        .join(r'[^a-z0-9]?');
+    return RegExp('$pat(?!\\d)').hasMatch(u.toLowerCase());
+  }
+
+  void collectBare(String body, String base) {
     final List<String> tmpStreams = <String>[];
     final List<String> tmpEmbeds = <String>[];
     _whParse(body, base, tmpStreams, tmpEmbeds, seen);
     for (final String u in tmpStreams) {
-      if (!_oppaiJunkUrl(u)) streams.add(u);
+      if (!_oppaiJunkUrl(u) &&
+          bareBound(u) &&
+          !bareStreams.contains(u)) {
+        bareStreams.add(u);
+      }
     }
     // Embeds are JuicyAds on this site: never fetched,
     // never seated as a server row.
-    if (streams.isEmpty) {
+    if (bareStreams.isEmpty) {
       final String? direct = extractDirectStream(body, base);
       if (direct != null &&
           !_whAssetUrl(direct) &&
           !_oppaiJunkUrl(direct) &&
+          bareBound(direct) &&
           _streamRe.hasMatch(direct) &&
           seen.add(direct)) {
-        streams.add(direct);
+        bareStreams.add(direct);
       }
     }
   }
 
   final AdultFetchResult page =
       await adultGet(pageUrl, timeoutSec: 9);
-  if (page.ok && !page.blocked) collect(page.body, pageUrl);
-  if (streams.isEmpty) {
-    // Runtime video src stamp: initJs re-runs every poll;
-    // muted play() nudges lazy source assignment, the
-    // stamp div carries only a real non-logo file URL.
+  if (page.ok && !page.blocked) {
+    collectPlayer(page.body);
+    if (playerFiles.isEmpty) collectBare(page.body, pageUrl);
+  }
+  if (playerFiles.isEmpty) {
+    // Runtime video src stamp: initJs re-runs every poll.
+    // #player wins; else the largest visible video (hover
+    // previews / logo are small). Play-cover click first
+    // (custom controls can lazy-assign src on click);
+    // muted play() nudges lazy source assignment. Only a
+    // real non-logo/non-preview file stamps.
     const String stampJs = '(function(){try{'
+        'var pc=document.querySelector('
+        '".vjs-big-play-button,.jw-icon-display,'
+        'button[aria-label=\\"Play\\"],.play-button");'
+        'if(pc&&pc.offsetWidth>0&&!pc.dataset.onaClicked){'
+        'pc.dataset.onaClicked="1";'
+        'try{pc.click();}catch(e){}}'
         'var vs=document.querySelectorAll("video");'
+        'var best=null,bestScore=-1;'
         'for(var i=0;i<vs.length;i++){var v=vs[i];'
-        'try{v.muted=true;var pr=v.play();'
+        'var idc=((v.id||"")+" "+(v.className||"")).toLowerCase();'
+        'if(idc.indexOf("preview")>=0||idc.indexOf("logo")>=0)continue;'
+        'var score=(v.offsetWidth||0)*(v.offsetHeight||0);'
+        'if(v.id==="player")score+=100000000;'
+        'if(score>bestScore){bestScore=score;best=v;}}'
+        'if(best){'
+        'try{best.muted=true;var pr=best.play();'
         'if(pr&&pr.catch)pr.catch(function(){});}catch(e){}'
-        'var u=v.currentSrc||v.src||"";'
-        'if(!u){var so=v.querySelector("source");'
+        'var u=best.currentSrc||best.src||"";'
+        'if(!u){var so=best.querySelector("source");'
         'if(so)u=so.src||so.getAttribute("data-src")||"";}'
-        'var l=u.toLowerCase();'
-        'if(u.indexOf("http")===0&&'
+        'var l=u.toLowerCase();var d=best.duration||0;'
+        // Episode-length only, or duration still unknown
+        // with a signed episode shape; a known short
+        // file (preroll/preview) never stamps, signed
+        // or not.
+        'var signed=l.indexOf("verify=")>=0||'
+        'l.indexOf("signature=")>=0||l.indexOf("sig=")>=0||'
+        'l.indexOf("token=")>=0||l.indexOf("expires=")>=0;'
+        'if(u.indexOf("http")===0&&(d>180||(!(d>0)&&signed))&&'
         '(l.indexOf(".mp4")>=0||l.indexOf(".m3u8")>=0||'
         'l.indexOf(".webm")>=0||l.indexOf(".mkv")>=0)&&'
         'l.indexOf("/assets/logo/")<0&&'
         'l.indexOf("site.webm")<0&&'
+        'l.indexOf("preview")<0&&l.indexOf("preroll")<0&&'
+        'l.indexOf("/ads/")<0&&l.indexOf("doubleclick")<0&&'
+        'l.indexOf("vast")<0&&'
         'l.indexOf("juicyads")<0){'
         'var box=document.getElementById("onaOppaiSrc");'
         'if(!box){box=document.createElement("div");'
         'box.id="onaOppaiSrc";document.body.appendChild(box);}'
-        'box.textContent="onaOppaiSrc "+u;break;}}}catch(e){}})()';
+        'box.textContent="onaOppaiSrc "+u;}}}catch(e){}})()';
     final String? rendered = await nativeHiddenPage(pageUrl,
             waitFor: 'onaOppaiSrc', timeoutSec: 14, initJs: stampJs)
         .timeout(const Duration(seconds: 16),
             onTimeout: () => null);
     if (rendered != null && rendered.isNotEmpty) {
-      collect(rendered, pageUrl);
+      // Stamped runtime file is the episode; a whole-DOM
+      // scan of the rendered page re-seats related files.
+      final String? stamped = RegExp(
+              r'''onaOppaiSrc\s+(https?://[^\s"'<>]+)''')
+          .firstMatch(rendered.replaceAll(r'\/', '/'))
+          ?.group(1);
+      if (stamped != null) addPlayer(stamped, 0);
+      if (playerFiles.isEmpty) collectPlayer(rendered);
+      if (playerFiles.isEmpty && bareStreams.isEmpty) {
+        collectBare(rendered, pageUrl);
+      }
     }
   }
-  streams.sort((String a, String b) =>
-      _qualityOf(b).compareTo(_qualityOf(a)));
+  final List<MapEntry<String, int>> ranked =
+      playerFiles.entries.toList()
+        ..sort((MapEntry<String, int> a,
+                MapEntry<String, int> b) =>
+            b.value.compareTo(a.value));
   final List<AdultServer> out = <AdultServer>[];
-  for (final String u in streams.take(4)) {
+  for (final MapEntry<String, int> e in ranked.take(4)) {
+    if (e.key.toLowerCase().contains('.m3u8')) {
+      out.addAll(await _hlsVariantServers(
+          source, pageUrl, 'Oppai.stream', e.key, pageUrl));
+    } else {
+      out.add(_hServer(
+          source, pageUrl, 'Oppai.stream', e.key, e.value, pageUrl));
+    }
+  }
+  if (out.isNotEmpty) return out;
+  // Provisional slug-bound bare hits last (yellow until
+  // probe; the logo webm / ad iframe never poses as a
+  // server, an unbound related file never seats).
+  bareStreams.sort((String a, String b) =>
+      _qualityOf(b).compareTo(_qualityOf(a)));
+  for (final String u in bareStreams.take(4)) {
     if (u.toLowerCase().contains('.m3u8')) {
       out.addAll(await _hlsVariantServers(
           source, pageUrl, 'Oppai.stream', u, pageUrl));
@@ -21759,8 +22428,6 @@ Future<List<AdultServer>> _oppaiServers(
           _qualityOf(u), pageUrl));
     }
   }
-  // No proven file = honest empty; the ad iframe / logo
-  // webm never poses as a server.
   return out;
 }
 
@@ -21985,8 +22652,26 @@ Future<List<AdultServer>> _muchoServers(
     if (!u.startsWith('http') ||
         _whAssetUrl(u) ||
         _muchoJunkUrl(u) ||
-        !_streamRe.hasMatch(u) ||
-        !seen.add(u)) {
+        !_streamRe.hasMatch(u)) {
+      return;
+    }
+    if (!seen.add(u)) {
+      // Promotion (dummy FAIL): the bare whole-page scan
+      // saw the absolute URL first, so the player-config
+      // hit for the SAME file died on `seen` and streams
+      // stayed empty — render ran, config never seated.
+      // A config/stamp hit promotes a bare hit into
+      // streams (render then correctly suppresses).
+      // Download/already-seated check BEFORE removing
+      // from bareStreams: remove-first lost a download
+      // fallback whole (removed, never promoted).
+      if (!bare &&
+          !streams.contains(u) &&
+          !u.toLowerCase().contains('downloads.muchohentai.com') &&
+          !u.toLowerCase().contains('/download.') &&
+          bareStreams.remove(u)) {
+        streams.add(u);
+      }
       return;
     }
     // Direct download file is a fallback only, never the
@@ -22003,6 +22688,21 @@ Future<List<AdultServer>> _muchoServers(
 
   void parseMucho(String body, String base) {
     final String html = _unescape(body);
+    // Player config (quoted or unquoted key, either
+    // quote — JW sources:[{file:"..."}] and JSON
+    // {"file":"..."} both) + <source> + the native
+    // <video src/data-src> itself (player-local, never a
+    // related file; bare whole-page hits stay provisional
+    // above).
+    for (final RegExpMatch m in RegExp(
+            r'''["']?(?:src|file|hls|stream)["']?\s*:\s*["']([^"']+)["']|<(?:source|video)\b[^>]*(?:src|data-src)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      addMucho(m.group(1) ?? m.group(2) ?? '', base);
+    }
+    // Bare whole-page hits AFTER config: config-shaped
+    // proof seats first, bare stays provisional (and a
+    // bare hit for a config file is a no-op via seen).
     for (final RegExpMatch m in _streamRe.allMatches(html)) {
       final String after =
           html.substring(m.end, (m.end + 5).clamp(0, html.length));
@@ -22012,13 +22712,6 @@ Future<List<AdultServer>> _muchoServers(
         continue;
       }
       addMucho(m.group(0) ?? '', base, bare: true);
-    }
-    // Player config (unquoted key, either quote) + <source>.
-    for (final RegExpMatch m in RegExp(
-            r'''(?:src|file|hls|stream)\s*:\s*["']([^"']+)["']|<source\b[^>]*(?:src|data-src)=["']([^"']+)["']''',
-            caseSensitive: false)
-        .allMatches(html)) {
-      addMucho(m.group(1) ?? m.group(2) ?? '', base);
     }
     // Stamp carries every candidate URL of the
     // episode-length video (quality ladder), space-joined.
@@ -22039,6 +22732,7 @@ Future<List<AdultServer>> _muchoServers(
 
   final AdultFetchResult page =
       await adultGet(pageUrl, timeoutSec: 5);
+  bool walled = _trailerChallengeBody(page.body);
   if (page.ok && !page.blocked) parseMucho(page.body, pageUrl);
   if (streams.isEmpty) {
     // Runtime stamp: click Skip (preroll) every poll,
@@ -22048,16 +22742,32 @@ Future<List<AdultServer>> _muchoServers(
     // it is what attaches/starts the player), then Skip;
     // stamp every candidate URL of the episode-length
     // video so the 1080/720/486 ladder survives.
+    // Leaf clickables only, each clicked once: the old
+    // button,a,div,span scan broke on the first ancestor
+    // div whose textContent starts with the overlay text,
+    // so the container was clicked every poll and the
+    // real CLICK HERE / Skip control never was (and a
+    // re-click can toggle/popunder). A reCAPTCHA widget
+    // on the page is never clicked or seated.
     const String stampJs = '(function(){try{'
-        'var bs=document.querySelectorAll("button,a,div,span");'
-        'for(var j=0;j<bs.length;j++){'
-        'var t=(bs[j].textContent||"").trim().toLowerCase();'
-        'if(t.indexOf("click here")===0){'
-        'try{bs[j].click();}catch(e){}break;}}'
-        'for(var j2=0;j2<bs.length;j2++){'
-        'var t2=(bs[j2].textContent||"").trim().toLowerCase();'
-        'if(t2==="skip"||t2==="skip ad"||t2.indexOf("skip ad")===0){'
-        'try{bs[j2].click();}catch(e){}break;}}'
+        'function leafClick(want){'
+        'var els=document.querySelectorAll('
+        '"button,a,[role=button],input,div,span");'
+        'var best=null,bestLen=999;'
+        'for(var j=0;j<els.length;j++){var el=els[j];'
+        'if(el.dataset&&el.dataset.onaClicked)continue;'
+        'if(el.children&&el.children.length>0&&'
+        'el.tagName!=="BUTTON"&&el.tagName!=="A")continue;'
+        'var t=((el.textContent||el.value||"")+"")'
+        '.trim().toLowerCase();'
+        'if(t.length===0||t.length>40)continue;'
+        'var hit=want===0?t.indexOf("click here")===0:'
+        '(t==="skip"||t==="skip ad"||t==="skip ads"||'
+        't.indexOf("skip ad")===0);'
+        'if(hit&&t.length<bestLen){best=el;bestLen=t.length;}}'
+        'if(best){if(best.dataset)best.dataset.onaClicked="1";'
+        'try{best.click();}catch(e){}}}'
+        'leafClick(0);leafClick(1);'
         'var vs=document.querySelectorAll("video");'
         'for(var i=0;i<vs.length;i++){var v=vs[i];'
         'try{v.muted=true;var pr=v.play();'
@@ -22101,6 +22811,7 @@ Future<List<AdultServer>> _muchoServers(
           .timeout(Duration(seconds: renderSec + 1),
               onTimeout: () => null);
       if (rendered != null && rendered.isNotEmpty) {
+        if (_trailerChallengeBody(rendered)) walled = true;
         parseMucho(rendered, pageUrl);
       }
     }
@@ -22134,12 +22845,24 @@ Future<List<AdultServer>> _muchoServers(
           _muchoQuality(u), pageUrl));
     }
   }
-  if (out.isNotEmpty) return out;
+  if (out.isNotEmpty) {
+    if (hentaiDetailVerifyC.value == 'muchohentai|$pageUrl') {
+      hentaiDetailVerifyC.value = '';
+    }
+    return out;
+  }
   // No player stream at all: the site's own download file
   // is the last resort, probe decides green/yellow/red.
   for (final String u in downloads.take(1)) {
     out.add(_hServer(source, pageUrl, 'MuchoHentai', u,
         _muchoQuality(u), pageUrl));
+  }
+  if (out.isEmpty && walled) {
+    // Real Cloudflare challenge only (a normal page's
+    // reCAPTCHA comment anchor is not a wall and is never
+    // handed to the player): honest empty + Verify chip.
+    hentaiDetailVerifyC.value = 'muchohentai|$pageUrl';
+    adultDiag['muchohentai'] = 'MuchoHentai: detail walled';
   }
   return out;
 }
@@ -22225,15 +22948,22 @@ Future<List<AdultServer>> _ohentaiServers(
   };
   final Set<String> seen = <String>{};
   void addOhentai(String raw, String base, String mirror,
-      {bool bare = false}) {
+      {bool bare = false, bool stamped = false}) {
     final Map<String, List<String>> target =
         bare ? bareByMirror : byMirror;
     String u = _abs(base, raw.trim());
     if (u.startsWith('//')) u = 'https:$u';
+    // A runtime stamp is duration-proven in JS, so an
+    // extensionless signed CDN file seats; every other
+    // shape still needs a real stream extension, and
+    // image/html never seats on any path.
     if (!u.startsWith('http') ||
         _whAssetUrl(u) ||
         _ohentaiJunkUrl(u) ||
-        !_streamRe.hasMatch(u)) {
+        RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico|html?)(?:[/?#]|$)',
+                caseSensitive: false)
+            .hasMatch(u) ||
+        (!stamped && !_streamRe.hasMatch(u))) {
       return;
     }
     if (!seen.add(u)) {
@@ -22256,7 +22986,8 @@ Future<List<AdultServer>> _ohentaiServers(
     for (final RegExpMatch m in RegExp(
             r'onaOhentaiSrc\s+(snowcore|openload)\s+(https?://[^\s"<>]+)')
         .allMatches(html)) {
-      addOhentai(m.group(2) ?? '', base, m.group(1) ?? '');
+      addOhentai(m.group(2) ?? '', base, m.group(1) ?? '',
+          stamped: true);
     }
     final String low = html.toLowerCase();
     String mirrorAt(int pos) {
@@ -22275,11 +23006,11 @@ Future<List<AdultServer>> _ohentaiServers(
     // shape is player-local proof. Bare whole-page hits
     // after it are provisional only.
     for (final RegExpMatch m in RegExp(
-            r'''(?:src|file|hls|stream)\s*:\s*["']([^"']+)["']|<(?:source|video)\b[^>]*(?:src|data-src)=["']([^"']+)["']''',
+            r'''(?:src|file|hls|stream|url)\s*:\s*["']([^"']+)["']|<(?:source|video)\b[^>]*(?:src|data-src)=["']([^"']+)["']|data-(?:src|file|stream)=["']([^"']+)["']''',
             caseSensitive: false)
         .allMatches(html)) {
-      addOhentai(m.group(1) ?? m.group(2) ?? '', base,
-          mirrorAt(m.start));
+      addOhentai(m.group(1) ?? m.group(2) ?? m.group(3) ?? '',
+          base, mirrorAt(m.start));
     }
     for (final RegExpMatch m in _streamRe.allMatches(html)) {
       final String after =
@@ -22296,13 +23027,17 @@ Future<List<AdultServer>> _ohentaiServers(
 
   final Stopwatch clock = Stopwatch()..start();
   final AdultFetchResult page =
-      await adultGet(pageUrl, timeoutSec: 5);
+      await adultGet(pageUrl, timeoutSec: 4);
   if (page.ok && !page.blocked) parseOhentai(page.body, pageUrl);
-  // Both mirrors config/stamp-proven only; bare hits
-  // never skip the render.
-  final bool bothLabelled = byMirror['snowcore']!.isNotEmpty &&
-      byMirror['openload']!.isNotEmpty;
-  if (!bothLabelled) {
+  // Render only the mirror(s) static config did not
+  // already prove: rendering a proven mirror again
+  // burns a hidden slot + bandwidth the missing mirror
+  // (Snowcore spinner 15-25 s) needs.
+  final List<String> missing = <String>[
+    for (final String m in <String>['snowcore', 'openload'])
+      if (byMirror[m]!.isEmpty) m,
+  ];
+  if (missing.isNotEmpty) {
     // Two mirrors in PARALLEL renders inside one budget:
     // the old single stage machine needed 12+10+12 s of
     // stages inside a <=22 s render (retry unreachable),
@@ -22314,50 +23049,91 @@ Future<List<AdultServer>> _ohentaiServers(
     // Skip-clicks the preroll. A popunder in O cannot
     // touch S. Either mirror alone still seats.
     final int renderSec =
-        (24 - clock.elapsed.inSeconds).clamp(8, 19);
+        (25 - clock.elapsed.inSeconds).clamp(10, 20);
     String stampJsFor(String mirror) =>
         '(function(){try{'
         'var M="$mirror";'
         'if(M==="openload"&&!window.__onaOhTab){'
         'window.__onaOhTab=1;'
         'var bs0=document.querySelectorAll("button,a,div,span,li");'
+        'var tab=null;'
         'for(var j0=0;j0<bs0.length;j0++){'
         'var t0=(bs0[j0].textContent||"").trim().toLowerCase();'
-        'if(t0==="openload"){try{bs0[j0].click();}catch(e){}break;}}}'
+        'if(t0==="openload"){tab=bs0[j0];break;}'
+        'if(!tab&&t0.indexOf("openload")===0&&t0.length<=20)'
+        'tab=bs0[j0];}'
+        'if(tab){try{tab.click();}catch(e){}}}'
+        // Play cover first: Snowcore starts on a play
+        // click (popunder in a child window, spinner
+        // 15-25 s, then plays — browser evidence); muted
+        // play() alone never started it in the hidden
+        // page, so nothing stamped. Visible only.
+        'var pc=document.querySelector('
+        '".vjs-big-play-button,.jw-icon-display,.plyr__control--overlaid,'
+        '.play-button,.video-play-button,button[aria-label=\\"Play\\"]");'
+        'if(pc&&pc.offsetWidth>0&&!pc.dataset.onaClicked){'
+        'pc.dataset.onaClicked="1";'
+        'try{pc.click();}catch(e){}}'
         'var bs=document.querySelectorAll("button,a,div,span");'
         'for(var j=0;j<bs.length;j++){'
         'var t=(bs[j].textContent||"").trim().toLowerCase();'
-        'if(t==="skip"||t==="skip ad"||t.indexOf("skip ad")===0){'
+        'var al=(bs[j].getAttribute&&'
+        '(bs[j].getAttribute("aria-label")||"")).toLowerCase();'
+        'if(t==="skip"||t.indexOf("skip ad")===0||'
+        't.indexOf("skip >>")===0||t.indexOf("skip»")===0||'
+        'al.indexOf("skip")===0){'
         'try{bs[j].click();}catch(e){}break;}}'
         'var vs=document.querySelectorAll("video");'
+        'var now=Date.now();'
         'for(var i=0;i<vs.length;i++){var v=vs[i];'
-        'try{v.muted=true;var pr=v.play();'
+        'try{v.muted=true;}catch(e){}'
+        // Throttled paused-video click (XAnimePorn shape):
+        // the click is what attaches the source; never
+        // click a playing episode (would pause it) and
+        // never click through a playing preroll ad.
+        'var last=parseInt(v.getAttribute("data-ona-t")||"0",10);'
+        'if(v.paused&&!(v.duration>0)&&now-last>4000){'
+        'v.setAttribute("data-ona-t",String(now));'
+        'try{v.click();}catch(e){}}'
+        'try{var pr=v.play();'
         'if(pr&&pr.catch)pr.catch(function(){});}catch(e){}'
-        'var u=v.currentSrc||v.src||"";'
-        'if(!u){var so=v.querySelector("source");'
-        'if(so)u=so.src||so.getAttribute("data-src")||"";}'
-        'var l=u.toLowerCase();var d=v.duration||0;'
-        'if(u.indexOf("http")===0&&d>180&&'
+        'var d=v.duration||0;if(!(d>180))continue;'
+        'var cand=[v.currentSrc||"",v.src||""];'
+        'var sos=v.querySelectorAll("source");'
+        'for(var k=0;k<sos.length;k++){'
+        'cand.push(sos[k].src||sos[k].getAttribute("data-src")||"");}'
+        'for(var q=0;q<cand.length;q++){var u=cand[q]||"";'
+        'var l=u.toLowerCase();'
+        // Duration-proven: extensionless signed file
+        // stamps too; blob:/image/html never does.
+        'if(u.indexOf("http")===0&&'
+        'l.indexOf(".jpg")<0&&l.indexOf(".jpeg")<0&&'
+        'l.indexOf(".png")<0&&l.indexOf(".webp")<0&&'
+        'l.indexOf(".gif")<0&&l.indexOf(".html")<0&&'
         'l.indexOf("preview")<0&&l.indexOf("preroll")<0&&'
         'l.indexOf("/ads/")<0&&l.indexOf("doubleclick")<0&&'
         'l.indexOf("vast")<0&&l.indexOf("stripchat")<0&&'
         'l.indexOf("popunder")<0&&l.indexOf("filemoon")<0&&'
-        'l.indexOf("dood")<0&&'
-        '(l.indexOf(".mp4")>=0||l.indexOf(".m3u8")>=0||'
-        'l.indexOf(".webm")>=0||l.indexOf(".mkv")>=0)){'
+        'l.indexOf("dood")<0){'
         'var box=document.getElementById("onaOhentaiBox");'
         'if(!box){box=document.createElement("div");'
         'box.id="onaOhentaiBox";document.body.appendChild(box);}'
-        'box.textContent="onaOhentaiSrc "+M+" "+u;break;}}'
+        'box.textContent="onaOhentaiSrc "+M+" "+u;break;}}}'
         '}catch(e){}})()';
+    // Dart wait covers a short hidden-queue wait too
+    // (native limit starts when the job runs), bounded
+    // so page + queue + render stays inside the 30 s
+    // race cap with the variant fetch skipped late.
+    final int dartSec = (27 - clock.elapsed.inSeconds)
+        .clamp(renderSec, renderSec + 3);
     final List<String?> rendered =
         await Future.wait(<Future<String?>>[
-      for (final String mirror in <String>['snowcore', 'openload'])
+      for (final String mirror in missing)
         nativeHiddenPage(pageUrl,
                 waitFor: 'onaOhentaiSrc $mirror',
                 timeoutSec: renderSec,
                 initJs: stampJsFor(mirror))
-            .timeout(Duration(seconds: renderSec + 1),
+            .timeout(Duration(seconds: dartSec),
                 onTimeout: () => null),
     ]);
     for (final String? body in rendered) {
@@ -22366,12 +23142,19 @@ Future<List<AdultServer>> _ohentaiServers(
       }
     }
   }
-  // Provisional bare rows last, behind stamped/config
-  // rows of the same mirror.
-  for (final String mirror in <String>['snowcore', 'openload', '']) {
-    for (final String u in bareByMirror[mirror]!) {
-      if (!byMirror[mirror]!.contains(u)) {
-        byMirror[mirror]!.add(u);
+  // Provisional bare rows seat only when no stamped/
+  // config row exists at all: beside a proven mirror a
+  // bare related file would seat as a wrong second row
+  // and probe green. Alone, it is the only hope and
+  // probe still decides its dot.
+  final bool anyProven = byMirror.values
+      .any((List<String> l) => l.isNotEmpty);
+  if (!anyProven) {
+    for (final String mirror in <String>['snowcore', 'openload', '']) {
+      for (final String u in bareByMirror[mirror]!) {
+        if (!byMirror[mirror]!.contains(u)) {
+          byMirror[mirror]!.add(u);
+        }
       }
     }
   }
@@ -22389,7 +23172,7 @@ Future<List<AdultServer>> _ohentaiServers(
             : 'Ohentai';
     for (final String u in streams.take(2)) {
       if (u.toLowerCase().contains('.m3u8') &&
-          clock.elapsed.inSeconds <= 22) {
+          clock.elapsed.inSeconds <= 21) {
         out.addAll(await _hlsVariantServers(
             source, pageUrl, name, u, pageUrl));
       } else {
@@ -22728,6 +23511,220 @@ bool _hentaiStreamJunkUrl(String u) {
       l.contains('popunder');
 }
 
+/// HentaiStream embed-config file (stamp-miss fallback
+/// only): the Video.js episode file declared in the embed
+/// document itself — <source>/<video> src or a player
+/// config file/src/hls/stream/url key. Never a whole-page
+/// stream scan (related/sidebar files), never a runtime
+/// preroll (that is ad-tag loaded, not declared here);
+/// junk/preview/preroll shapes rejected. '' when the
+/// embed declares no such file. Green = probe only.
+String _hentaiStreamConfigFile(String body, String base,
+    {bool sourceTags = true}) {
+  final String html = _unescape(body);
+  String clean(String raw) {
+    String u = raw.trim();
+    if (u.startsWith('//')) u = 'https:$u';
+    u = _abs(base, u);
+    final String low = u.toLowerCase();
+    if (!u.startsWith('http') ||
+        _whAssetUrl(u) ||
+        _hentaiStreamJunkUrl(u) ||
+        _isJunkStreamUrl(u) ||
+        low.contains('preview') ||
+        low.contains('preroll') ||
+        low.contains('related') ||
+        low.contains('recommend') ||
+        low.contains('sidebar') ||
+        low.contains('banner') ||
+        low.contains('advert') ||
+        low.contains('trailer') ||
+        low.contains('teaser') ||
+        !_streamRe.hasMatch(u)) {
+      return '';
+    }
+    return u;
+  }
+
+  // Player-local proof (dummy FAIL: the first source/
+  // config match anywhere seated with none — a related/
+  // sidebar file ahead of the player won). A candidate
+  // is player-local when it sits inside a <video> block
+  // or shortly after a player-init marker (videojs/jw/
+  // plyr setup, player id/class, sources:/playlist:).
+  // A related/preview <video> tile is not the player:
+  // video zones are player-marked blocks, or the lone
+  // unmarked video of the embed document.
+  final List<RegExpMatch> videoBlocks = RegExp(
+          r'<video\b([^>]*)>[\s\S]*?</video>',
+          caseSensitive: false)
+      .allMatches(html)
+      .toList();
+  bool videoMarked(RegExpMatch m) => RegExp(
+          r'player|video-js|vjs|jwplayer|plyr',
+          caseSensitive: false)
+      .hasMatch(m.group(1) ?? '');
+  bool videoJunk(RegExpMatch m) => RegExp(
+          r'related|preview|sidebar|banner|advert',
+          caseSensitive: false)
+      .hasMatch(m.group(1) ?? '');
+  final List<(int, int)> videoZones = <(int, int)>[
+    for (final RegExpMatch m in videoBlocks)
+      if (videoMarked(m) && !videoJunk(m)) (m.start, m.end),
+    // Lone unmarked video only when no player-init
+    // marker exists elsewhere: beside a real player
+    // config, an unmarked video is a related tile.
+    if (!videoBlocks.any(videoMarked) &&
+        videoBlocks.length == 1 &&
+        !videoJunk(videoBlocks.first) &&
+        !RegExp(r'videojs\s*\(|jwplayer\s*\(|setup\s*\(',
+                caseSensitive: false)
+            .hasMatch(html))
+      (videoBlocks.first.start, videoBlocks.first.end),
+  ];
+  final List<int> markerAt = <int>[
+    for (final RegExpMatch m in RegExp(
+            r'videojs\s*\(|jwplayer\s*\(|plyr|setup\s*\(|'
+            r'sources\s*:|playlist\s*:|'
+            r'(?:id|class)\s*=\s*.{0,80}?'
+            r'(?:player|video-js|vjs|jwplayer)',
+            caseSensitive: false)
+        .allMatches(html))
+      m.start,
+  ];
+  bool playerLocal(int pos) {
+    for (final (int a, int b) in videoZones) {
+      if (pos >= a && pos <= b) return true;
+    }
+    for (final int a in markerAt) {
+      if (pos >= a && pos - a <= 2500) return true;
+    }
+    return false;
+  }
+
+  // Declared duration near the candidate: a short
+  // declared file is the preroll/preview, never seat.
+  int declaredDur(int pos) {
+    // Duration declared with THIS file (same config
+    // object, just after it); a wide window read the
+    // neighbour file's duration as this one's.
+    final String win = html.substring(
+        pos, (pos + 300).clamp(0, html.length));
+    final RegExpMatch? m = RegExp(
+            r'''duration["']?\s*[:=]\s*["']?(\d+)''',
+            caseSensitive: false)
+        .firstMatch(win);
+    return int.tryParse(m?.group(1) ?? '') ?? 0;
+  }
+
+  // (url, playerLocal, isConfigKey, declaredDuration)
+  final List<(String, bool, bool, int)> cands =
+      <(String, bool, bool, int)>[];
+  // URLs declared short somewhere with no longer proof:
+  // a later unknown-duration sighting must not resurrect
+  // them (order must not decide preroll vs episode).
+  final Set<String> shortDeclared = <String>{};
+  void addCand(String raw, int pos, bool configKey) {
+    final String u = clean(raw);
+    if (u.isEmpty) return;
+    final int dur = declaredDur(pos);
+    final bool local = playerLocal(pos);
+    final int at = cands.indexWhere(
+        ((String, bool, bool, int) c) => c.$1 == u);
+    if (at >= 0) {
+      // Dedup upgrade (dummy round2): a duplicate
+      // sighting upgrades local/configKey/duration
+      // instead of first-wins — the stray <source>
+      // sighting (non-local, no duration) used to kill
+      // the later player-config sighting of the SAME
+      // file, so pool/longDeclared never saw its proof
+      // and the episode seated nothing.
+      final (String, bool, bool, int) old = cands[at];
+      final int bestDur = old.$4 > dur ? old.$4 : dur;
+      if (bestDur > 0 && bestDur <= 180) {
+        // Declared short, no longer proof: preroll.
+        cands.removeAt(at);
+        shortDeclared.add(u);
+        return;
+      }
+      if (bestDur > 180) shortDeclared.remove(u);
+      cands[at] = (
+        u,
+        old.$2 || local,
+        old.$3 || configKey,
+        bestDur
+      );
+      return;
+    }
+    if (dur > 0 && dur <= 180) {
+      shortDeclared.add(u);
+      return;
+    }
+    if (dur > 180) {
+      shortDeclared.remove(u);
+    } else if (shortDeclared.contains(u)) {
+      return;
+    }
+    cands.add((u, local, configKey, dur));
+  }
+
+  if (sourceTags) {
+    for (final RegExpMatch m in RegExp(
+            r'''<(?:source|video)\b[^>]*(?:src|data-src)\s*=\s*["']([^"']+)["']''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      addCand(m.group(1) ?? '', m.start, false);
+    }
+  }
+  for (final RegExpMatch m in RegExp(
+          r'''(?:file|src|hls|stream|url)\s*:\s*["']([^"']+)["']''',
+          caseSensitive: false)
+      .allMatches(html)) {
+    addCand(m.group(1) ?? '', m.start, true);
+  }
+  if (cands.isEmpty) return '';
+  List<(String, bool, bool, int)> pool =
+      cands.where(((String, bool, bool, int) c) => c.$2).toList();
+  if (pool.isEmpty) {
+    // No player-local proof: only a lone config-key file
+    // in the embed document itself may seat (yellow
+    // until probe). A lone stray <source> outside any
+    // video/player zone is a related tile — none.
+    final List<(String, bool, bool, int)> cfg =
+        cands.where(((String, bool, bool, int) c) => c.$3).toList();
+    if (cfg.length != 1) return '';
+    pool = cfg;
+  }
+  if (pool.length == 1) return pool.first.$1;
+  // Multiple: quality variants of ONE file (same stem
+  // once quality tokens are stripped) seat the highest
+  // rung; a unique longest declared episode-length
+  // file wins over undeclared company; anything else
+  // is ambiguous — choose NONE, honest yellow embed
+  // row, never the first match.
+  String stem(String u) => u
+      .toLowerCase()
+      .replaceAll(
+          RegExp(r'(?:2160|1440|1080|720|540|480|486|360|240)p?'),
+          '')
+      .replaceAll(RegExp(r'[^a-z0-9]'), '');
+  if (pool.every(((String, bool, bool, int) c) =>
+      stem(c.$1) == stem(pool.first.$1))) {
+    pool.sort(((String, bool, bool, int) a,
+            (String, bool, bool, int) b) =>
+        _qualityOf(b.$1).compareTo(_qualityOf(a.$1)));
+    return pool.first.$1;
+  }
+  final List<(String, bool, bool, int)> longDeclared = pool
+      .where(((String, bool, bool, int) c) => c.$4 > 180)
+      .toList()
+    ..sort(((String, bool, bool, int) a,
+            (String, bool, bool, int) b) =>
+        b.$4.compareTo(a.$4));
+  if (longDeclared.length == 1) return longDeclared.first.$1;
+  return '';
+}
+
 /// HentaiStream (browser 2026-12-30, phone embed HTML ->
 /// PARSING_CONTAINER_UNSUPPORTED): tube.hentaistream.com
 /// WordPress, episode /{series}-episode-02, single tab
@@ -22752,6 +23749,7 @@ Future<List<AdultServer>> _hentaiStreamServers(
     return <AdultServer>[];
   }
   pageUrl = 'https://tube.hentaistream.com${pu.path}';
+  final Stopwatch clock = Stopwatch()..start();
   final AdultFetchResult page =
       await adultGet(pageUrl, timeoutSec: 7);
   if (!page.ok || page.blocked) return <AdultServer>[];
@@ -22814,7 +23812,11 @@ Future<List<AdultServer>> _hentaiStreamServers(
   // shapes. Embed host stays unconfirmed, nothing about
   // it is invented.
   final String html = _unescape(page.body);
-  final int tabPos = html.toLowerCase().indexOf('source ');
+  final int tabPos =
+      RegExp(r'Source\s+\d+', caseSensitive: false)
+              .firstMatch(html)
+              ?.start ??
+          -1;
   final List<(int, int, String)> ranked =
       <(int, int, String)>[];
   final Set<String> seenEmbed = <String>{};
@@ -22860,6 +23862,11 @@ Future<List<AdultServer>> _hentaiStreamServers(
         .hasMatch(lowAttrs)) {
       score -= 6;
     }
+    // Declared small frame = ad/sidebar tile (300x250
+    // shape); a responsive player declares %/no size and
+    // is not demoted. All-small still targets via the
+    // playerRanked fallback below.
+    if (w > 0 && h > 0 && w < 480 && h < 270) score -= 6;
     ranked.add((score, order++, e));
   }
   ranked.sort(((int, int, String) a, (int, int, String) b) {
@@ -22889,7 +23896,9 @@ Future<List<AdultServer>> _hentaiStreamServers(
         'var pc=document.querySelector(".vjs-big-play-button,'
         '.jw-icon-display,button[aria-label=\\"Play\\"],'
         '.play-button");'
-        'if(pc&&pc.offsetWidth>0){try{pc.click();}catch(e){}}'
+        'if(pc&&pc.offsetWidth>0&&!pc.dataset.onaClicked){'
+        'pc.dataset.onaClicked="1";'
+        'try{pc.click();}catch(e){}}'
         'var bs=document.querySelectorAll("button,a,div,span");'
         'for(var j=0;j<bs.length;j++){'
         'var t=(bs[j].textContent||"").trim().toLowerCase();'
@@ -22920,9 +23929,9 @@ Future<List<AdultServer>> _hentaiStreamServers(
       for (final String target in targets)
         nativeHiddenPage(target,
                 waitFor: 'onaStreamSrc',
-                timeoutSec: 12,
+                timeoutSec: 14,
                 initJs: stampJs)
-            .timeout(const Duration(seconds: 14),
+            .timeout(const Duration(seconds: 16),
                 onTimeout: () => null),
     ]);
     final List<AdultServer> out = <AdultServer>[];
@@ -22945,7 +23954,11 @@ Future<List<AdultServer>> _hentaiStreamServers(
         }
       }
       if (stamped.isNotEmpty) {
-        if (stamped.toLowerCase().contains('.m3u8')) {
+        // Variant fetch inside budget only: late in the
+        // race the master row alone seats, the 7 s
+        // variant leg must not discard the whole result.
+        if (stamped.toLowerCase().contains('.m3u8') &&
+            clock.elapsed.inSeconds <= 20) {
           out.addAll(await _hlsVariantServers(
               source, pageUrl, label, stamped, targets[i],
               episode: i + 1));
@@ -22955,11 +23968,42 @@ Future<List<AdultServer>> _hentaiStreamServers(
               episode: i + 1));
         }
       } else {
-        // No stamp: honest embed row for the resolver's
-        // own stamp render, never a static preroll file.
-        out.add(_hServer(source, pageUrl, label, '', 0,
-            pageUrl,
-            episode: i + 1, embedUrl: targets[i]));
+        // Stamp missed (blob/MSE src, slow preroll skip,
+        // direct-load embed wall): the embed document's
+        // own declared player file is the next route —
+        // config/source shapes only, never a whole-page
+        // scan or a runtime preroll file. Budget-guarded
+        // inside the 30 s race cap; probe decides green.
+        String configFile = '';
+        final int legSec = 24 - clock.elapsed.inSeconds;
+        if (legSec >= 2) {
+          final AdultFetchResult leg = await adultGet(
+              targets[i],
+              timeoutSec: legSec.clamp(2, 6),
+              referer: pageUrl);
+          if (leg.ok && !leg.blocked) {
+            configFile =
+                _hentaiStreamConfigFile(leg.body, targets[i]);
+          }
+        }
+        if (configFile.isNotEmpty) {
+          if (configFile.toLowerCase().contains('.m3u8') &&
+              clock.elapsed.inSeconds <= 20) {
+            out.addAll(await _hlsVariantServers(source,
+                pageUrl, label, configFile, targets[i],
+                episode: i + 1));
+          } else {
+            out.add(_hServer(source, pageUrl, label,
+                configFile, _qualityOf(configFile), targets[i],
+                episode: i + 1));
+          }
+        } else {
+          // No stamp, no declared file: honest embed row
+          // for the resolver's own stamp render.
+          out.add(_hServer(source, pageUrl, label, '', 0,
+              pageUrl,
+              episode: i + 1, embedUrl: targets[i]));
+        }
       }
     }
     return out;
@@ -22974,7 +24018,8 @@ Future<List<AdultServer>> _hentaiStreamServers(
   for (final String u in streams.take(4)) {
     final String label =
         tabLabels.isNotEmpty ? tabLabels.first : 'HentaiStream';
-    if (u.toLowerCase().contains('.m3u8')) {
+    if (u.toLowerCase().contains('.m3u8') &&
+        clock.elapsed.inSeconds <= 20) {
       out.addAll(await _hlsVariantServers(
           source, pageUrl, label, u, pageUrl));
     } else {
@@ -23193,16 +24238,30 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
           // preview/preroll playUrl is never a server on
           // any scrape path (generic fallback included).
           !((s.site == 'hentaistream' ||
-                  s.site == 'uncensoredhentai') &&
-              RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico|html?)(?:[/?#]|$)|preview|preroll',
+                  s.site == 'uncensoredhentai' ||
+                  _hostOf(s.pageUrl) == 'uncensoredhentai.xxx') &&
+              RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico|html?)(?:[/?#]|$)|preview|preroll|recaptcha|hcaptcha|captcha',
                       caseSensitive: false)
                   .hasMatch(s.playUrl)) &&
-          !(s.site == 'muchohentai' &&
-              RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
+          // MuchoHentai belt: image row or a reCAPTCHA/
+          // captcha anchor iframe (comment widget) is
+          // never a server on any scrape path, host-keyed
+          // too so a catalogue row with a foreign site id
+          // cannot hand the anchor to the player.
+          !((s.site == 'muchohentai' ||
+                  _hostOf(s.pageUrl) == 'muchohentai.com') &&
+              RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)|recaptcha|hcaptcha|captcha',
                       caseSensitive: false)
                   .hasMatch(s.playUrl)) &&
           !(s.site == 'ohentai' &&
               RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico|html?)(?:[/?#]|$)|filemoon|dood\.watch|doodstream|stripchat',
+                      caseSensitive: false)
+                  .hasMatch(s.playUrl)) &&
+          // MioHentai belt: image/html/preview/preroll/
+          // download-token row is never a server on any
+          // scrape path (generic fallback included).
+          !(s.site == 'miohentai' &&
+              RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico|html?)(?:[/?#]|$)|preview|preroll|/download/',
                       caseSensitive: false)
                   .hasMatch(s.playUrl)) &&
           !(s.site == 'hentaiworld' &&
@@ -25016,7 +26075,9 @@ Future<List<AdultServer>> _resolveServersPage(
   // no stream, generic scrape seated nothing and both render
   // rescues excluded hentai = Failed on phone 2026-12-28.
   // Empty extractor falls through to generic + render below.
-  if (hentaiSites.any((AdultSite x) => x.id == source.site)) {
+  if (hentaiSites.any((AdultSite x) => x.id == source.site) ||
+      _hostOf(pageUrl) == 'muchohentai.com' ||
+      _hostOf(pageUrl) == 'uncensoredhentai.xxx') {
     final List<AdultServer> hs =
         await _hentaiServers(source, pageUrl);
     if (hs.isNotEmpty) return hs;
@@ -25034,7 +26095,8 @@ Future<List<AdultServer>> _resolveServersPage(
   // generic scrape below seats banner/preroll/related
   // files as this episode's stream. Honest empty instead
   // (Cloudflare/login wall surfaces Verify upstream).
-  if (source.site == 'muchohentai') {
+  if (source.site == 'muchohentai' ||
+      _hostOf(pageUrl) == 'muchohentai.com') {
     return out;
   }
   // Ohentai (browser 2026-12-30): dedicated extractor
@@ -25044,6 +26106,17 @@ Future<List<AdultServer>> _resolveServersPage(
   // landings as this episode's stream. Honest empty
   // instead (Cloudflare wall surfaces Verify upstream).
   if (source.site == 'ohentai') {
+    return out;
+  }
+  // MioHentai (browser 2026-12-30, phone 2027-01-01
+  // poster ok / video no play, ads): dedicated extractor
+  // above already did stamp render + static fallback;
+  // generic scrape below seats the ad iframe, the
+  // preroll file, related files or the /download/?t=
+  // token as this episode's stream. Honest empty
+  // instead — this guard was missing for MioHentai
+  // while every sibling native-player site had one.
+  if (source.site == 'miohentai') {
     return out;
   }
   // HentaiFreak (browser 2026-12-30): dedicated extractor
@@ -25067,7 +26140,8 @@ Future<List<AdultServer>> _resolveServersPage(
   // scrape below seats ad/sidebar/preroll/related files
   // as this episode's stream. Honest empty instead.
   if (source.site == 'hentaistream' ||
-      source.site == 'uncensoredhentai') {
+      source.site == 'uncensoredhentai' ||
+      _hostOf(pageUrl) == 'uncensoredhentai.xxx') {
     return out;
   }
   // 7 s: raceResolve caps each source at 9 s, a 14 s page fetch
@@ -25303,7 +26377,8 @@ Future<List<AdultServer>> _resolveServersPage(
     // No real token = seat the embed row below, never the decoy.
     String? direct = (source.site == 'xmovies' ||
                 source.site == 'xmoviesforyou' ||
-                source.site == 'porndish') &&
+                source.site == 'porndish' ||
+                source.site == 'allpornstream') &&
             _hostOf(source.url).contains('streamtape')
         ? _xmStreamtapeReal(r.body)
         : extractDirectStream(r.body, r.url);
@@ -27012,10 +28087,25 @@ Future<bool> _xmResolveEmbed(AdultServer server) async {
       // XMoviesForYou-only host twins its own parser seats
       // (mixdroop/my3cloud download landings, ds2play DOOD):
       // same plain-fetch route, xMovies rows unchanged.
-      (server.site == 'xmoviesforyou' &&
+      ((server.site == 'xmoviesforyou' ||
+              server.site == 'allpornstream') &&
           (host.contains('mixdroop') ||
               host.contains('ds2play') ||
-              host.contains('my3cloud')));
+              host.contains('my3cloud'))) ||
+      // AllPornStream-only providers (phone 2027-01-01 round 2:
+      // rows seated but generic path queued decoy/HTML/stale
+      // file): same fresh plain fetch + host extraction
+      // (voe/filemoon/lulustream packed or plain file,
+      // mydaddy/netu/hqq embed file); failure falls through
+      // to generic unchanged, green only from probeStream.
+      (server.site == 'allpornstream' &&
+          (host.contains('voe') ||
+              host.contains('filemoon') ||
+              host.contains('moonplayer') ||
+              host.contains('lulustream') ||
+              host.contains('mydaddy') ||
+              host.contains('netu') ||
+              host.contains('hqq')));
   if (!known) return false;
   final String ref =
       server.referer.isNotEmpty ? server.referer : server.pageUrl;
@@ -28551,6 +29641,18 @@ void _bjpRenderReleaseSlot() {
 Future<void> _resolveEmbedServer(AdultServer server) async {
   if (server.streamUrl.isNotEmpty || server.embedUrl.isEmpty) return;
   final String embed = server.embedUrl;
+  // Mucho/Uncensored: a reCAPTCHA/captcha anchor iframe is
+  // a comment/verify widget, never the player — mark red
+  // at once instead of handing it to the play queue.
+  if ((server.site == 'muchohentai' ||
+          server.site == 'uncensoredhentai' ||
+          _hostOf(server.pageUrl) == 'muchohentai.com' ||
+          _hostOf(server.pageUrl) == 'uncensoredhentai.xxx') &&
+      RegExp(r'recaptcha|hcaptcha|captcha', caseSensitive: false)
+          .hasMatch(embed)) {
+    server.status = 0;
+    return;
+  }
   // Must-fix 8: BJP rows share one 24 s total deadline (inside
   // raceResolve's 25 s probe slot). Other sites: no clock.
   final Stopwatch? bjpClock = server.site == 'bestjavporn'
@@ -28577,7 +29679,8 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   // touch it) — playback resolution only.
   if ((server.site == 'xmovies' ||
           server.site == 'xmoviesforyou' ||
-          server.site == 'porndish') &&
+          server.site == 'porndish' ||
+          server.site == 'allpornstream') &&
       await _xmResolveEmbed(server)) {
     return;
   }
@@ -28815,7 +29918,8 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
     // the fallback too (never the decoy, Ruposh 2026-12-25).
     String? direct = (server.site == 'xmovies' ||
                 server.site == 'xmoviesforyou' ||
-                server.site == 'porndish') &&
+                server.site == 'porndish' ||
+                server.site == 'allpornstream') &&
             _hostOf(pageUrl).contains('streamtape')
         ? _xmStreamtapeReal(r.body)
         : extractDirectStream(r.body, r.url);
@@ -28888,8 +29992,30 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   // a bare .mp4 wait/scan can seat the ad. Same skip +
   // duration>180 s stamp as HentaiStream; the stamped file
   // is preferred over any other stream URL in the DOM.
-  final bool uncensoredNh = server.site == 'uncensoredhentai' &&
-      _hostOf(embed) == 'nhplayer.com';
+  // Host-keyed too (dummy FAIL): a catalogue row whose
+  // site id is missing/other still gets the Uncensored
+  // drive+hop when the embed is nhplayer AND the page/
+  // referer host is uncensored/mucho, or the embed
+  // itself is an uncensored/mucho page carrying the
+  // nested nhplayer. Neighbours excluded explicitly:
+  // AnimeID/Hentai.tv keep nhTwo, TioHentai PASS keeps
+  // the shared stamp — neither can enter here.
+  final String embedHost = _hostOf(embed);
+  final String pageHost = _hostOf(server.pageUrl);
+  final String refHost = _hostOf(ref);
+  final bool uncPageHost = pageHost == 'uncensoredhentai.xxx' ||
+      pageHost == 'muchohentai.com' ||
+      refHost == 'uncensoredhentai.xxx' ||
+      refHost == 'muchohentai.com';
+  final bool uncensoredNh = server.site != 'animeidhentai' &&
+      server.site != 'hentaitv' &&
+      server.site != 'tiohentai' &&
+      ((embedHost == 'nhplayer.com' &&
+              (server.site == 'uncensoredhentai' ||
+                  server.site == 'muchohentai' ||
+                  uncPageHost)) ||
+          embedHost == 'uncensoredhentai.xxx' ||
+          embedHost == 'muchohentai.com');
   // TioHentai (browser 2026-12-30): MEGA reset,
   // YourUpload media error, Voe stuck + popunder ad.
   // Same skip + duration>180 s stamp; no stamp = no
@@ -28900,10 +30026,13 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   // embed HTML is the preroll until the stamp proves
   // episode duration, so skip the plain fetch and give
   // the stamp render the slot.
-  String? direct =
-      (ggVidaraSlowFail || bjpVideplay || animeIdNh || hentaiStreamEmbed)
-          ? null
-          : await fromPage(embed, ref, 0);
+  String? direct = (ggVidaraSlowFail ||
+          bjpVideplay ||
+          animeIdNh ||
+          uncensoredNh ||
+          hentaiStreamEmbed)
+      ? null
+      : await fromPage(embed, ref, 0);
   if (tioEmbed && direct != null && _tioJunkUrl(direct)) {
     direct = null;
   }
@@ -28918,6 +30047,7 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
       (isLandingEmbedUrl(embed) ||
           embed.contains('/searcho/') ||
           animeIdNh ||
+          uncensoredNh ||
           tioEmbed ||
           hentaiStreamEmbed)) {
     // BJP videplay (live HOMA-147 embed 2026-12-26): raw
@@ -29005,6 +30135,187 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
                 '||t==="play"'
                 '||t.indexOf("i am not a robot")>=0'
             : '';
+
+    // AnimeIDHentai/Hentai.tv only (phone still FAIL
+    // 2027-01-01 after the shared stamp script): that
+    // script scanned button,a,div,span in DOM order and
+    // broke on the FIRST text match — an ancestor div/span
+    // whose textContent is the whole verify overlay comes
+    // before the real button, so the container was clicked
+    // every poll and the actual verify/play control never
+    // was. Dedicated drive for these two sites only
+    // (neighbours keep the shared script byte-identical):
+    // leaf clickables only, shortest label first, each
+    // element clicked once (no play/pause toggle), muted
+    // play, stamp a >180 s file from the video element OR
+    // from resource timing (blob/MSE src and not-yet-known
+    // duration never stamped before; a signed verify=
+    // .mp4 resource is the episode shape from browser/
+    // catalog evidence). Preroll/ad/preview never stamps.
+    // The site player runs itself; no challenge replication.
+    final bool nhTwo = server.site == 'animeidhentai' ||
+        server.site == 'hentaitv';
+    final String nhInitJs = nhTwo
+        ? '(function(){try{'
+            'function stamp(u){var l=u.toLowerCase();'
+            'if(u.indexOf("http")!==0)return false;'
+            'if(l.indexOf(".mp4")<0&&l.indexOf(".m3u8")<0&&'
+            'l.indexOf(".webm")<0)return false;'
+            'if(l.indexOf("preroll")>=0||l.indexOf("/ads/")>=0||'
+            'l.indexOf("doubleclick")>=0||l.indexOf("vast")>=0||'
+            'l.indexOf("preview")>=0)return false;'
+            'var box=document.getElementById("onaStreamSrc");'
+            'if(!box){box=document.createElement("div");'
+            'box.id="onaStreamSrc";document.body.appendChild(box);}'
+            'box.textContent="onaStreamSrc "+u;return true;}'
+            'var pc=document.querySelector('
+            '".vjs-big-play-button,.jw-icon-display,'
+            'button[aria-label=\\"Play\\"],.play-button");'
+            'if(pc&&pc.offsetWidth>0&&!pc.dataset.onaClicked){'
+            'pc.dataset.onaClicked="1";'
+            'try{pc.click();}catch(e){}}'
+            'var els=document.querySelectorAll('
+            '"button,a,[role=button],input");'
+            'var cands=[];'
+            'for(var j=0;j<els.length;j++){var el=els[j];'
+            'if(el.dataset&&el.dataset.onaClicked)continue;'
+            'var t=((el.textContent||el.value||'
+            'el.getAttribute("aria-label")||"")+"")'
+            '.trim().toLowerCase();'
+            'if(t.length===0||t.length>=40)continue;'
+            'var pri=t.indexOf("verify")>=0||'
+            't.indexOf("not a robot")>=0?0:'
+            't.indexOf("skip")===0?1:t==="play"?2:3;'
+            'if(pri<3)cands.push([pri,t.length,el]);}'
+            'cands.sort(function(a,b){'
+            'return a[0]-b[0]||a[1]-b[1];});'
+            'if(cands.length){var el2=cands[0][2];'
+            'if(el2.dataset)el2.dataset.onaClicked="1";'
+            'try{el2.click();}catch(e){}}'
+            'var vs=document.querySelectorAll("video");'
+            'var long=false,short=false;'
+            'for(var i=0;i<vs.length;i++){var v=vs[i];'
+            'try{v.muted=true;var pr=v.play();'
+            'if(pr&&pr.catch)pr.catch(function(){});}catch(e){}'
+            'var d=v.duration||0;if(d>180)long=true;'
+            'else if(d>0)short=true;'
+            'var u=v.currentSrc||v.src||"";'
+            'if(!u){var so=v.querySelector("source");'
+            'if(so)u=so.src||so.getAttribute("data-src")||"";}'
+            'if(d>180&&stamp(u))return;}'
+            // Resource stamp: a signed verify= file while
+            // a SHORT video is playing is the preroll's
+            // own signed file — never stamp it. Signed
+            // .mp4 stamps only with a long video present
+            // or duration still unknown (no video/short).
+            'try{var rs=performance.getEntriesByType("resource");'
+            'for(var k=rs.length-1;k>=0;k--){var ru=rs[k].name||"";'
+            'var rl=ru.toLowerCase();'
+            'var signed=rl.indexOf("verify=")>=0&&'
+            'rl.indexOf(".mp4")>=0;'
+            'if((long||(!short&&signed))&&stamp(ru))return;}}'
+            'catch(e){}'
+            '}catch(e){}})()'
+        : '';
+    // UncensoredHentai only (phone still FAIL 2027-01-01
+    // after the shared stamp script): that script scanned
+    // button,a,div,span in DOM order and broke on the
+    // FIRST text match — an ancestor div whose textContent
+    // is the whole overlay comes before the real Skip/
+    // verify control, so the container was clicked every
+    // poll, the play cover re-clicked (pause toggle), and
+    // no stamp ever fired. Dedicated drive for this site
+    // only (TioHentai PASS + AnimeID/Hentai.tv neighbours
+    // keep the shared script byte-identical): leaf
+    // clickables only, shortest label first, each element
+    // clicked once, muted play, stamp a >180 s file from
+    // the video element, a same-origin nested iframe's
+    // video (browser: nhplayer nested inner), or resource
+    // timing when a long video is playing but its src is
+    // blob/MSE. Preroll/ad/preview never stamps. The site
+    // player runs itself; no challenge replication.
+    final String uncInitJsC = uncensoredNh
+        ? '(function(){try{'
+            // Stamp box lives in the TOP document always
+            // (dummy FAIL: drive(fd) stamped inside the
+            // nested iframe document, whose box the top
+            // waitFor/serialization never sees).
+            'var TOP=document;'
+            'function stamp(u){var l=u.toLowerCase();'
+            'if(u.indexOf("http")!==0)return false;'
+            'if(l.indexOf(".mp4")<0&&l.indexOf(".m3u8")<0&&'
+            'l.indexOf(".webm")<0&&l.indexOf(".mkv")<0)return false;'
+            'if(l.indexOf("preroll")>=0||l.indexOf("/ads/")>=0||'
+            'l.indexOf("doubleclick")>=0||l.indexOf("vast")>=0||'
+            'l.indexOf("preview")>=0)return false;'
+            'var box=TOP.getElementById("onaStreamSrc");'
+            'if(!box){box=TOP.createElement("div");'
+            'box.id="onaStreamSrc";TOP.body.appendChild(box);}'
+            'box.textContent="onaStreamSrc "+u;return true;}'
+            'function drive(doc){'
+            'var pc=doc.querySelector('
+            '".vjs-big-play-button,.jw-icon-display,'
+            'button[aria-label=\\"Play\\"],.play-button");'
+            'if(pc&&pc.offsetWidth>0&&!pc.dataset.onaClicked){'
+            'pc.dataset.onaClicked="1";'
+            'try{pc.click();}catch(e){}}'
+            'var els=doc.querySelectorAll('
+            '"button,a,[role=button],input");'
+            'var cands=[];'
+            'for(var j=0;j<els.length;j++){var el=els[j];'
+            'if(el.dataset&&el.dataset.onaClicked)continue;'
+            'var t=((el.textContent||el.value||'
+            'el.getAttribute("aria-label")||"")+"")'
+            '.trim().toLowerCase();'
+            'if(t.length===0||t.length>=40)continue;'
+            'var pri=t.indexOf("skip")===0?0:'
+            't.indexOf("verify")>=0||'
+            't.indexOf("not a robot")>=0?1:t==="play"?2:3;'
+            'if(pri<3)cands.push([pri,t.length,el]);}'
+            'cands.sort(function(a,b){'
+            'return a[0]-b[0]||a[1]-b[1];});'
+            'if(cands.length){var el2=cands[0][2];'
+            'if(el2.dataset)el2.dataset.onaClicked="1";'
+            'try{el2.click();}catch(e){}}'
+            'var vs=doc.querySelectorAll("video");'
+            'var long=false,short=false;'
+            'for(var i=0;i<vs.length;i++){var v=vs[i];'
+            'try{v.muted=true;var pr=v.play();'
+            'if(pr&&pr.catch)pr.catch(function(){});}catch(e){}'
+            'var d=v.duration||0;if(d>180)long=true;'
+            'else if(d>0)short=true;'
+            'var u=v.currentSrc||v.src||"";'
+            'if(!u){var so=v.querySelector("source");'
+            'if(so)u=so.src||so.getAttribute("data-src")||"";}'
+            'if(d>180&&stamp(u))return 2;}'
+            'return long?2:(short?1:0);}'
+            'var stTop=drive(document);'
+            'if(TOP.getElementById("onaStreamSrc"))return;'
+            'var frs=document.querySelectorAll("iframe");'
+            'for(var f=0;f<frs.length;f++){'
+            'try{var fd=frs[f].contentDocument;'
+            'if(fd){var stF=drive(fd);if(stF>stTop)stTop=stF;'
+            // Belt: a box created inside fd (per-frame
+            // injection) is copied up to the top document.
+            'var fb=fd.getElementById("onaStreamSrc");'
+            'if(fb&&fb.textContent){'
+            'var fu=fb.textContent.replace("onaStreamSrc ","");'
+            'if(fu&&stamp(fu))return;}}'
+            'if(TOP.getElementById("onaStreamSrc"))return;'
+            '}catch(e){}}'
+            // Signed verify= resource: only with a long
+            // video, or duration unknown (no short
+            // preroll playing — its signed file must
+            // never stamp as the episode).
+            'try{var rs=performance.getEntriesByType("resource");'
+            'for(var k=rs.length-1;k>=0;k--){var ru=rs[k].name||"";'
+            'var rl=ru.toLowerCase();'
+            'var signed=rl.indexOf("verify=")>=0&&'
+            'rl.indexOf(".mp4")>=0;'
+            'if(((stTop===2)||(stTop===0&&signed))&&stamp(ru))return;}}'
+            'catch(e){}'
+            '}catch(e){}})()'
+        : '';
     final String? rendered = server.site == 'bestjavporn'
         ? await bjpGatedRender(
             embed,
@@ -29028,8 +30339,20 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
             : uncensoredNh || hentaiStreamEmbed || tioEmbed || animeIdNh
                 ? 'onaStreamSrc'
                 : 'video',
-        timeoutSec: animeIdNh || hentaiStreamEmbed || tioEmbed ? 16 : 10,
-        initJs: hentaiStreamEmbed || uncensoredNh || tioEmbed || animeIdNh
+        // Uncensored 12 s leaves room for nested-iframe hop;
+        // AnimeID/Hentai.tv 20 s for nhplayer PoW.
+        timeoutSec: uncensoredNh
+            ? 12
+            : nhTwo
+                ? 20
+                : animeIdNh || hentaiStreamEmbed || tioEmbed
+                    ? 16
+                    : 10,
+        initJs: nhTwo
+            ? nhInitJs
+            : uncensoredNh
+                ? uncInitJsC
+                : hentaiStreamEmbed || tioEmbed || animeIdNh
             ? '(function(){try{'
                 // Play cover first (Voe/Video.js: no <video>
                 // exists until it is clicked; visible-only
@@ -29092,16 +30415,88 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
           ? null
           : (server.site == 'xmovies' ||
                       server.site == 'xmoviesforyou' ||
-                      server.site == 'porndish') &&
+                      server.site == 'porndish' ||
+                      server.site == 'allpornstream') &&
                   _hostOf(embed).contains('streamtape')
               ? _xmStreamtapeReal(rendered)
               : extractDirectStream(rendered, embed);
       direct ??= uncensoredNh || tioEmbed || animeIdNh || hentaiStreamEmbed
           ? null
           : await resolveDoodPassMd5(rendered, embed);
+      // HentaiStream only: stamp missed in the resolver
+      // too — the rendered embed DOM's own declared
+      // player file (config/source shapes only) is the
+      // last route before honest yellow. Tio/Uncensored/
+      // AnimeID keep stamp-or-nothing untouched.
+      if (direct == null && hentaiStreamEmbed) {
+        // Rendered DOM: config keys only — a <source> tag
+        // there can already carry the playing preroll.
+        final String cfg = _hentaiStreamConfigFile(rendered, embed,
+            sourceTags: false);
+        if (cfg.isNotEmpty) direct = cfg;
+      }
       if (direct != null &&
           (isLandingEmbedUrl(direct) || _isJunkStreamUrl(direct))) {
         direct = null;
+      }
+      // UncensoredHentai nested inner player (browser
+      // 2026-12-30): the nhplayer document can carry the
+      // real player in a cross-origin inner iframe, whose
+      // <video> the top-frame stamp can never see. Hop
+      // ONE ranked inner iframe (never ad/reCAPTCHA/
+      // captcha/disqus) and stamp there with the same
+      // drive; stamp-or-nothing still holds, green still
+      // probe-only. 12 s first render + 10 s hop fits the
+      // 25 s probe slot.
+      if (direct == null && uncensoredNh) {
+        final List<String> hops = <String>[];
+        for (final RegExpMatch m in RegExp(
+                r'''<iframe[^>]+(?:src|data-src|data-lazy-src)=["']([^"'\s<>]+)["']''',
+                caseSensitive: false)
+            .allMatches(rendered.replaceAll(r'\/', '/'))) {
+          String hop = (m.group(1) ?? '').trim();
+          if (hop.startsWith('//')) hop = 'https:$hop';
+          if (hop.startsWith('/')) hop = _abs(embed, hop);
+          if (!hop.startsWith('http') || !seen.add(hop)) continue;
+          if (isAdStreamUrl(hop) ||
+              RegExp(
+                      r'google|doubleclick|exoclick|popads|recaptcha|hcaptcha|captcha|disqus',
+                      caseSensitive: false)
+                  .hasMatch(hop)) {
+            continue;
+          }
+          hops.add(hop);
+        }
+        hops.sort((String a, String b) {
+          int pri(String u) => _hostOf(u) == 'nhplayer.com'
+              ? 0
+              : RegExp(r'/(?:embed|player|watch|v)/',
+                      caseSensitive: false)
+                  .hasMatch(u)
+                  ? 1
+                  : 2;
+          return pri(a).compareTo(pri(b));
+        });
+        if (hops.isNotEmpty) {
+          final String? hopHtml = await nativeHiddenPage(
+              hops.first,
+              waitFor: 'onaStreamSrc',
+              timeoutSec: 10,
+              initJs: uncInitJsC);
+          if (hopHtml != null && hopHtml.isNotEmpty) {
+            final String su = RegExp(
+                    r'''onaStreamSrc\s+(https?://[^\s"'<>]+)''')
+                    .firstMatch(hopHtml.replaceAll(r'\/', '/'))
+                    ?.group(1) ??
+                '';
+            if (su.isNotEmpty &&
+                !_isJunkStreamUrl(su) &&
+                !isAdStreamUrl(su) &&
+                !su.toLowerCase().contains('preview')) {
+              direct = su;
+            }
+          }
+        }
       }
       // No first-.mp4-in-shell scan for the nhplayer/
       // preroll family: stamp-or-nothing above, a shell/
@@ -29268,7 +30663,8 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
     // held one dead row). Red keeps it out of the play queue
     // and the report honest; Refresh re-resolves fresh.
     if (server.site == 'xmovies' ||
-        server.site == 'xmoviesforyou') {
+        server.site == 'xmoviesforyou' ||
+        server.site == 'allpornstream') {
       server.status = 0;
     }
     return;
@@ -29408,6 +30804,9 @@ Future<int> probeStream(AdultServer server,
   // Dood 'not tried'); the generic probe below leaves it honest
   // yellow and auto-next still reaches SR4/SR5 on a real error.
   if (server.site != 'xmovies' &&
+      server.site != 'xmoviesforyou' &&
+      server.site != 'porndish' &&
+      server.site != 'allpornstream' &&
       _hostOf(server.streamUrl).contains('streamtape') &&
       server.streamUrl.contains('/get_video')) {
     try {
@@ -29622,9 +31021,52 @@ Future<int> probeStream(AdultServer server,
     server.status = 1;
     return 1;
   }
+  // MioHentai/Ohentai signed CDN file can 403 the
+  // cookieless Dart probe while the player (WebView jar
+  // + episode Referer) plays it — a red dot then drops
+  // the only row from the queue. Probe through the
+  // native jar first (AnimeID precedent): 200/206 +
+  // ftyp = green proven, 404/410 = red, an alive HLS
+  // playlist floors the row at honest yellow; anything
+  // inconclusive falls through to the generic probe,
+  // whose red is overridden to yellow when the native
+  // answer was unknown (403/timeout), never fake green.
+  bool nativeUnknown = false;
+  if (server.site == 'miohentai' || server.site == 'ohentai') {
+    try {
+      final Map<dynamic, dynamic>? native = await nativeHttpText(
+              server.streamUrl,
+              referer: server.referer.isNotEmpty
+                  ? server.referer
+                  : server.pageUrl,
+              headers: const <String, String>{'Range': 'bytes=0-1023'},
+              timeoutSec: 6)
+          .timeout(const Duration(seconds: 7), onTimeout: () => null);
+      final int status = (native?['status'] as num?)?.toInt() ?? 0;
+      final String body = '${native?['body'] ?? ''}';
+      if ((status == 200 || status == 206) &&
+          body.length >= 8 &&
+          body.substring(4, 8) == 'ftyp') {
+        server.status = 2;
+        return 2;
+      }
+      if (status == 404 || status == 410) {
+        server.status = 0;
+        return 0;
+      }
+      nativeUnknown = status == 0 ||
+          status == 403 ||
+          ((status == 200 || status == 206) &&
+              body.contains('#EXTM3U'));
+    } catch (e) {
+      if (kDebugMode) debugPrint('mio/ohentai native probe failed: $e');
+      nativeUnknown = true;
+    }
+  }
   server.status = await probeStreamUrl(server.streamUrl,
       referer: server.referer.isNotEmpty ? server.referer : server.pageUrl,
       allowPreview: allowPreview);
+  if (server.status == 0 && nativeUnknown) server.status = 1;
   // GIGA master.txt only (phone PETS-046 red while website
   // plays): generic probe follows the FIRST variant's first
   // segment; that rung can 404 while other rungs play, and
@@ -29780,6 +31222,7 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
               s.site == 'hentaistream' ||
               s.site == 'uncensoredhentai' ||
               s.site == 'xmoviesforyou' ||
+              s.site == 'allpornstream' ||
               s.site == 'tiohentai')) {
         unawaited(resolving.then((_) async {
           if (s.streamUrl.isEmpty || onServer == null) return;
@@ -30592,7 +32035,10 @@ const String _myJavListB64 =
 /// JAV AI through the Worker (no key in app). Returns reply text or ''.
 /// History entries: {'r':'u'|'m','t':text} like the old app.
 Future<String> javAiReply(String question, List<Map<String, String>> history,
-    {String evidence = '', String userName = ''}) async {
+    {String evidence = '',
+    String userName = '',
+    int wantCount = 6,
+    List<String> shownCodes = const <String>[]}) async {
   final String name = userName.trim();
   final String who = name.isEmpty || name == 'Guest'
       ? 'user-এর'
@@ -30630,8 +32076,16 @@ Future<String> javAiReply(String question, List<Map<String, String>> history,
                 'ব্যবহার করবে। Packet-এ না থাকলে code/actress/story/'
                 'details বানাবে না; WEB INFO packet থাকলে সেটা web '
                 'থেকে পাওয়া বলে জানাবে, দুটো মিললে catalogue আগে। '
-                'Code suggest করলে সর্বোচ্চ ৬টা, evidence-এর code-ই '
-                'শুধু, প্রতিটার uncensored/censored বলে দেবে। আগের '
+                'Code suggest করলে ঠিক $wantCountটা code দেবে, '
+                'কমও না বেশিও না, evidence-এর code-ই শুধু, '
+                'প্রতিটার uncensored/censored বলে দেবে। '
+                'আগে suggest করা এই code-গুলো আর কখনো দেবে না: '
+                '${shownCodes.take(200).join(', ')}. '
+                'User "আরো দাও" বললে একই ধরনের নতুন code দেবে, '
+                'আগেরগুলো repeat করবে না। User অনেক বেশি সংখ্যা '
+                'চাইলে বুঝিয়ে বলবে একসাথে এতগুলো আনা কষ্টকর, '
+                'এখন যতগুলো সম্ভব দিচ্ছ, আরো চাইলে পরের batch '
+                'আসবে। আগের '
                 'MYJAVLIST packet থাকলে list-এর নাম, মোট film '
                 'সংখ্যা আর public code-গুলোই বলবে; locked বাকি '
                 'code জানা নেই সত্যি করে বলবে, বানাবে না। '
@@ -30644,7 +32098,7 @@ Future<String> javAiReply(String question, List<Map<String, String>> history,
             ? history.sublist(history.length - 20)
             : history,
         'stream': false,
-        'max_tokens': 1100,
+        'max_tokens': wantCount > 6 ? 1100 + (wantCount - 6) * 70 : 1100,
         'evidence': evidence,
       });
   if (status != 200) return '';
@@ -34648,10 +36102,10 @@ List<String> _sgPicsOf(String html, String base,
       }
       return out.take(max).toList();
     case 'jh':
-      // JapanHDV precise (site-verified 2027-01-01): ul.frames
-      // 12 stills (w1280 cache = full-size frame) + ul.photos
-      // free-photo w1280 hrefs, deduped. Heading-slice scan
-      // below stays only as fallback for a changed layout.
+      // JapanHDV precise (Ruposh 2027-01-01): ul.photos free
+      // photos only when the video has them; ul.frames 12
+      // stills (w1280) only when it has no free photos.
+      // Heading-slice scan below is layout-change fallback.
       {
         final List<String> jh = <String>[];
         final Set<String> jhSeen = <String>{};
@@ -34664,45 +36118,81 @@ List<String> _sgPicsOf(String html, String base,
         }
 
         for (final RegExpMatch m in RegExp(
-                r'''<img\b[^>]*\bsrc=["']([^"']+)["']''',
-                caseSensitive: false)
-            .allMatches(jhSection('frames'))) {
-          final String u = (m.group(1) ?? '')
-              .replaceAll('&amp;', '&')
-              .replaceFirst(RegExp(r'/cache/\d+x\d+/'), '/cache/w1280/');
-          if (u.startsWith('http') && jhSeen.add(u)) jh.add(u);
-        }
-        for (final RegExpMatch m in RegExp(
                 r'''<a\b[^>]*\bhref=["']([^"']+\.(?:jpe?g|png|webp))["']''',
                 caseSensitive: false)
             .allMatches(jhSection('photos'))) {
-          final String u = (m.group(1) ?? '').replaceAll('&amp;', '&');
+          final String u =
+              _sgAbs((m.group(1) ?? '').replaceAll('&amp;', '&'), base);
           if (u.startsWith('http') && jhSeen.add(u)) jh.add(u);
+        }
+        for (final RegExpMatch m in RegExp(
+                r'''<img\b[^>]*\bsrc=["']([^"']+)["']''',
+                caseSensitive: false)
+            .allMatches(jhSection('photos'))) {
+          final String u = _sgAbs(
+              (m.group(1) ?? '')
+                  .replaceAll('&amp;', '&')
+                  .replaceFirst(
+                      RegExp(r'/cache/\d+x\d+/'), '/cache/w1280/'),
+              base);
+          if (u.startsWith('http') && jhSeen.add(u)) jh.add(u);
+        }
+        if (jh.isEmpty) {
+          for (final RegExpMatch m in RegExp(
+                  r'''<img\b[^>]*\bsrc=["']([^"']+)["']''',
+                  caseSensitive: false)
+              .allMatches(jhSection('frames'))) {
+            final String u = _sgAbs(
+                (m.group(1) ?? '')
+                    .replaceAll('&amp;', '&')
+                    .replaceFirst(
+                        RegExp(r'/cache/\d+x\d+/'), '/cache/w1280/'),
+                base);
+            if (u.startsWith('http') && jhSeen.add(u)) jh.add(u);
+          }
         }
         if (jh.isNotEmpty) return jh.take(max).toList();
       }
-      // JapanHDV (Ruposh 2026-12-31): free photos + video frames
-      // from the video page, highest quality variant only. Slice
-      // to the frames/free-photos sections when their headings
-      // exist so related-video covers never enter the gallery.
+      // JapanHDV fallback (Ruposh 2027-01-01): free-photos
+      // section only when it carries pictures; the frames
+      // section only when there are no free photos. Highest
+      // quality variant only, related covers never enter.
       String page = html;
       final String lowPage = page.toLowerCase();
       final int framesAt = lowPage.indexOf('see the full video');
       final int photosAt = lowPage.indexOf('free photos from this');
-      final int startAt = framesAt >= 0 ? framesAt : photosAt;
-      if (startAt >= 0) {
+      int sectionEnd(int from) {
         int endAt = page.length;
-        final int scanFrom = (photosAt >= 0 ? photosAt : startAt) + 20;
         for (final String marker in <String>[
           'more ',
           'related videos',
           'you may also',
           'recommended'
         ]) {
-          final int at = lowPage.indexOf(marker, scanFrom);
-          if (at > startAt && at < endAt) endAt = at;
+          final int at = lowPage.indexOf(marker, from + 20);
+          if (at > from && at < endAt) endAt = at;
         }
-        page = page.substring(startAt, endAt);
+        return endAt;
+      }
+
+      bool hasPic(String slice) => RegExp(
+              r'''(?:href|data-full|data-large|data-original|data-src|data-lazy-src|src)=["'][^"']+\.(?:jpe?g|png|webp)''',
+              caseSensitive: false)
+          .hasMatch(slice);
+      final int photosEnd = photosAt >= 0
+          ? (framesAt > photosAt && framesAt < sectionEnd(photosAt)
+              ? framesAt
+              : sectionEnd(photosAt))
+          : 0;
+      if (photosAt >= 0 &&
+          hasPic(page.substring(photosAt, photosEnd))) {
+        page = page.substring(photosAt, photosEnd);
+      } else if (framesAt >= 0) {
+        final int endAt =
+            photosAt > framesAt ? photosAt : sectionEnd(framesAt);
+        page = page.substring(framesAt, endAt);
+      } else if (photosAt >= 0) {
+        page = page.substring(photosAt, photosEnd);
       }
       final Map<String, String> best = <String, String>{};
       final Map<String, int> bestW = <String, int>{};
@@ -34767,6 +36257,35 @@ List<String> _sgPicsOf(String html, String base,
       }
       out.addAll(order.map((String stem) => best[stem]!));
       return out.take(max).toList();
+    case 'jd':
+      // JavDatabase (site-verified 2027-01-01, AJVR-225):
+      // full cover /covers/full/xx/<id>pl.webp first, then
+      // image-gallery-section data-image-src full-size
+      // screenshots only; similar covers/idol thumbs out.
+      {
+        final List<String> jd = <String>[];
+        final Set<String> jdSeen = <String>{};
+        void addJd(String u) {
+          final String f = _sgAbs(u.replaceAll('&amp;', '&'), base);
+          if (f.startsWith('http') && jdSeen.add(f)) jd.add(f);
+        }
+
+        final RegExpMatch? cover = RegExp(
+                r'''https?://(?:www\.)?javdatabase\.com/covers/full/[^"'\s<>]+\.(?:webp|jpe?g|png)''',
+                caseSensitive: false)
+            .firstMatch(html);
+        if (cover != null) addJd(cover.group(0) ?? '');
+        final int at = html.indexOf('image-gallery-section');
+        final String section = at >= 0 ? html.substring(at) : html;
+        for (final RegExpMatch m in RegExp(
+                r'''data-image-src=["']([^"']+\.(?:jpe?g|png|webp))["']''',
+                caseSensitive: false)
+            .allMatches(section)) {
+          addJd(m.group(1) ?? '');
+          if (jd.length >= max) break;
+        }
+        return jd.take(max).toList();
+      }
     case 'pp':
       for (final RegExpMatch m
           in RegExp(r'<li[^>]*thumbwook[^>]*>([\s\S]*?)</li>')
@@ -35015,12 +36534,32 @@ Future<List<StarGallery>> _fetchStarGalleries(
         'EroPuru',
         filterByName: true,
       ),
-      // JapanHDV free photos + frames (Ruposh 2026-12-31).
+      // JapanHDV free photos, frames only if none (2027-01-01).
       // Dedicated fetch: beta-232 had no JapanHDV code at all,
       // and the generic exact-name card filter would drop her
       // model-page cards (video titles rarely carry her name).
       _japanHdvGalleries(names)
           .then((List<StarGallery> g) => emit(g)),
+      // JavDatabase (Ruposh 2027-01-01): her idol page
+      // /idols/<name-slug>/ (pattern from AJVR-225 detail)
+      // lists her movie cards; each opens its own Images
+      // gallery ('jd'). Page must name her (inlineOk proof),
+      // cards seat only with a real cover thumb.
+      source(
+        <String>[
+          for (final String n in names) ...<String>[
+            'https://www.javdatabase.com/idols/${_sgSlug(n)}/',
+            if (n.split(RegExp(r'\s+')).length > 1)
+              'https://www.javdatabase.com/idols/${_sgSlug(n.split(RegExp(r'\s+')).reversed.join(' '))}/',
+          ],
+        ],
+        'https://www.javdatabase.com',
+        RegExp(r'javdatabase\.com/movies/[a-z0-9-]+/?$',
+            caseSensitive: false),
+        'jd',
+        'JavDatabase',
+        inlineOk: true,
+      ),
     ] else ...<Future<void>>[
       source(
         <String>[
@@ -35089,8 +36628,8 @@ Future<List<String>> fetchGalleryPics(StarGallery g) async {
 
 
 /// JapanHDV galleries for one JAV actress: her model page's video
-/// cards become folders; opening one parses the free photos +
-/// video frames ('jh' in _sgPicsOf). A direct model page that
+/// cards become folders; opening one parses the free photos,
+/// or the 12 frames only when none ('jh' in _sgPicsOf). A direct model page that
 /// names her proves the cards are hers even when a card title
 /// does not; search pages still require her exact name on the
 /// card. Member-only content is never touched.

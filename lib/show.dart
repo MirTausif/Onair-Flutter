@@ -2298,11 +2298,28 @@ class _ShowScreenState extends State<ShowScreen> {
         if (_rowEnd.contains(_rowKey(chipName, row))) continue;
         final fresh = _nextRowFresh(chipName, row);
         if (fresh.isEmpty) continue;
+        if (chipName == 'Anime') {
+          // Ruposh 2027-01-01: repeated categories merged into
+          // ONE category. The bottom feed used to cycle the
+          // Anime rows again (Upcoming/Drama/Action... a second
+          // and third time, one block per website pass). Now
+          // continuation cards append into that category's own
+          // single row — cards from every website in one pool,
+          // deduped by _nextRowFresh against everything seated,
+          // no card lost, heading shown exactly once. No
+          // self re-arm: the next page loads on the next
+          // bottom scroll, never a runaway scan loop.
+          final key = _rowKey(chipName, row);
+          _rowItems[key] = [...?_rowItems[key], ...fresh];
+          if (mounted) setState(() {});
+          return;
+        }
         (_moreRows[chipName] ??= []).add((row, fresh));
         if (mounted) setState(() {});
         return;
       }
-      if (rows.any((r) => !_rowEnd.contains(_rowKey(chipName, r)))) {
+      if (chipName != 'Anime' &&
+          rows.any((r) => !_rowEnd.contains(_rowKey(chipName, r)))) {
         _loadMoreMain();
       }
     });
@@ -3964,10 +3981,18 @@ class _ShowScreenState extends State<ShowScreen> {
                 // (each with its horizontal ListView) on every
                 // rebuild, so a row landing / gate tick rebuilt
                 // 20+ rows and scroll frames stuck (video jank).
+                // Anime: one row per normalized category name,
+                // whatever order/alias a website used — a
+                // repeated category can never render twice.
+                final seenCats = <String>{};
                 final List<_ShowRow> visibleRows = <_ShowRow>[
                   for (final row in rows)
-                    if (_rowItems[_rowKey(chip, row)] == null ||
-                        _rowItems[_rowKey(chip, row)]!.isNotEmpty)
+                    if ((_rowItems[_rowKey(chip, row)] == null ||
+                            _rowItems[_rowKey(chip, row)]!.isNotEmpty) &&
+                        (chip != 'Anime' ||
+                            seenCats.add(row.name
+                                .toLowerCase()
+                                .replaceAll(RegExp(r'[^a-z0-9]'), ''))))
                       row,
                 ];
                 Widget rowWidget(_ShowRow row) {
@@ -4046,8 +4071,14 @@ class _ShowScreenState extends State<ShowScreen> {
                 // still empty) arms the next page, so a short
                 // chip page (Trending: 4 rows) fills and keeps
                 // loading instead of ending at the first bottom.
-                final more =
-                    _moreRows[chip] ?? const <(_ShowRow, List<ShowItem>)>[];
+                // Anime: never render bottom-feed rows — they
+                // were the repeated categories (Ruposh
+                // 2027-01-01). Continuation cards merge into
+                // the one category row above instead.
+                final more = chip == 'Anime'
+                    ? const <(_ShowRow, List<ShowItem>)>[]
+                    : _moreRows[chip] ??
+                        const <(_ShowRow, List<ShowItem>)>[];
                 Widget moreWidget(int index) {
                   final (row, items) = more[index];
                   return Column(
@@ -4074,7 +4105,13 @@ class _ShowScreenState extends State<ShowScreen> {
                     // empty leaves the list and must not hand its
                     // horizontal scroll state to the next row.
                     itemBuilder: (_, i) {
-                      if (i >= visibleRows.length + more.length - 1) {
+                      // Anime excluded: its list never grows
+                      // (continuation merges into the category
+                      // row), so this re-arm would loop every
+                      // frame and drain the whole catalogue.
+                      // Anime pages on bottom scroll only.
+                      if (chip != 'Anime' &&
+                          i >= visibleRows.length + more.length - 1) {
                         WidgetsBinding.instance.addPostFrameCallback(
                             (_) => _loadMoreMain());
                       }

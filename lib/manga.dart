@@ -49,7 +49,7 @@ import 'dart:ui' as ui
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
     show Clipboard, ClipboardData, SystemChrome, SystemUiMode,
-        SystemUiOverlay;
+        SystemUiOverlay, SystemUiOverlayStyle;
 
 import 'adult.dart' show AdultGate;
 import 'adult_fetch.dart';
@@ -8238,6 +8238,14 @@ class _MangaReaderState extends State<MangaReaderScreen>
       if (pi >= 0 && (pi - _page).abs() <= 1) _loadTick.value++;
     });
     _armChromeTimer();
+    // Full screen from entry (Ruposh 2027-01-01): page draws
+    // edge-to-edge under transparent system bars, so no black
+    // strip sits above/below the page even before the first
+    // tap hides the chrome. Tap-hide still goes immersiveSticky
+    // (swipe from edge reveals bars briefly); dispose restores
+    // the app's normal bars.
+    _readerBarsStyle();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     // Page bytes landing swap skeleton slots for pages; only
     // this chapter's keys rebuild the reader.
     _readySub = mangaPrefetcher.pageReady.listen(
@@ -8786,6 +8794,23 @@ class _MangaReaderState extends State<MangaReaderScreen>
   late final AnimationController _zoomAnim;
   void Function(double)? _animStep;
 
+  /// Transparent system bars over the page (light icons: the
+  /// reader background is black). Applied on entry and on
+  /// every chrome show/hide so a swipe-revealed bar never
+  /// paints a black strip over the page.
+  static const SystemUiOverlayStyle _barsStyle =
+      SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    systemNavigationBarColor: Colors.transparent,
+    statusBarIconBrightness: Brightness.light,
+    systemNavigationBarIconBrightness: Brightness.light,
+    systemNavigationBarContrastEnforced: false,
+  );
+
+  void _readerBarsStyle() {
+    SystemChrome.setSystemUIOverlayStyle(_barsStyle);
+  }
+
   void _setChrome(bool visible) {
     if (!mounted) return;
     setState(() => _chromeVisible = visible);
@@ -8799,14 +8824,20 @@ class _MangaReaderState extends State<MangaReaderScreen>
     // so the chrome slides in under them.
     _immersiveTimer?.cancel();
     if (visible) {
-      SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-          overlays: SystemUiOverlay.values);
+      // Edge-to-edge, not manual: manual takes the legacy path
+      // that re-insets the window, which left the black strip
+      // above the page on Ruposh's phone (2027-01-01). Bars
+      // show transparent OVER the page; chrome controls keep
+      // their viewPadding safe-area offsets.
+      _readerBarsStyle();
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
       _armChromeTimer();
     } else {
       _chromeTimer?.cancel();
       _immersiveTimer =
           Timer(const Duration(milliseconds: 340), () {
         if (!mounted || _chromeVisible) return;
+        _readerBarsStyle();
         SystemChrome.setEnabledSystemUIMode(
             SystemUiMode.immersiveSticky);
       });
@@ -10284,7 +10315,14 @@ class _MangaReaderState extends State<MangaReaderScreen>
     final int loadedPct = _pageImages.isEmpty
         ? 0
         : (ready * 100 / _pageImages.length).round();
-    return Scaffold(
+    // AnnotatedRegion (not imperative style alone): the
+    // underlying route's region can overwrite the style
+    // during the push transition and nothing reapplies it
+    // until the first tap. Region wins every frame and
+    // auto-restores the app's bars on pop.
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: _barsStyle,
+      child: Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
         children: <Widget>[
@@ -10329,7 +10367,8 @@ class _MangaReaderState extends State<MangaReaderScreen>
               curve: Curves.easeInOutCubic,
               left: 0,
               right: 0,
-              bottom: _chromeVisible ? 118 : 24,
+              bottom: (_chromeVisible ? 118 : 24) +
+                  mq.viewPadding.bottom,
               child: Container(
                 color: Colors.black87,
                 padding: const EdgeInsets.symmetric(
@@ -10447,7 +10486,9 @@ class _MangaReaderState extends State<MangaReaderScreen>
           Positioned(
             left: 10,
             right: 10,
-            bottom: 12,
+            // Edge-to-edge: keep the pill above the gesture bar
+            // (viewPadding is frozen while immersive toggles).
+            bottom: 12 + mq.viewPadding.bottom,
             child: IgnorePointer(
               ignoring: !_chromeVisible,
               child: AnimatedSlide(
@@ -10562,6 +10603,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
             ),
           ),
         ],
+      ),
       ),
     );
   }

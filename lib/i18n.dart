@@ -89,6 +89,9 @@ const _words = <String, List<String>>{
   'ADULT 18+': ['ADULT 18+', 'ADULT 18+'],
   '{n} min': ['{n} মিনিট', '{n}分'],
   'Copy code': ['Code কপি করুন', 'コードをコピー'],
+  'Add to favorites': ['Favorites-এ যোগ করুন', 'お気に入りに追加'],
+  'No favorites yet. Tap the heart on a JAV card or Add to favorites in its menu.': ['এখনো কোনো favorite নেই। JAV card-এর heart-এ tap করো, বা menu থেকে Add to favorites দাও।', 'お気に入りはまだありません。JAVカードのハートをタップするか、メニューからお気に入りに追加してください。'],
+  'Remove from favorites': ['Favorites থেকে সরান', 'お気に入りから削除'],
   '{code} copied': ['{code} কপি হয়েছে', '{code}をコピーしました'],
   'Tags': ['Tag', 'タグ'],
   'Select tags, then tap Search': ['Tag বেছে Search চাপুন', 'タグを選んで検索をタップ'],
@@ -163,6 +166,7 @@ const _words = <String, List<String>>{
   'About': ['সম্পর্কে', '情報'],
   'I am above 18': ['আমার বয়স ১৮ বছরের বেশি', '18歳以上です'],
   'Recently watched': ['সাম্প্রতিক দেখা', '最近見たもの'],
+  'More': ['আরো', 'その他'],
   'Favorites': ['পছন্দের', 'お気に入り'],
   'My Shows': ['আমার শো', 'マイショー'],
   'Search channels, movies, series…': [
