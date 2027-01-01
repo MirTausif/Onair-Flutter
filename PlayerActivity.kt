@@ -14,14 +14,10 @@ import android.util.Rational
 import kotlin.math.roundToInt
 import android.animation.Animator
 import android.animation.ObjectAnimator
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.LinearGradient
 import android.graphics.Path
 import android.graphics.Rect
-import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.Typeface
@@ -84,18 +80,6 @@ class PlayerActivity : Activity() {
     private var playerListener: Player.Listener? = null
     private var playerView: PlayerView? = null
     private var bar: View? = null
-    // Real liquid-glass backdrop for the main player bars /
-    // centre buttons (Ruposh 2026-12-29: flat grey read).
-    private var glassLayer: GlassBackdropView? = null
-    private var glassFrame: Bitmap? = null
-    private var glassLoopOn = false
-    private val glassTick = object : Runnable {
-        override fun run() {
-            if (!glassLoopOn) return
-            captureGlassFrame()
-            sleeper.postDelayed(this, 120L)
-        }
-    }
     private var locked = false
     private var current = 0
     private var last = -1
@@ -137,6 +121,19 @@ class PlayerActivity : Activity() {
     // playback away 700 ms after the user already acted.
     private var fallbackGen = 0
     private var fallbackTarget = -1 // item the pending fallback seeks to
+    // Indices already tried in the current failure chain.
+    // Fallback wraps to the next UNTRIED index only on a
+    // same-content queue (metas: Source servers of one video,
+    // fullscreen from the last server used to error-box with
+    // earlier working servers untried) or a capped live queue
+    // (maxFallbacks >= 0, sports servers included); a plain
+    // playlist queue (episodes, no metas, no cap) stays
+    // forward-only, so its last item erroring never replays
+    // an earlier episode. A manual switch / retry / a source
+    // reaching READY resets the chain. The failures cap
+    // (maxFallbacks for live) still bounds total tries, and
+    // shorts keep their old wrap-to-first behaviour exactly.
+    private val fallbackTried = mutableSetOf<Int>()
     private var wasReady = false
     // Stall watchdog + fallback budget (set in onCreate):
     // queueSize/hasMetas/maxFallbacks mirror the local queue so
@@ -207,6 +204,38 @@ class PlayerActivity : Activity() {
      * VOD), or re-prepare a single/live stream up to 3 times,
      * then the honest error box. Layout untouched.
      */
+    /**
+     * Next fallback index after [failedAt] in a queue of
+     * [size]: forward first, then wrap to untried earlier
+     * indices — but wrapping is only for same-content queues
+     * (hasMetasQueue: servers of one video) and capped live
+     * queues (maxFallbacks >= 0; sports passes both, so its
+     * servers still wrap). A plain playlist queue (episodes:
+     * no metas, no cap) is forward-only as before, so the
+     * last item erroring shows the error box instead of
+     * replaying an earlier item. -1 when no untried index is
+     * reachable in this chain. Shorts unchanged: next,
+     * wrapping last -> first.
+     */
+    private fun nextFallback(failedAt: Int, size: Int): Int {
+        if (size <= 1) return -1
+        if (shortsMode) {
+            return if (failedAt + 1 < size) failedAt + 1 else 0
+        }
+        fallbackTried.add(failedAt)
+        if (hasMetasQueue || maxFallbacks >= 0) {
+            for (k in 1 until size) {
+                val cand = (failedAt + k) % size
+                if (cand !in fallbackTried) return cand
+            }
+        } else {
+            for (cand in failedAt + 1 until size) {
+                if (cand !in fallbackTried) return cand
+            }
+        }
+        return -1
+    }
+
     private fun stallWatchdog() {
         val p = player ?: return
         if (p.playbackState != Player.STATE_BUFFERING ||
@@ -226,20 +255,17 @@ class PlayerActivity : Activity() {
         val failedAt = p.currentMediaItemIndex
         val cap = if (maxFallbacks >= 0) maxFallbacks
             else (queueSize - 1).coerceAtLeast(0)
-        val next = when {
-            failedAt + 1 < queueSize -> failedAt + 1
-            shortsMode && queueSize > 1 -> 0
-            else -> -1
-        }
+        val next = nextFallback(failedAt, queueSize)
         if (next >= 0 && failures < cap) {
             failures++
             totalFailures++
             lastError = "stall-timeout"
             fallbackTarget = next
+            fallbackTried.add(next)
             fallbackGen++
             val pos = if (hasMetasQueue && !p.isCurrentMediaItemLive)
                 p.currentPosition.coerceAtLeast(0L) else 0L
-            toast("এই source চলল না, পরেরটা দেখছি ($failures/$cap)")
+            // Silent auto-next: no toast, no counts.
             p.seekTo(next, pos)
             p.prepare()
             p.play()
@@ -249,7 +275,7 @@ class PlayerActivity : Activity() {
             p.play()
         } else {
             errorText?.text =
-                "Stream সময়মতো সাড়া দেয়নি।\nstall-timeout"
+                uiText("The stream did not respond in time.", "Stream সময়মতো সাড়া দেয়নি।", "ストリームが時間内に応答しませんでした。")
             errorBox?.visibility = View.VISIBLE
         }
     }
@@ -259,6 +285,15 @@ class PlayerActivity : Activity() {
     // Int/Long): one bad key crashed onCreate/onStop/remember.
     private fun prefStr(p: android.content.SharedPreferences, k: String): String? =
         try { p.getString(k, null) } catch (e: Exception) { try { p.all[k]?.toString() } catch (_: Exception) { null } }
+
+    // App UI language ('lang' pref written by Dart settings):
+    // English UI = English, Bangla = Bangla, Japanese = Japanese.
+    private fun uiText(en: String, bn: String, ja: String): String =
+        when (prefStr(getSharedPreferences("onair", Context.MODE_PRIVATE), "lang")) {
+            "bn" -> bn
+            "ja" -> ja
+            else -> en
+        }
 
     // Landing/embed HTML (Vidara/LuluVid/FileMoon /e/… and the other
     // known embed hosts, /e|embed|player/ pages, .html/.php pages)
@@ -377,6 +412,31 @@ class PlayerActivity : Activity() {
         val names = keptIndices.map { (rawNames.getOrNull(it) ?: "").take(300) }
         val rawSubs = intent.getStringArrayListExtra("subs") ?: arrayListOf<String>()
         val chInfo = keptIndices.map { rawSubs.getOrNull(it) ?: "" }
+        // External subtitle tracks per queue item (GetAV, Ruposh
+        // 2027-01-02): bridge `subs` carries label<TAB>url lines,
+        // chosen/auto track first (English first, Bangla
+        // switchable); a legacy bare URL is one track. Anything
+        // else stays channel display info, unchanged. Before
+        // this, a track URL was only DISPLAYED as the sub-line
+        // and never loaded in the main player.
+        val extSubs: List<List<Pair<String, String>>> = chInfo.map { entry ->
+            val seen = mutableSetOf<String>()
+            entry.lines().mapNotNull { line ->
+                val t = line.trim()
+                val tab = t.indexOf('\t')
+                val label = if (tab > 0) t.substring(0, tab).trim().take(40)
+                    else "Subtitle"
+                val url = if (tab > 0) t.substring(tab + 1).trim() else t
+                if ((url.startsWith("https://") || url.startsWith("http://")) &&
+                    url.length <= 8192 && seen.add(label.lowercase()))
+                    label to url else null
+            }.take(4)
+        }
+        val displayInfo = chInfo.mapIndexed { i, entry ->
+            if (extSubs[i].isNotEmpty())
+                extSubs[i].joinToString(" + ") { it.first } + " Sub"
+            else entry
+        }
         val settings = getSharedPreferences("onair", Context.MODE_PRIVATE)
         queueKey = try {
             java.security.MessageDigest.getInstance("SHA-256")
@@ -469,6 +529,8 @@ class PlayerActivity : Activity() {
         queueSize = urls.size
         hasMetasQueue = hasMetas
         maxFallbacks = intent.getIntExtra("maxFallbacks", -1)
+        fallbackTried.clear()
+        fallbackTried.add(startIndex)
         // Series episode context from the mini player.
         val epSeason = intent.getIntExtra("epSeason", 0)
         val epEpisode = intent.getIntExtra("epEpisode", 0)
@@ -670,9 +732,10 @@ class PlayerActivity : Activity() {
         }
         ratio = floatArrayOf(0f, 0f, 0f, 1f, 4f / 3, 16f / 9, 21f / 9).getOrElse(start) { 0f }
         // ===== Onair 2.0 player layout (same as the old app) =====
-        // Top glass bar (title | info; no back arrow — phone
-        // navigation, Ruposh 2026-12-29), centre prev/play/next,
-        // bottom glass panel: seek row + expandable icon row.
+        // Plain old-style bars/buttons (liquid glass removed from
+        // the main player only, Ruposh 2026-12-30: it lagged).
+        // Back icon top-left in this player only; centre
+        // prev/play/next; bottom panel: seek row + icon row.
         val night = View(this).apply {
             setBackgroundColor(Color.argb(140, 0, 0, 0))
             visibility = View.GONE
@@ -683,6 +746,77 @@ class PlayerActivity : Activity() {
         if (!shorts && start == 7) view.postDelayed({ cutBorders() }, 600)
         var enhLevel = 0
         var subSel = 0
+        // Main-player external subtitle auto-load (GetAV): fetch
+        // the item's chosen track exactly as the player fetches
+        // the stream (UA + item Referer + WebView jar cookie),
+        // then hand the cue TEXT to ExternalSubs. Explicit CC
+        // Off in this player is respected across source switches
+        // until a track is picked again; a stale fetch for a
+        // previous item never lands over the current one.
+        var extSubOff = false
+        var extSubGen = 0
+        fun loadExtSub(index: Int, pick: Int = 0) {
+            // CC tick honesty (dummy V3 BUG-8, R4): tick starts
+            // at Off for every item/pick and moves to the track
+            // row only after its fetch AND cue parse succeed;
+            // a no-track item never inherits the previous
+            // item's tick on the JAV/Translate row. Old cues
+            // clear up front too, so a pick whose fetch/parse
+            // fails never leaves the previous track rendering
+            // under an Off tick.
+            subSel = 0
+            subs.clear()
+            // Invalidate any in-flight fetch even on the
+            // no-track return paths below.
+            val gen = ++extSubGen
+            val tracks = extSubs.getOrNull(index) ?: return
+            val track = tracks.getOrNull(pick) ?: return
+            kotlin.concurrent.thread {
+                try {
+                    val conn = java.net.URL(track.second)
+                        .openConnection() as java.net.HttpURLConnection
+                    conn.connectTimeout = 10000
+                    conn.readTimeout = 15000
+                    conn.setRequestProperty("User-Agent", agent)
+                    ScopedHttpDataSourceFactory.cleanReferer(
+                        referers.getOrNull(index))
+                        ?.let { conn.setRequestProperty("Referer", it) }
+                    try {
+                        android.webkit.CookieManager.getInstance()
+                            .getCookie(track.second)
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { conn.setRequestProperty("Cookie", it) }
+                    } catch (e: Exception) { }
+                    val body = try {
+                        if (conn.responseCode !in 200..299) ""
+                        else conn.inputStream.use { input ->
+                            val out = java.io.ByteArrayOutputStream()
+                            val buf = ByteArray(16384)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                if (out.size() > 2_000_000) break
+                            }
+                            out.toString("UTF-8")
+                        }
+                    } finally { conn.disconnect() }
+                    if (body.contains("-->")) {
+                        runOnUiThread {
+                            if (gen == extSubGen && !extSubOff &&
+                                !isFinishing && !isDestroyed &&
+                                p.currentMediaItemIndex == index &&
+                                subs.load(body, quiet = true)) {
+                                subSel = 1 + pick
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    // Track fetch failed: honest Off, playback
+                    // untouched, CC menu can retry the pick.
+                }
+            }
+        }
         var sleepMin = 0
         var mirrored = false
         // Old watch-page menus over the cross-source queue:
@@ -728,12 +862,52 @@ class PlayerActivity : Activity() {
         }
         fun switchVariant(idx: Int) {
             if (idx !in urls.indices) return
-            if (idx == p.currentMediaItemIndex) return
+            // Error / IDLE: a bare seekTo never re-prepares, so
+            // the pick used to stick black behind the error
+            // box. Picking a source from that state is a play
+            // intent: cancel any pending fallback, hide the
+            // box, prepare + play. A healthy pick keeps the
+            // user's intent instead (paused stays paused).
+            val needsPrepare =
+                p.playbackState == Player.STATE_IDLE ||
+                    p.playerError != null
+            if (idx == p.currentMediaItemIndex) {
+                if (!needsPrepare) return
+                // Re-picking the dead source itself = retry it.
+                fallbackGen++
+                failures = 0
+                stallRetries = 0
+                stallTicks = 0
+                fallbackTried.clear()
+                fallbackTried.add(idx)
+                errorBox?.visibility = View.GONE
+                p.prepare()
+                p.playWhenReady = true
+                showUi()
+                return
+            }
+            // Manual Source/Audio/Quality pick: fresh failure
+            // chain from the picked item, even if it happens
+            // to be the pending fallback's target; the
+            // generation bump cancels that pending fallback
+            // so it cannot yank playback 700 ms later.
+            fallbackGen++
+            failures = 0
+            fallbackTried.clear()
+            fallbackTried.add(idx)
+            errorBox?.visibility = View.GONE
             val pos = if (p.isCurrentMediaItemLive) C.TIME_UNSET
                 else p.currentPosition.coerceAtLeast(0L)
             val wasPlaying = p.playWhenReady
             p.seekTo(idx, pos)
-            p.playWhenReady = wasPlaying
+            if (needsPrepare) {
+                stallRetries = 0
+                stallTicks = 0
+                p.prepare()
+                p.playWhenReady = true
+            } else {
+                p.playWhenReady = wasPlaying
+            }
             showUi()
         }
         fun variantMenu(kind: String) {
@@ -838,22 +1012,35 @@ class PlayerActivity : Activity() {
             // device. JAV code row + any-language translate are
             // Ruposh's 2026-12-25 additions, kept in old places.
             val rows = mutableListOf("Off")
+            // Proven external tracks for THIS item (English /
+            // Bangla) right under Off, like the mini CC menu.
+            val extTracks = extSubs.getOrNull(p.currentMediaItemIndex)
+                ?: emptyList()
+            rows.addAll(extTracks.map { it.first })
             if (jav != null) rows.add("JAV subtitle · $jav")
             rows.addAll(listOf("Translate to Bangla", "Translate to Japanese",
                 "Translate subtitle…", "Search subtitles",
                 "Load from device…", "Tracks in this stream",
                 "Shift 0.5s earlier", "Shift 0.5s later"))
-            val off = if (jav != null) 1 else 0
+            val off = extTracks.size + if (jav != null) 1 else 0
             choose("Subtitles", rows, subSel, leftAlign = true,
                 note = "Supports .srt and .vtt text subtitles.") {
                 when {
                     it == 0 -> {
                         subSel = 0
+                        extSubOff = true
+                        extSubGen++
                         subs.clear()
                         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
                             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
                     }
-                    jav != null && it == 1 -> { subSel = 1; searchSubs(jav) }
+                    it in 1..extTracks.size -> {
+                        extSubOff = false
+                        loadExtSub(p.currentMediaItemIndex, it - 1)
+                    }
+                    jav != null && it == extTracks.size + 1 -> {
+                        subSel = it; searchSubs(jav)
+                    }
                     it == 1 + off -> { subSel = 1 + off; subs.translate("bn", "Bangla") }
                     it == 2 + off -> { subSel = 2 + off; subs.translate("ja", "Japanese") }
                     it == 3 + off -> { subSel = 3 + off; pickTranslateLanguage() }
@@ -965,11 +1152,11 @@ class PlayerActivity : Activity() {
         }
         actions["info"] = { info() }
 
-        /** Glass icon button; every press re-shows the UI first. */
+        /** Plain old-style icon button; every press re-shows UI. */
         fun ib(iconKey: String, label: String, key: String = iconKey): ImageView =
             glassIcon(iconKey, 32, 17, label) { showUi(); actions[key]?.invoke() }
 
-        // ---- Top glass bar ----
+        // ---- Top bar (back icon top-left, main player only) ----
         val srcTop = TextView(this).apply {
             text = "Source"
             textSize = 12f
@@ -989,7 +1176,7 @@ class PlayerActivity : Activity() {
             setShadowLayer(6f, 0f, 1f, Color.BLACK)
         }
         fun refreshSrc() {
-            val line = chInfo.getOrNull(p.currentMediaItemIndex) ?: ""
+            val line = displayInfo.getOrNull(p.currentMediaItemIndex) ?: ""
             subLine.text = line
             subLine.visibility = if (line.isEmpty()) View.GONE else View.VISIBLE
             srcTop.visibility =
@@ -1021,8 +1208,10 @@ class PlayerActivity : Activity() {
                 addView(name)
                 addView(subLine)
             }
+            addView(glassIcon("back", 40, 22, "Back") { handleBack() },
+                LinearLayout.LayoutParams(dp(40), dp(40)))
             addView(titles, LinearLayout.LayoutParams(0, -2, 1f).apply {
-                setMargins(dp(10), 0, dp(10), 0)
+                setMargins(dp(6), 0, dp(10), 0)
             })
             addView(srcTop, LinearLayout.LayoutParams(-2, dp(32)).apply {
                 setMargins(0, 0, dp(6), 0)
@@ -1092,9 +1281,10 @@ class PlayerActivity : Activity() {
         }
         centreCluster = centre
 
-        // ---- Bottom glass panel ----
+        // ---- Bottom panel ----
         val times = TextView(this).apply {
-            setTextColor(Color.argb(190, 255, 255, 255))
+            setTextColor(Color.WHITE)
+            setShadowLayer(6f, 0f, 1f, Color.BLACK)
             textSize = 12.5f
             text = "0:00"
         }
@@ -1248,31 +1438,12 @@ class PlayerActivity : Activity() {
                 v.setPadding(dp(10) + l, dp(10), dp(10) + r, dp(10))
                 ins
             }
-            // Backdrop glass layer UNDER every control: draws
-            // the captured video frame, blurred + magnified,
-            // inside each bar/button shape (see GlassBackdropView).
-            val glass = GlassBackdropView(this@PlayerActivity)
-            glassLayer = glass
-            addView(glass, FrameLayout.LayoutParams(-1, -1))
-            head.background = null
-            bottom.background = null
-            glass.panels = listOf(
-                GlassPanel(head, 21f, false),
-                GlassPanel(bottom, 19f, false),
-                GlassPanel(prevButton, 0f, true),
-                GlassPanel(playButton, 0f, true),
-                GlassPanel(nextButton, 0f, true),
-            )
-            listOf(prevButton, playButton, nextButton).forEach {
-                it?.background = null
-            }
             addView(head, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
             // Dead centre like the old frames.
             addView(centre, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
             addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         }
         bar = top
-        startGlassLoop() // UI starts visible
         // While locked this layer takes every touch; only Unlock works.
         val shield = FrameLayout(this).apply {
             isClickable = true
@@ -1324,16 +1495,20 @@ class PlayerActivity : Activity() {
             setPadding(dp(20), dp(16), dp(20), dp(16))
             addView(message)
             addView(LinearLayout(this@PlayerActivity).apply {
-                addView(glass("Try again") {
+                addView(glass(uiText("Try again", "আবার চেষ্টা করুন", "再試行")) {
                     fallbackGen++; failures = 0; stallRetries = 0; stallTicks = 0
+                    fallbackTried.clear()
+                    fallbackTried.add(p.currentMediaItemIndex)
                     errorBox?.visibility = View.GONE; p.prepare(); p.play(); showUi()
                 })
-                addView(glass("Next channel") {
+                addView(glass(uiText("Next channel", "পরের channel", "次のチャンネル")) {
                     fallbackGen++; failures = 0; stallRetries = 0; stallTicks = 0
+                    fallbackTried.clear()
+                    fallbackTried.add(p.currentMediaItemIndex)
                     errorBox?.visibility = View.GONE
                     if (p.hasNextMediaItem()) {
                         p.seekToNextMediaItem(); p.prepare(); p.play()
-                    } else toast("আর কোনো source নেই")
+                    } else toast(uiText("No more sources", "আর কোনো source নেই", "これ以上のソースはありません"))
                 })
             })
         }
@@ -1484,7 +1659,12 @@ class PlayerActivity : Activity() {
                 refreshOverlay()
                 if (playbackState == Player.STATE_READY) {
                     wasReady = true
+                    // A source that reached READY ends the
+                    // failure chain (mirrors failures = 0): a
+                    // later failure starts fresh from here.
                     failures = 0
+                    fallbackTried.clear()
+                    fallbackTried.add(p.currentMediaItemIndex)
                     errorBox?.visibility = View.GONE
                     // Real duration from the player controller (46):
                     // the default controller seekbar already shows
@@ -1538,12 +1718,12 @@ class PlayerActivity : Activity() {
                 refreshOverlay()
                 val http = (error.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode
                 val why = when {
-                    http != null -> "Server সাড়া দিয়েছে HTTP $http। লিংকটি বন্ধ বা অনুমতি নেই।"
-                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> "Stream server-এ পৌঁছানো যাচ্ছে না। Internet দেখুন।"
-                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "Stream সময়মতো সাড়া দেয়নি।"
-                    error.errorCode / 1000 == 3 -> "এই source-এর file চালানো গেল না।"
-                    error.errorCode / 1000 == 4 -> "এই ফোন stream-টি decode করতে পারছে না।"
-                    else -> "Stream চালানো গেল না।"
+                    http != null -> uiText("This server is not giving video right now.", "এই সার্ভারটা এখন ভিডিও দিচ্ছে না।", "このサーバーは現在動画を配信していません。")
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> uiText("Could not reach the stream server. Check your internet.", "Stream server-এ পৌঁছানো যাচ্ছে না। Internet দেখুন।", "ストリームサーバーに接続できません。インターネットを確認してください。")
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> uiText("The stream did not respond in time.", "Stream সময়মতো সাড়া দেয়নি।", "ストリームが時間内に応答しませんでした。")
+                    error.errorCode / 1000 == 3 -> uiText("This source file could not be played.", "এই source-এর file চালানো গেল না।", "このソースのファイルは再生できませんでした。")
+                    error.errorCode / 1000 == 4 -> uiText("This phone cannot decode this stream.", "এই ফোন stream-টি decode করতে পারছে না।", "この端末ではこのストリームをデコードできません。")
+                    else -> uiText("The stream could not be played.", "Stream চালানো গেল না।", "ストリームを再生できませんでした。")
                 }
                 // Fallback: silently try the next source, capped so a dead
                 // list cannot loop forever. Only then show the error box.
@@ -1551,8 +1731,8 @@ class PlayerActivity : Activity() {
                 // shape, ERROR_CODE_PARSING_*) is never the user's
                 // problem while another source exists: auto-next at
                 // once, no toast, no error dialog, and no 6-failure cap
-                // stranding a good source later in the queue (the queue
-                // end still bounds it; Shorts wrap keeps the cap).
+                // stranding a good source later in the queue (the
+                // tried-set + cap below bound the chain).
                 // JAVair offset was for the failed first item only:
                 // without this, READY of the auto-next video could
                 // seek it to near its end (46 seek leak).
@@ -1572,23 +1752,22 @@ class PlayerActivity : Activity() {
                 // walk into neighbouring channels.
                 val cap = if (maxFallbacks >= 0) maxFallbacks
                     else (urls.size - 1).coerceAtLeast(0)
-                // Shorts loops the queue (REPEAT_MODE_ALL): a failure
-                // on the last reel wraps to the first instead of
-                // sticking on the error box; the failures cap still
-                // stops a dead queue looping forever.
-                val next = when {
-                    failedAt + 1 < urls.size -> failedAt + 1
-                    shortsMode && urls.size > 1 -> 0
-                    else -> -1
-                }
+                // Next untried index, wrapping past the end
+                // only on metas/capped-live queues (fullscreen
+                // from the last server must still try earlier
+                // working ones; a plain episode playlist stays
+                // forward-only); shorts keep their old
+                // wrap-to-first. The failures cap — small
+                // maxFallbacks on live queues — still bounds
+                // the total tries in this chain.
+                val next = nextFallback(failedAt, urls.size)
                 val parseError = error.errorCode / 1000 == 3
                 if (next >= 0 && failures < cap) {
                     failures++
                     fallbackTarget = next
+                    fallbackTried.add(next)
                     val gen = ++fallbackGen
-                    if (!parseError) {
-                        toast("এই source চলল না, পরেরটা দেখছি ($failures/$cap)")
-                    }
+                    // Silent auto-next: no toast, no counts.
                     sleeper.postDelayed({
                         // Skip if the user already acted (moved away,
                         // moved back, tapped Try again/Next): the
@@ -1605,7 +1784,9 @@ class PlayerActivity : Activity() {
                     }, if (parseError) 150L else 700L)
                     return
                 }
-                errorText?.text = "$why\n${error.errorCodeName}"
+                // Plain Bangla only in the box (Ruposh
+                // 2027-01-01): no raw ERROR_CODE line.
+                errorText?.text = why
                 errorBox?.visibility = View.VISIBLE
             }
 
@@ -1620,7 +1801,13 @@ class PlayerActivity : Activity() {
                 // auto-next at all.
                 val wasFallback =
                     p.currentMediaItemIndex == fallbackTarget
-                if (!wasFallback) failures = 0
+                if (!wasFallback) {
+                    // Manual switch / natural advance: fresh
+                    // chain from the item the user landed on.
+                    failures = 0
+                    fallbackTried.clear()
+                    fallbackTried.add(p.currentMediaItemIndex)
+                }
                 fallbackTarget = -1
                 // Any real transition ends the first-item JAVair
                 // offset's life (see onPlayerError).
@@ -1658,6 +1845,9 @@ class PlayerActivity : Activity() {
                     .clearOverrides()
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                     .build()
+                // This item's proven track auto-loads (English
+                // first) unless the user picked CC Off here.
+                if (!extSubOff) loadExtSub(now)
             }
         }
         playerListener = listener
@@ -1737,6 +1927,10 @@ class PlayerActivity : Activity() {
             p.prepare()
             p.playWhenReady = true
         }
+        // Chosen/auto external track (English first) loads with
+        // the first item, shared handoff included: mini cues are
+        // a Dart overlay and do not carry into this player.
+        loadExtSub(startIndex)
         registerPipReceiver()
         refreshPipParams()
 
@@ -1793,209 +1987,29 @@ class PlayerActivity : Activity() {
         return IconDrawable(parts, dp(sizeDp), tint)
     }
 
-    private class GlassPanel(val view: View?, val radiusDp: Float,
-                             val oval: Boolean)
-
-    private fun startGlassLoop() {
-        if (glassLoopOn || glassLayer == null) return
-        glassLoopOn = true
-        sleeper.post(glassTick)
-    }
-
-    private fun stopGlassLoop() {
-        glassLoopOn = false
-        sleeper.removeCallbacks(glassTick)
-    }
-
-    /**
-     * Capture a small copy of the video frame for the glass
-     * backdrop. TextureView.getBitmap at 384px wide, ~8x/s,
-     * only while the UI is up: the upscale in onDraw is the
-     * blur, so no per-frame shader or full-size copy. Any
-     * failure (non-texture surface, secure content) leaves
-     * the last frame / gradient fallback — never a crash,
-     * never a blank bar.
-     */
-    private fun captureGlassFrame() {
-        val layer = glassLayer ?: return
-        if (!uiVisible || locked || layer.width == 0) return
-        val tex = playerView?.videoSurfaceView as? TextureView ?: return
-        if (tex.width == 0 || tex.height == 0) return
-        try {
-            val w = 384
-            val h = (w * tex.height / tex.width).coerceIn(64, 384)
-            val old = glassFrame
-            val bmp = if (old != null && old.width == w && old.height == h)
-                tex.getBitmap(old) else tex.getBitmap(w, h)
-            if (bmp != null) {
-                glassFrame = bmp
-                val tl = IntArray(2); tex.getLocationInWindow(tl)
-                val ll = IntArray(2); layer.getLocationInWindow(ll)
-                layer.frame = bmp
-                layer.frameRect.set(
-                    (tl[0] - ll[0]).toFloat(), (tl[1] - ll[1]).toFloat(),
-                    (tl[0] - ll[0] + tex.width).toFloat(),
-                    (tl[1] - ll[1] + tex.height).toFloat())
-                layer.invalidate()
-            }
-        } catch (_: Throwable) { /* keep last frame */ }
-    }
-
-    /**
-     * Real liquid glass for the main player: one layer under
-     * the controls drawing, inside each bar/button shape, the
-     * video frame behind that exact position — blurred by
-     * the small capture + upscale, magnified ~4% so the rim
-     * bends the picture like a lens, bright specular rim on
-     * top, warm bounce at the bottom, slight dark foot so
-     * white text stays readable. Honest limit: this is a
-     * captured-frame backdrop at ~8fps while the UI is up,
-     * not a live per-pixel refraction of the surface (that
-     * needs frame capture every frame = lag); motion inside
-     * the glass therefore trails the video slightly.
-     */
-    private inner class GlassBackdropView(ctx: Context) : View(ctx) {
-        var panels: List<GlassPanel> = emptyList()
-        var frame: Bitmap? = null
-        val frameRect = RectF()
-        private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
+    /** Water-glass surface (Ruposh 2026-12-30: black কেন,
+     *  transparent glass করো): light white-blue transparent
+     *  gradient + bright rim, video visible behind. Static
+     *  drawable only — NO blur, NO frame capture (that lagged).
+     *  Slight dark foot keeps white icons/text readable on
+     *  bright frames. Active = white. */
+    private fun glassBg(active: Boolean, oval: Boolean, radiusDp: Int = 22): Drawable =
+        GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            if (active) intArrayOf(
+                Color.argb(245, 255, 255, 255),
+                Color.argb(245, 255, 255, 255))
+            else intArrayOf(
+                Color.argb(72, 255, 255, 255),
+                Color.argb(38, 190, 220, 255),
+                Color.argb(66, 12, 20, 32))
+        ).apply {
+            if (oval) shape = GradientDrawable.OVAL
+            else cornerRadius = dp(radiusDp).toFloat()
+            setStroke(dp(1), Color.argb(if (active) 235 else 165, 255, 255, 255))
         }
-        private val path = Path()
-        private val rect = RectF()
-        private val src = Rect()
-        private val loc = IntArray(2)
-        private val myLoc = IntArray(2)
 
-        init { isClickable = false; isFocusable = false }
-
-        override fun onDraw(canvas: Canvas) {
-            getLocationInWindow(myLoc)
-            for (panel in panels) {
-                val v = panel.view ?: continue
-                if (v.visibility != View.VISIBLE || v.width == 0) continue
-                v.getLocationInWindow(loc)
-                rect.set((loc[0] - myLoc[0]).toFloat(),
-                    (loc[1] - myLoc[1]).toFloat(),
-                    (loc[0] - myLoc[0] + v.width).toFloat(),
-                    (loc[1] - myLoc[1] + v.height).toFloat())
-                val alpha = (255 * v.alpha).toInt().coerceIn(0, 255)
-                path.reset()
-                if (panel.oval) path.addOval(rect, Path.Direction.CW)
-                else path.addRoundRect(rect, dp(panel.radiusDp.toInt()).toFloat(),
-                    dp(panel.radiusDp.toInt()).toFloat(), Path.Direction.CW)
-                canvas.save()
-                canvas.clipPath(path)
-                val bmp = frame
-                if (bmp != null && frameRect.width() > 0f) {
-                    // Panel region of the frame, straight (no flip):
-                    // the glass shows its own position's picture.
-                    val sx = bmp.width / frameRect.width()
-                    val sy = bmp.height / frameRect.height()
-                    src.set(((rect.left - frameRect.left) * sx).toInt()
-                            .coerceIn(0, bmp.width - 1),
-                        ((rect.top - frameRect.top) * sy).toInt()
-                            .coerceIn(0, bmp.height - 1),
-                        ((rect.right - frameRect.left) * sx).toInt()
-                            .coerceIn(1, bmp.width),
-                        ((rect.bottom - frameRect.top) * sy).toInt()
-                            .coerceIn(1, bmp.height))
-                    // Lens: draw slightly magnified about the centre
-                    // so edges bend outward like real glass.
-                    val growX = rect.width() * 0.04f
-                    val growY = rect.height() * 0.10f
-                    val dst = RectF(rect.left - growX, rect.top - growY,
-                        rect.right + growX, rect.bottom + growY)
-                    bmpPaint.alpha = alpha
-                    bmpPaint.colorFilter = ColorMatrixColorFilter(
-                        ColorMatrix().apply { setSaturation(1.18f) })
-                    canvas.drawBitmap(bmp, src, dst, bmpPaint)
-                    bmpPaint.colorFilter = null
-                } else {
-                    fillPaint.color = Color.argb(alpha * 90 / 255, 30, 30, 38)
-                    canvas.drawPath(path, fillPaint)
-                }
-                // Tint: light pooled at the top, dark foot for text.
-                fillPaint.shader = LinearGradient(0f, rect.top, 0f, rect.bottom,
-                    intArrayOf(Color.argb(alpha * 16 / 255, 255, 255, 255),
-                        Color.argb(alpha * 4 / 255, 255, 255, 255),
-                        Color.argb(alpha * 66 / 255, 0, 0, 0)),
-                    floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
-                canvas.drawRect(rect, fillPaint)
-                fillPaint.shader = null
-                canvas.restore()
-                // Rim: bright specular top edge, faint warm bounce
-                // bottom, thin outer stroke all round.
-                rimPaint.strokeWidth = dp(1).toFloat()
-                rimPaint.color = Color.argb(alpha * 110 / 255, 255, 255, 255)
-                canvas.drawPath(path, rimPaint)
-                canvas.save()
-                canvas.clipRect(rect.left, rect.top, rect.right,
-                    rect.top + rect.height() * 0.55f)
-                rimPaint.strokeWidth = dp(2).toFloat() * 0.75f
-                rimPaint.color = Color.argb(alpha * 105 / 255, 255, 255, 255)
-                canvas.drawPath(path, rimPaint)
-                canvas.restore()
-                canvas.save()
-                canvas.clipRect(rect.left, rect.bottom - rect.height() * 0.35f,
-                    rect.right, rect.bottom)
-                rimPaint.color = Color.argb(alpha * 70 / 255, 255, 220, 195)
-                canvas.drawPath(path, rimPaint)
-                canvas.restore()
-            }
-        }
-    }
-
-    /**
-     * Liquid-glass look for every player surface (top bar, seek
-     * bar, button circles, popups): translucent body, bright
-     * specular rim light from the top-left, faint warm bounce
-     * at the bottom-right — the same read as the Flutter
-     * LiquidGlass shader on the nav. Honest limit: a native
-     * view over the video surface cannot refract/blur the
-     * backdrop without capturing frames (per-frame cost, lag),
-     * so bars/buttons are a layered-gradient approximation;
-     * popup dialogs DO get real backdrop blur via the window
-     * blur radius in side(). Static drawables: zero per-frame
-     * cost while video plays. Active = bright white (toggle on).
-     */
-    private fun glassBg(active: Boolean, oval: Boolean, radiusDp: Int = 22): Drawable {
-        fun layer(orientation: GradientDrawable.Orientation, colors: IntArray,
-                  stroke: Int = 0): GradientDrawable =
-            GradientDrawable(orientation, colors).apply {
-                if (oval) shape = GradientDrawable.OVAL
-                else cornerRadius = dp(radiusDp).toFloat()
-                if (stroke != 0) setStroke(dp(1), stroke)
-            }
-        val body = layer(GradientDrawable.Orientation.TL_BR,
-            if (active) intArrayOf(Color.argb(245, 255, 255, 255), Color.argb(228, 212, 212, 220))
-            else intArrayOf(Color.argb(16, 255, 255, 255), Color.argb(3, 255, 255, 255),
-                Color.argb(38, 190, 215, 255)),
-            // fix2: rim stroke quieter — the directional spec
-            // sheet below carries the light, not an even border.
-            Color.argb(if (active) 235 else 80, 255, 255, 255))
-        if (active) return body
-        // Specular sheet: light pooled at the top rim, fading
-        // to nothing by the middle (convex lens read).
-        // Directional: light pooled top-LEFT, fading diagonally
-        // to nothing bottom-right — same read as the Flutter
-        // shader's specular rim (fix2, all glass one way).
-        val spec = layer(GradientDrawable.Orientation.TL_BR,
-            intArrayOf(Color.argb(34, 255, 255, 255), Color.argb(8, 255, 255, 255),
-                Color.argb(0, 255, 255, 255)))
-        // Faint counter-glint along the bottom edge only.
-        val bounce = layer(GradientDrawable.Orientation.BOTTOM_TOP,
-            intArrayOf(Color.argb(22, 255, 255, 255), Color.argb(0, 255, 255, 255)))
-        return LayerDrawable(arrayOf(body, bounce, spec)).apply {
-            setLayerInset(1, dp(1), dp(1), dp(1), dp(1))
-            setLayerInset(2, dp(1), dp(1), dp(1), dp(1))
-        }
-    }
-
-    /** Round glass icon button with a small press-scale (tactile feedback). */
-    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    /** Round plain icon button, old-player style. */
     private fun glassIcon(key: String, sizeDp: Int, iconDp: Int, label: String,
                           action: () -> Unit): ImageView = ImageView(this).apply {
         setImageDrawable(iconDrawable(key, iconDp))
@@ -2006,16 +2020,6 @@ class PlayerActivity : Activity() {
         background = glassBg(false, true)
         setOnClickListener { action() }
         setOnLongClickListener { toast(label); true }
-        setOnTouchListener { v, e ->
-            when (e.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN ->
-                    v.animate().scaleX(0.9f).scaleY(0.9f).setDuration(80).start()
-                android.view.MotionEvent.ACTION_UP,
-                android.view.MotionEvent.ACTION_CANCEL ->
-                    v.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
-            }
-            false
-        }
     }
 
     /** Toggle look: bright white circle + dark icon when on (old frames). */
@@ -2135,13 +2139,11 @@ class PlayerActivity : Activity() {
             b.animate().alpha(1f).setDuration(150).start()
         }
         uiVisible = true
-        startGlassLoop()
         refreshOverlay()
         scheduleHide()
     }
 
     private fun hideUi() {
-        stopGlassLoop()
         sleeper.removeCallbacks(hideUiRunnable)
         moreSetter?.invoke(false)
         uiVisible = false
@@ -2878,26 +2880,17 @@ class PlayerActivity : Activity() {
         sleeper.postDelayed(hideSwipe, 700L)
     }
 
-    /** Popup sheet: liquid-glass layers over the real window
-     *  backdrop blur set in side() (Android 12+). */
-    private fun sheet(): Drawable {
-        fun layer(orientation: GradientDrawable.Orientation, colors: IntArray,
-                  stroke: Int = 0) = GradientDrawable(orientation, colors).apply {
-            cornerRadius = dp(26).toFloat()
-            if (stroke != 0) setStroke(dp(1), stroke)
-        }
-        val body = layer(GradientDrawable.Orientation.TL_BR,
-            intArrayOf(Color.argb(140, 120, 120, 135), Color.argb(140, 22, 20, 28),
-                Color.argb(140, 18, 18, 24), Color.argb(145, 60, 66, 86)),
-            Color.argb(150, 255, 255, 255))
-        val spec = layer(GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.argb(56, 255, 255, 255), Color.argb(0, 255, 255, 255)))
-        val bounce = layer(GradientDrawable.Orientation.BOTTOM_TOP,
-            intArrayOf(Color.argb(30, 255, 214, 190), Color.argb(0, 255, 214, 190)))
-        return LayerDrawable(arrayOf(body, bounce, spec)).apply {
-            setLayerInset(1, dp(1), dp(1), dp(1), dp(1))
-            setLayerInset(2, dp(1), dp(1), dp(1), dp(1))
-        }
+    /** Popup sheet: transparent water-glass, no blur (static
+     *  gradient only, zero per-frame cost). Darker foot than
+     *  the bars so menu text stays readable over bright video. */
+    private fun sheet(): Drawable = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(
+            Color.argb(150, 70, 90, 115),
+            Color.argb(175, 16, 24, 38))
+    ).apply {
+        cornerRadius = dp(18).toFloat()
+        setStroke(dp(1), Color.argb(150, 255, 255, 255))
     }
 
     private fun label(value: String, size: Float) = TextView(this).apply {
@@ -2907,7 +2900,7 @@ class PlayerActivity : Activity() {
         setPadding(dp(4), dp(3), dp(4), dp(6))
     }
 
-    /** Glass panel on the right side, like the old player. */
+    /** Plain panel on the right side, like the old player. */
     private fun side(title: String, top: Boolean = false,
                      fill: (android.widget.LinearLayout, android.app.Dialog) -> Unit): android.app.Dialog {
         try { panel?.dismiss() } catch (e: Exception) { }
@@ -2951,9 +2944,6 @@ class PlayerActivity : Activity() {
         try { dialog.show() } catch (e: Exception) { return dialog }
         dialog.window?.setLayout(
             minOf(dp(320), resources.displayMetrics.widthPixels - dp(24)), -2)
-        if (Build.VERSION.SDK_INT >= 31) {
-            try { dialog.window?.setBackgroundBlurRadius(50) } catch (e: Exception) { }
-        }
         dialog.window?.decorView?.systemUiVisibility = window.decorView.systemUiVisibility
         dialog.window?.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
         panel = dialog
@@ -3400,9 +3390,6 @@ class PlayerActivity : Activity() {
                 android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
             setLayout(minOf(dp(680), (dm.widthPixels * 0.96f).toInt()),
                 (dm.heightPixels * 0.92f).toInt())
-            if (android.os.Build.VERSION.SDK_INT >= 31) {
-                try { setBackgroundBlurRadius(50) } catch (e: Exception) { }
-            }
         }
         refreshDownload()
         // Old app: opening with a name searches straight away.
@@ -3707,7 +3694,6 @@ class PlayerActivity : Activity() {
     }
 
     override fun onPause() {
-        stopGlassLoop()
         saveRestoreState()
         super.onPause()
     }
@@ -4061,6 +4047,15 @@ internal class ScopedHttpDataSourceFactory(
             }
             if (path.endsWith(".mpd") || path.contains("/dash")) {
                 return androidx.media3.common.MimeTypes.APPLICATION_MPD
+            }
+            // JavLeak/Abyss sora whole-file mp4: extensionless
+            // /sora/<size>/<hash> on *.sssrr.org (ftyp-probed
+            // in Dart before seating, Ruposh 2027-01-02).
+            // Force progressive MP4 instead of relying on
+            // extractor sniffing alone.
+            if (host.endsWith(".sssrr.org") &&
+                path.startsWith("/sora/")) {
+                return androidx.media3.common.MimeTypes.VIDEO_MP4
             }
             return null
         }
@@ -4570,11 +4565,20 @@ internal class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, 
         }
     }
 
-    fun load(source: String) {
-        val time = Regex("(?:(\\d+):)?(\\d\\d):(\\d\\d)[,.](\\d{3})")
-        fun ms(m: MatchResult) = m.groupValues.drop(1)
-            .map { (it.toLongOrNull() ?: 0L).coerceIn(0L, 100_000L) }
-            .let { (h, min, s, part) -> ((h * 60 + min) * 60 + s) * 1000 + part }
+    fun load(source: String, quiet: Boolean = false): Boolean {
+        // MM:SS and 1-2 digit minutes / 1-3 digit fraction
+        // parse here too (R7), matching mini/Dart validation:
+        // a track that seats must not fail main quietly.
+        val time = Regex("(?:(\\d+):)?(\\d{1,2}):(\\d{2})[,.](\\d{1,3})")
+        fun ms(m: MatchResult): Long {
+            val g = m.groupValues
+            fun num(i: Int) =
+                (g.getOrNull(i)?.toLongOrNull() ?: 0L)
+                    .coerceIn(0L, 100_000L)
+            val part = (g.getOrNull(4) ?: "").padEnd(3, '0')
+                .toLongOrNull() ?: 0L
+            return ((num(1) * 60 + num(2)) * 60 + num(3)) * 1000 + part
+        }
         val parsed = source.removePrefix("\uFEFF").replace("\r", "").split(Regex("\n\\s*\n")).mapNotNull { block ->
             val rows = block.trim().lines()
             val at = rows.indexOfFirst { "-->" in it }
@@ -4586,8 +4590,10 @@ internal class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, 
             if (text.isEmpty()) null else Line(ms(times[0]), ms(times[1]), text)
         }.sortedBy { it.from }.take(20_000)
         if (parsed.isEmpty()) {
-            toast("Subtitle পড়া গেল না")
-            return
+            // Auto-load/switch path is quiet: no Bangla toast
+            // on every source switch, English UI included.
+            if (!quiet) toast("Subtitle পড়া গেল না")
+            return false
         }
         clear()
         lines = parsed
@@ -4596,7 +4602,8 @@ internal class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, 
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
         }
         tick.run()
-        toast("Subtitle: ${parsed.size} lines")
+        if (!quiet) toast("Subtitle: ${parsed.size} lines")
+        return true
     }
 
     fun shift(ms: Long) { offset += ms }
@@ -4838,6 +4845,7 @@ internal class IconDrawable(
 
 /** Exact icon shapes from the old app (Onair 2.0 index.html). Modes: 0 stroke, 1 fill, 2 dashed, 3 fill+stroke. */
 private val OLD_ICONS: Map<String, List<Pair<String, Int>>> = mapOf(
+        "back" to listOf("M15 5l-7 7 7 7" to 0),
         "vol" to listOf("M4 9.5v5h3.5L12 19V5L7.5 9.5z" to 0, "M15.5 9a4 4 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11" to 0),
         "mute" to listOf("M4 9.5v5h3.5L12 19V5L7.5 9.5z" to 0, "M16 9.5l5 5M21 9.5l-5 5" to 0),
         "last" to listOf("M3 12a9 9 0 1 0 3-6.7" to 0, "M3 4v5h5" to 0, "M12 8v4l3 2" to 0),
