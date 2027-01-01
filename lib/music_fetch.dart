@@ -200,6 +200,160 @@ class MusicFetch {
   /// Deezer clip — labelled in UI, never the full song.
   /// Throws when no source gives a direct stream.
   static Future<MusicStream> stream(MusicSong song) async {
+    // Direct on-device extraction races the Worker (Ruposh
+    // 2027-01-01 build 249: Worker /music/stream 502 — YouTube
+    // bot-walls the Worker's datacenter egress, LOGIN_REQUIRED,
+    // and Piped/Invidious are dead/403; the phone's own IP is
+    // not walled, same direct InnerTube path the YouTube
+    // section already plays through). First success wins; the
+    // Worker lane still provides the Deezer preview fallback.
+    final done = Completer<MusicStream>();
+    var pending = 2;
+    MusicStream? preview;
+    void lane(Future<MusicStream?> f) {
+      f.then((v) {
+        if (v == null || done.isCompleted) return;
+        // A 30s Deezer preview never beats a full song: hold it
+        // until both lanes settle without a full stream.
+        if (v.preview) { preview ??= v; return; }
+        done.complete(v);
+      }).catchError((_) {}).whenComplete(() {
+        if (--pending == 0 && !done.isCompleted) {
+          if (preview != null) {
+            done.complete(preview);
+          } else {
+            done.completeError(const HttpException('no stream'));
+          }
+        }
+      });
+    }
+    lane(_directStream(song.id));
+    lane(_workerStream(song).then<MusicStream?>((v) => v));
+    return done.future.timeout(const Duration(seconds: 45),
+        onTimeout: () => throw const HttpException('no stream'));
+  }
+
+  static Future<MusicStream?> _directStream(String id) async {
+    if (id.isEmpty) return null;
+    Map<String, dynamic> client(String name, String version,
+            [Map<String, dynamic> extra = const {}]) =>
+        {'clientName': name, 'clientVersion': version,
+          'hl': 'en', 'gl': 'BD', ...extra};
+    final tries = <Future<MusicStream?>>[
+      _playerAudio(id, client('VISIONOS', '1.04', {
+        'deviceMake': 'Apple', 'deviceModel': 'RealityDevice17,1',
+        'osName': 'visionOS', 'osVersion': '26.6.0.23O770',
+        'platform': 'MOBILE', 'clientScreen': 'WATCH'}),
+        'com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)',
+        '101', '1.04'),
+      _playerAudio(id, client('ANDROID_VR', '1.62.20', {
+        'deviceMake': 'Oculus', 'deviceModel': 'Quest 3',
+        'osName': 'Android', 'osVersion': '12L',
+        'androidSdkVersion': 32, 'platform': 'MOBILE'}),
+        'com.google.android.apps.youtube.vr.oculus/1.62.20 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+        '28', '1.62.20'),
+      _playerAudio(id, client('ANDROID', '20.10.38', {
+        'osName': 'Android', 'osVersion': '14',
+        'androidSdkVersion': 34, 'platform': 'MOBILE'}),
+        'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+        '3', '20.10.38'),
+      _playerAudio(id, client('IOS', '20.10.4', {
+        'deviceMake': 'Apple', 'deviceModel': 'iPhone16,2',
+        'osName': 'iPhone', 'osVersion': '18.3.2.22D82',
+        'platform': 'MOBILE'}),
+        'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+        '5', '20.10.4'),
+    ];
+    // True first-success race: a hanging client never blocks a
+    // client that already answered.
+    final done = Completer<MusicStream?>();
+    var pending = tries.length;
+    for (final t in tries) {
+      t.timeout(const Duration(seconds: 12), onTimeout: () => null)
+          .then((v) {
+        if (v != null && !done.isCompleted) done.complete(v);
+      }).catchError((_) {}).whenComplete(() {
+        if (--pending == 0 && !done.isCompleted) done.complete(null);
+      });
+    }
+    return done.future;
+  }
+
+  static Future<MusicStream?> _playerAudio(String id,
+      Map<String, dynamic> client, String ua,
+      String clientNameId, String clientVersion) async {
+    final http = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final req = await http.postUrl(Uri.parse(
+          'https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false'))
+          .timeout(const Duration(seconds: 8));
+      req.headers.contentType = ContentType.json;
+      req.headers.set('user-agent', ua);
+      req.headers.set('x-youtube-client-name', clientNameId);
+      req.headers.set('x-youtube-client-version', clientVersion);
+      req.headers.set('x-goog-api-format-version', '2');
+      req.add(utf8.encode(jsonEncode(<String, dynamic>{
+        'videoId': id,
+        'context': <String, dynamic>{'client': client},
+        'contentCheckOk': true,
+        'racyCheckOk': true,
+      })));
+      final res = await req.close().timeout(const Duration(seconds: 10));
+      if (res.statusCode != 200) {
+        await res.drain<void>().timeout(const Duration(seconds: 3),
+            onTimeout: () {});
+        return null;
+      }
+      final buf = StringBuffer();
+      var bytes = 0;
+      await for (final chunk in res.transform(utf8.decoder)
+          .timeout(const Duration(seconds: 10))) {
+        bytes += chunk.length;
+        if (bytes > 4 * 1024 * 1024) return null;
+        buf.write(chunk);
+      }
+      final dynamic j = jsonDecode(buf.toString());
+      if (j is! Map) return null;
+      final ps = j['playabilityStatus'];
+      if (ps is Map && '${ps['status']}' != 'OK') return null;
+      final sd = j['streamingData'];
+      if (sd is! Map) return null;
+      final rows = sd['adaptiveFormats'];
+      if (rows is! List) return null;
+      Map? best;
+      var bestRank = -1;
+      for (final f in rows) {
+        if (f is! Map) continue;
+        final url = '${f['url'] ?? ''}';
+        final mime = '${f['mimeType'] ?? ''}'.toLowerCase();
+        if (!url.startsWith('https://') || !mime.startsWith('audio/')) {
+          continue;
+        }
+        final track = f['audioTrack'];
+        final disp = track is Map ? '${track['displayName'] ?? ''}' : '';
+        final dubbed = disp.isNotEmpty &&
+            !disp.toLowerCase().contains('original');
+        final rank = (dubbed ? 0 : 100) +
+            (mime.contains('mp4a') ? 10 : 0) +
+            (((f['bitrate'] as num?)?.toInt() ?? 0) ~/ 100000);
+        if (rank > bestRank) { bestRank = rank; best = f; }
+      }
+      if (best == null) return null;
+      return MusicStream(
+        url: '${best['url']}',
+        source: 'youtube-direct',
+        preview: false,
+        mimeType: '${best['mimeType'] ?? ''}',
+        headers: {'User-Agent': ua},
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      http.close(force: true);
+    }
+  }
+
+  static Future<MusicStream> _workerStream(MusicSong song) async {
     final uri = Uri.parse('$musicWorkerBase/stream').replace(
         queryParameters: {'id': song.id,
           if (song.title.isNotEmpty) 'title': song.title,

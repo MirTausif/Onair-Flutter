@@ -430,7 +430,18 @@ class MusicMiniPlayer extends StatelessWidget {
           child: GestureDetector(
             onTap: () => Navigator.of(context).push(MaterialPageRoute(
                 builder: (_) => const MusicNowPlayingScreen())),
-            child: LiquidGlass(radius: 18, blur: 14, child: Column(
+            // Frosted readable glass (Ruposh 2027-01-01 "Eta
+            // emon keno?"): blur 14 let bright album art bleed
+            // through as an orange streak over the buttons.
+            // Stronger blur + an opaque surface tint inside the
+            // glass keeps controls readable over any artwork.
+            child: LiquidGlass(radius: 18, blur: 28, child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(18),
+                  color: Theme.of(context).colorScheme.surface
+                      .withValues(alpha: 0.82),
+                ),
+                child: Column(
                 mainAxisSize: MainAxisSize.min, children: [
               Padding(
                 padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
@@ -493,7 +504,7 @@ class MusicMiniPlayer extends StatelessWidget {
                       backgroundColor: Colors.white12);
                 },
               ),
-            ])),
+            ]))),
           ),
         ));
       },
