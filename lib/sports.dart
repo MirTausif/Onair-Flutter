@@ -921,6 +921,12 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
   DateTime? _blackSince;
   int _lastBufferedMs = -1;
   int _lastPosMs = -1;
+  // Mini-player controls overlay (Ruposh 2027-01-01): shown
+  // on entry and on tap, auto-hides after 5 seconds.
+  bool _controlsVisible = true;
+  Timer? _controlsTimer;
+  int _posMs = 0;
+  int _durMs = 0;
 
   @override
   void initState() {
@@ -929,6 +935,7 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
     keepScreenOn(true);
     WidgetsBinding.instance.addObserver(this);
     _arm(0);
+    _showControls();
     _poll = Timer.periodic(
         const Duration(milliseconds: 500), (_) => _tick());
   }
@@ -936,6 +943,7 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
   @override
   void dispose() {
     _poll?.cancel();
+    _controlsTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     keepScreenOn(false);
     _scroll.dispose();
@@ -963,7 +971,10 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
         _viewCh?.invokeMethod('play').catchError((_) => null);
       }
     } else if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive) {
+        state == AppLifecycleState.hidden) {
+      // inactive = notification shade / shutter pulled down:
+      // the stream must keep playing (Ruposh 2027-01-01).
+      // Only real backgrounding pauses.
       // A deliberate pause stays paused across backgrounding:
       // no bg-pause bookkeeping, no autoplay on return.
       if (_e.live && !_failedAll && !_paused) {
@@ -1007,6 +1018,56 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
     _lastBufferedMs = -1;
     _lastPosMs = -1;
     _blackSince = null;
+    _posMs = 0;
+    _durMs = 0;
+    _showControls();
+  }
+
+  /// Show overlay controls for 5 seconds, then auto-hide.
+  void _showControls() {
+    _controlsTimer?.cancel();
+    if (!_controlsVisible && mounted) {
+      setState(() => _controlsVisible = true);
+    } else {
+      _controlsVisible = true;
+    }
+    _controlsTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted && _controlsVisible) {
+        setState(() => _controlsVisible = false);
+      }
+    });
+  }
+
+  void _pauseToggle() {
+    if (_fullscreenBusy || _handedOff || _failedAll) return;
+    if (_paused) {
+      _resume();
+    } else {
+      setState(() => _paused = true);
+      _viewCh?.invokeMethod('pause').catchError((_) => null);
+    }
+    _showControls();
+  }
+
+  /// Previous / next server (wraps), from overlay buttons.
+  void _stepSource(int delta) {
+    if (_fullscreenBusy || _handedOff) return;
+    final len = _sources.length;
+    if (len < 2) return;
+    setState(() {
+      _tried.clear();
+      _arm((_src + delta) % len);
+    });
+  }
+
+  String _fmtDur(int ms) {
+    final sec = ms ~/ 1000;
+    final h = sec ~/ 3600;
+    final m = (sec % 3600) ~/ 60;
+    final ss = (sec % 60).toString().padLeft(2, '0');
+    return h > 0
+        ? '$h:${m.toString().padLeft(2, '0')}:$ss'
+        : '$m:$ss';
   }
 
   void _pick(_Ev e) {
@@ -1169,6 +1230,12 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
       final error = '${st?['error'] ?? ''}';
       final bufferedMs = (st?['bufferedMs'] as num?)?.toInt() ?? 0;
       final posMs = (st?['positionMs'] as num?)?.toInt() ?? 0;
+      final durMs = (st?['durationMs'] as num?)?.toInt() ?? 0;
+      if ((posMs ~/ 1000) != (_posMs ~/ 1000) || durMs != _durMs) {
+        _posMs = posMs;
+        _durMs = durMs;
+        if (_controlsVisible && mounted) setState(() {});
+      }
       final videoW = (st?['videoWidth'] as num?)?.toInt() ?? 0;
       if (bufferedMs > _lastBufferedMs || posMs > _lastPosMs) {
         _lastProgress = now;
@@ -1557,22 +1624,6 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
               const Center(
                   child: CircularProgressIndicator(
                       color: Color(0xFFFF5A1F))),
-            // Deliberate pause: frame stays, play affordance
-            // resumes here (fullscreen button stays on top).
-            if (_paused && _started)
-              Positioned.fill(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: _resume,
-                  child: const ColoredBox(
-                    color: Colors.black38,
-                    child: Center(
-                      child: Icon(Icons.play_arrow,
-                          color: Colors.white, size: 64),
-                    ),
-                  ),
-                ),
-              ),
           ] else ...[
             widget.poster(_e),
             const DecoratedBox(
@@ -1590,31 +1641,112 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
               ]),
             ),
           ],
-          if (_e.live)
-            Positioned(
-              left: 12,
-              top: 12,
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                    color: const Color(0xFFE50914),
-                    borderRadius: BorderRadius.circular(6)),
-                child: Text('● ${tr('LIVE')}',
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w800)),
+          // Tap anywhere on the frame: controls back for 5s.
+          // Never over the error card: its Try again / Next
+          // match buttons must stay tappable.
+          if (_e.live && !_failedAll && url.isNotEmpty)
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _showControls,
+                child: const ColoredBox(color: Colors.transparent),
               ),
             ),
-          if (_e.live && _source != null && !_failedAll)
-            Positioned(
-              right: 8,
-              bottom: 8,
-              child: IconButton(
-                onPressed: _fullscreen,
-                icon: const Icon(Icons.fullscreen,
-                    color: Colors.white, size: 28),
+          // Mini-player controls: LIVE top-left, prev / pause /
+          // next centre, duration bottom-left, fullscreen
+          // bottom-right. Visible 5s on entry and on tap.
+          if (_e.live && !_failedAll && url.isNotEmpty)
+            Positioned.fill(
+              child: IgnorePointer(
+                ignoring: !_controlsVisible,
+                child: AnimatedOpacity(
+                  opacity: _controlsVisible ? 1 : 0,
+                  duration: const Duration(milliseconds: 250),
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _showControls,
+                    child: Stack(fit: StackFit.expand, children: [
+                    const ColoredBox(color: Colors.black26),
+                    Positioned(
+                      left: 12,
+                      top: 12,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                            color: const Color(0xFFE50914),
+                            borderRadius: BorderRadius.circular(6)),
+                        child: Text('● ${tr('LIVE')}',
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w800)),
+                      ),
+                    ),
+                    if (!_failedAll)
+                      Center(
+                        child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              IconButton(
+                                onPressed: _sources.length < 2
+                                    ? null
+                                    : () => _stepSource(-1),
+                                icon: Icon(Icons.skip_previous,
+                                    color: _sources.length < 2
+                                        ? Colors.white38
+                                        : Colors.white,
+                                    size: 34),
+                              ),
+                              const SizedBox(width: 18),
+                              IconButton(
+                                onPressed: _pauseToggle,
+                                icon: Icon(
+                                    _paused
+                                        ? Icons.play_arrow
+                                        : Icons.pause,
+                                    color: Colors.white,
+                                    size: 46),
+                              ),
+                              const SizedBox(width: 18),
+                              IconButton(
+                                onPressed: _sources.length < 2
+                                    ? null
+                                    : () => _stepSource(1),
+                                icon: Icon(Icons.skip_next,
+                                    color: _sources.length < 2
+                                        ? Colors.white38
+                                        : Colors.white,
+                                    size: 34),
+                              ),
+                            ]),
+                      ),
+                    Positioned(
+                      left: 12,
+                      bottom: 10,
+                      child: Text(
+                        _durMs > _posMs && _durMs > 0
+                            ? '${_fmtDur(_posMs)} / ${_fmtDur(_durMs)}'
+                            : '${_fmtDur(_posMs)}  ● ${tr('LIVE')}',
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    if (_source != null && !_failedAll)
+                      Positioned(
+                        right: 8,
+                        bottom: 4,
+                        child: IconButton(
+                          onPressed: _fullscreen,
+                          icon: const Icon(Icons.fullscreen,
+                              color: Colors.white, size: 26),
+                        ),
+                      ),
+                    ]),
+                  ),
+                ),
               ),
             ),
         ]),
@@ -1624,11 +1756,13 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
 
   Widget _chips() {
     final src = _sources;
+    // Minimal server row (Ruposh 2027-01-01): compact pills,
+    // far less height than the old big chips.
     return SizedBox(
-      height: 48,
+      height: 34,
       child: ListView(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
         children: [
           // Refresh: retry the current server from scratch
           // (screenshot's round arrow).
@@ -1641,18 +1775,19 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
               });
             },
             child: Container(
-              width: 44,
-              height: 44,
+              width: 32,
+              height: 32,
               decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   border: Border.all(color: const Color(0xFF444444))),
-              child: const Icon(Icons.refresh, color: Colors.white),
+              child: const Icon(Icons.refresh,
+                  color: Colors.white, size: 16),
             ),
           ),
-          const SizedBox(width: 10),
+          const SizedBox(width: 8),
           for (var i = 0; i < src.length; i++)
             Padding(
-              padding: const EdgeInsets.only(right: 10),
+              padding: const EdgeInsets.only(right: 8),
               child: GestureDetector(
                 onTap: () {
                   if (_fullscreenBusy || _handedOff) return;
@@ -1663,10 +1798,10 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
                 },
                 child: Container(
                   padding: const EdgeInsets.symmetric(
-                      horizontal: 16, vertical: 12),
+                      horizontal: 11, vertical: 6),
                   decoration: BoxDecoration(
                       color: const Color(0xFF161616),
-                      borderRadius: BorderRadius.circular(10),
+                      borderRadius: BorderRadius.circular(999),
                       border: Border.all(
                           color: i == _src
                               ? const Color(0xFFFF5A1F)
@@ -1675,14 +1810,14 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
                   child: Row(mainAxisSize: MainAxisSize.min, children: [
                     if (i == _src) ...[
                       const Icon(Icons.check,
-                          color: Color(0xFFFF5A1F), size: 18),
-                      const SizedBox(width: 6),
+                          color: Color(0xFFFF5A1F), size: 14),
+                      const SizedBox(width: 4),
                     ],
                     Text(
                         '${_srcName(src[i], i)}${_n(src[i]['hd']) == 1 ? '  HD' : ''}',
                         style: const TextStyle(
                             color: Colors.white,
-                            fontSize: 14,
+                            fontSize: 12.5,
                             fontWeight: FontWeight.w700)),
                   ]),
                 ),
@@ -1794,11 +1929,28 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
             }
             return false;
           },
-          child: ListView(controller: _scroll, children: [
-          _videoArea(),
-          const SizedBox(height: 14),
+          // Sticky mini player (Ruposh 2027-01-01): video +
+          // server row stay fixed at top; only the title and
+          // match list below scroll.
+          child: Column(children: [
+          // Landscape cap: 16/9 full width would overflow the
+          // sticky column and push the server row off screen.
+          Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(context).size.height * 0.55,
+                  maxWidth: MediaQuery.of(context).size.height *
+                      0.55 *
+                      16 /
+                      9),
+              child: _videoArea(),
+            ),
+          ),
+          const SizedBox(height: 8),
           _chips(),
-          const SizedBox(height: 16),
+          const SizedBox(height: 10),
+          Expanded(
+            child: ListView(controller: _scroll, children: [
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Row(children: [
@@ -1830,9 +1982,11 @@ class _SportsMiniPageState extends State<_SportsMiniPage>
               _badge('away', 54),
             ]),
           ),
-          const SizedBox(height: 22),
+          const SizedBox(height: 16),
           for (final e in others) _matchCard(e),
           const SizedBox(height: 30),
+            ]),
+          ),
           ]),
         ),
       ),

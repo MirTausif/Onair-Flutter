@@ -46,6 +46,8 @@ class MusicPlayer extends ChangeNotifier {
   final liked = ValueNotifier<Set<String>>(<String>{});
   final _rng = math.Random();
   int _playSeq = 0;
+  int _skipStreak = 0; // consecutive failed songs, capped
+  String _errorRetriedId = '';
 
   MusicSong? get current =>
       (index >= 0 && index < queue.length) ? queue[index] : null;
@@ -57,6 +59,7 @@ class MusicPlayer extends ChangeNotifier {
       switch ('${e['type']}') {
         case 'state':
           playing = e['playing'] == true;
+          if (playing) _skipStreak = 0; // proven playback only
           loading = e['loading'] == true;
           position.value =
               Duration(milliseconds: (e['position'] as num?)?.toInt() ?? 0);
@@ -70,9 +73,22 @@ class MusicPlayer extends ChangeNotifier {
         case 'previous':
           previous();
         case 'error':
+          // Native player rejected the stream: never sit on a
+          // dead song — move to the next queue song (capped).
           loading = false; playing = false;
           error = '${e['message'] ?? 'playback failed'}';
           notifyListeners();
+          // Error events carry no song id: a stale error for
+          // the previous song must not skip the chosen one.
+          // First error per song retries that same song with a
+          // fresh stream; only a second error skips forward.
+          final curId = current?.id ?? '';
+          if (curId.isNotEmpty && _errorRetriedId != curId) {
+            _errorRetriedId = curId;
+            _playAt(index);
+          } else {
+            _skipFailed();
+          }
       }
     }, onError: (_) {/* native side not seated yet: stay honest */});
   }
@@ -261,6 +277,7 @@ class MusicPlayer extends ChangeNotifier {
       at = 0;
     }
     queue = playable;
+    _skipStreak = 0; // fresh user tap, fresh skip budget
     await _playAt(at);
   }
 
@@ -295,8 +312,22 @@ class MusicPlayer extends ChangeNotifier {
       if (seq != _playSeq) return;
       loading = false; playing = false;
       error = 'stream unavailable';
+      notifyListeners();
+      _skipFailed();
+      return;
     }
     notifyListeners();
+  }
+
+  /// A song that cannot play never blocks the queue: skip
+  /// forward, at most 3 in a row, then stop honestly.
+  void _skipFailed() {
+    if (++_skipStreak > 3) return;
+    if (index + 1 < queue.length) {
+      _playAt(index + 1);
+    } else if (repeat == MusicRepeat.all && queue.length > 1) {
+      _playAt(0);
+    }
   }
 
   Future<void> toggle() async {
@@ -316,6 +347,7 @@ class MusicPlayer extends ChangeNotifier {
   }
 
   void next() {
+    _skipStreak = 0;
     if (queue.isEmpty) return;
     if (shuffle && queue.length > 1) {
       var at = index;
@@ -329,6 +361,7 @@ class MusicPlayer extends ChangeNotifier {
   }
 
   void previous() {
+    _skipStreak = 0;
     if (queue.isEmpty) return;
     // Past 3s: restart the song, like every music player.
     if (position.value.inSeconds > 3 || index <= 0) {

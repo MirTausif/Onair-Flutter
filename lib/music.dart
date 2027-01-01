@@ -354,6 +354,18 @@ class _MusicState extends State<MusicScreen> {
 
   Widget _surprise(BuildContext context) => Padding(
         padding: const EdgeInsets.only(right: 12),
+        child: GestureDetector(
+          onTap: () {
+            final all = [for (final sec in _sections)
+              for (final c in sec.items) if (c.id.isNotEmpty) c];
+            if (all.isEmpty) {
+              Navigator.of(context).push(MaterialPageRoute(
+                  builder: (_) => const MusicSearchScreen()));
+            } else {
+              all.shuffle();
+              _openMusicItem(context, all.first);
+            }
+          },
         child: SizedBox(width: 148, child: Column(
             crossAxisAlignment: CrossAxisAlignment.start, children: [
           _MusicGlass(radius: 16, blur: 8, child: const SizedBox(
@@ -362,7 +374,7 @@ class _MusicState extends State<MusicScreen> {
           const SizedBox(height: 8),
           Text(tr('Surprise me'), style: const TextStyle(
               fontWeight: FontWeight.w700)),
-        ])),
+        ]))),
       );
 
   Widget _card(BuildContext context, MusicCollection c) => Padding(
@@ -421,7 +433,8 @@ class _MusicState extends State<MusicScreen> {
 /// infinite continuation. Debounced, stale replies dropped,
 /// rows lazy + RepaintBoundary — no frame drop while typing.
 class MusicSearchScreen extends StatefulWidget {
-  const MusicSearchScreen({super.key});
+  const MusicSearchScreen({super.key, this.initialQuery = ''});
+  final String initialQuery;
   @override
   State<MusicSearchScreen> createState() => _MusicSearchState();
 }
@@ -446,6 +459,11 @@ class _MusicSearchState extends State<MusicSearchScreen> {
   void initState() {
     super.initState();
     _scroll.addListener(_onScroll);
+    if (widget.initialQuery.isNotEmpty) {
+      _text.text = widget.initialQuery;
+      WidgetsBinding.instance.addPostFrameCallback(
+          (_) => _search(widget.initialQuery));
+    }
   }
 
   @override
@@ -768,9 +786,14 @@ class _MusicSearchState extends State<MusicSearchScreen> {
 
   Widget _songRow(BuildContext context, MusicSong s) =>
       RepaintBoundary(child: ListTile(
-        onTap: () => MusicPlayer.instance.playQueue(
-            _page?.songs.isNotEmpty == true ? _page!.songs : [s],
-            (_page?.songs.indexOf(s) ?? 0).clamp(0, 9999)),
+        onTap: () {
+          final songs = _page?.songs ?? const <MusicSong>[];
+          final videos = _page?.videos ?? const <MusicSong>[];
+          final q = videos.contains(s) && !songs.contains(s)
+              ? videos : songs;
+          MusicPlayer.instance.playQueue(
+              q.isEmpty ? [s] : q, q.indexOf(s).clamp(0, 9999));
+        },
         leading: _cover(context, s.cover, 52),
         title: Text(s.title, maxLines: 1,
             overflow: TextOverflow.ellipsis),
@@ -1210,7 +1233,12 @@ class _MusicCollectionState extends State<MusicCollectionScreen> {
 }
 
 void _openCollection(BuildContext context, MusicCollection c) {
-  if (c.id.isEmpty) return;
+  if (c.id.isEmpty) {
+    Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) =>
+            MusicSearchScreen(initialQuery: c.title)));
+    return;
+  }
   Navigator.of(context).push(MaterialPageRoute(
       builder: (_) => MusicCollectionScreen(
           id: c.id, kind: c.kind, title: c.title, cover: c.cover)));
@@ -1617,7 +1645,11 @@ class _MusicArtistState extends State<MusicArtistScreen> {
 
 void _openArtist(BuildContext context, String id,
     {String name = '', String cover = ''}) {
-  if (id.isEmpty) return;
+  if (id.isEmpty) {
+    Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => MusicSearchScreen(initialQuery: name)));
+    return;
+  }
   Navigator.of(context).push(MaterialPageRoute(
       builder: (_) => MusicArtistScreen(id: id, name: name, cover: cover)));
 }
@@ -1632,10 +1664,25 @@ void _openMusicItem(BuildContext context, MusicCollection c) {
       c.kind == 'single' || c.kind == 'ep') {
     _openCollection(context, c);
   } else if (c.kind == 'song' || c.kind == 'video') {
+    if (c.id.isEmpty) {
+      Navigator.of(context).push(MaterialPageRoute(
+          builder: (_) =>
+              MusicSearchScreen(initialQuery: c.title)));
+      return;
+    }
+    final parts = c.subtitle.split('•').map((e) => e.trim()).toList();
     MusicPlayer.instance.playQueue([
       MusicSong(id: c.id, title: c.title,
-          artist: c.subtitle, cover: c.cover),
+          artist: parts.length > 1 &&
+                  (parts[0].toLowerCase() == 'song' ||
+                      parts[0].toLowerCase() == 'video')
+              ? parts[1] : (parts.isEmpty ? '' : parts[0]),
+          cover: c.cover),
     ], 0);
+  } else {
+    Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) =>
+            MusicSearchScreen(initialQuery: c.title)));
   }
 }
 
@@ -2829,10 +2876,23 @@ Widget _browseRail(BuildContext context, MusicSection s) {
             child: GestureDetector(
               onTap: () {
                 if (c.kind == 'song' || c.kind == 'video') {
-                  MusicPlayer.instance.playQueue([
-                    MusicSong(id: c.id, title: c.title,
-                        artist: c.subtitle, cover: c.cover),
-                  ], 0);
+                  if (c.id.isEmpty) {
+                    Navigator.of(context).push(MaterialPageRoute(
+                        builder: (_) => MusicSearchScreen(
+                            initialQuery: c.title)));
+                  } else {
+                    final parts = c.subtitle.split('•')
+                        .map((e) => e.trim()).toList();
+                    MusicPlayer.instance.playQueue([
+                      MusicSong(id: c.id, title: c.title,
+                          artist: parts.length > 1 &&
+                                  (parts[0].toLowerCase() == 'song' ||
+                                      parts[0].toLowerCase() == 'video')
+                              ? parts[1]
+                              : (parts.isEmpty ? '' : parts[0]),
+                          cover: c.cover),
+                    ], 0);
+                  }
                 } else {
                   _openMusicItem(context, c);
                 }

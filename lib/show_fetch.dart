@@ -709,6 +709,40 @@ double? _hlsVodSeconds(String text) {
 /// longer deadline (master+variant+segment hops measured
 /// 3.6-4.2s each live); callers race first-green and never
 /// wait the whole deadline before playing.
+
+// Global concurrency pools (anime crash guard, Ruposh
+// 2027-01-01): every lane was individually capped but all
+// ran at once on Play — dozens of hidden renders/probes
+// hung then crashed the phone. One shared bound each.
+class _Pool {
+  _Pool(this.max);
+  final int max;
+  int _running = 0;
+  final List<Completer<void>> _waiters = [];
+  Future<T> run<T>(Future<T> Function() job) async {
+    if (_running >= max) {
+      final c = Completer<void>();
+      _waiters.add(c);
+      await c.future;
+    }
+    _running++;
+    try {
+      return await job();
+    } finally {
+      // Hand the slot straight to the next waiter so a new
+      // caller cannot sneak in and exceed the bound.
+      if (_waiters.isNotEmpty) {
+        _waiters.removeAt(0).complete();
+      } else {
+        _running--;
+      }
+    }
+  }
+}
+
+final _probePool = _Pool(4);
+final _landingPool = _Pool(3);
+
 Future<int> probeStreamUrl(String url,
     {String referer = '',
     bool allowPreview = false,
@@ -717,10 +751,11 @@ Future<int> probeStreamUrl(String url,
   final cap = deadline ??
       Duration(seconds: isSlowHlsShape(url) ? 14 : 6);
   try {
-    return await _probeStreamUrlInner(url,
+    return await _probePool
+        .run(() => _probeStreamUrlInner(url,
             referer: referer,
             allowPreview: allowPreview,
-            headers: headers)
+            headers: headers))
         .timeout(cap, onTimeout: () => 1);
   } catch (_) {
     return 1;
@@ -6709,8 +6744,9 @@ Future<List<StreamOption>> resolveLandingOptions(
         // live Demon Slayer hops measured ~2.5-3.7s each, so
         // fetch+hop+render fits 20s; the old 28s cap alone
         // exceeded the whole filmed Finding. Others 16s.
-        _resolveEmbedUrl(o.url, o.referer,
-                episode: o.episode > 0 ? o.episode : episode)
+        _landingPool
+            .run(() => _resolveEmbedUrl(o.url, o.referer,
+                episode: o.episode > 0 ? o.episode : episode))
             .timeout(
             Duration(seconds: _isAnimeLandingUrl(o.url) ? 20 : 16),
             onTimeout: () => null)
@@ -9657,9 +9693,7 @@ Future<ResolveOutcome> _animeGatedResolve(ShowSource s,
 /// guards in detail keep it from writing state.
 void evictResolveInFlight(ShowSource s,
     {int episode = 1, int season = 0}) {
-  _resolveInFlight.remove('${s.site}|${s.pageUrl}|$episode|$season|true');
-  _resolveInFlight
-      .remove('${s.site}|${s.pageUrl}|$episode|$season|false');
+  _resolveInFlight.remove('${s.site}|${s.pageUrl}|$episode|$season');
 }
 
 /// Drop cached embed resolutions (signed URLs may be dead);
@@ -9669,7 +9703,7 @@ void clearEmbedResolveCache() => _embedCache.clear();
 Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
     {int episode = 1, int season = 0, bool allowSearchFallback = true}) {
   final String flightKey =
-      '${s.site}|${s.pageUrl}|$episode|$season|$allowSearchFallback';
+      '${s.site}|${s.pageUrl}|$episode|$season';
   Future<ResolveOutcome>? shared = _resolveInFlight[flightKey];
   if (shared == null) {
     shared = _animeGatedResolve(s,

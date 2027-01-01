@@ -134,7 +134,7 @@ class MusicFetch {
       if (hit != null && DateTime.now().difference(hit.$1) < _ttl) {
         return hit.$2;
       }
-      final raw = await getPref('musicCache:$key');
+      final raw = await getPref('musicCacheV2:$key');
       if (raw != null && raw.isNotEmpty) {
         try {
           final j = jsonDecode(raw) as Map;
@@ -155,7 +155,7 @@ class MusicFetch {
     final page = await compute(_parsePage, body);
     if (cache && !page.isEmpty) {
       _mem[key] = (DateTime.now(), page);
-      unawaited(setPref('musicCache:$key', jsonEncode(
+      unawaited(setPref('musicCacheV2:$key', jsonEncode(
           {'at': DateTime.now().millisecondsSinceEpoch, 'body': body})));
     }
     return page;
@@ -228,8 +228,10 @@ class MusicFetch {
       });
     }
     lane(_directStream(song.id));
-    lane(_workerStream(song).then<MusicStream?>((v) => v));
-    return done.future.timeout(const Duration(seconds: 45),
+    lane(_workerStream(song)
+        .timeout(const Duration(seconds: 16))
+        .then<MusicStream?>((v) => v));
+    return done.future.timeout(const Duration(seconds: 20),
         onTimeout: () => throw const HttpException('no stream'));
   }
 
@@ -318,36 +320,76 @@ class MusicFetch {
       if (ps is Map && '${ps['status']}' != 'OK') return null;
       final sd = j['streamingData'];
       if (sd is! Map) return null;
-      final rows = sd['adaptiveFormats'];
-      if (rows is! List) return null;
-      Map? best;
-      var bestRank = -1;
-      for (final f in rows) {
-        if (f is! Map) continue;
-        final url = '${f['url'] ?? ''}';
-        final mime = '${f['mimeType'] ?? ''}'.toLowerCase();
-        if (!url.startsWith('https://') || !mime.startsWith('audio/')) {
-          continue;
+      // Android MediaPlayer cannot play webm/opus, and an
+      // unverified googlevideo URL can 403 in the player:
+      // candidates are muxed mp4 / m4a / HLS only, each
+      // range-probed before it is handed over, so a tap
+      // either starts sound or falls to the next lane.
+      final cands = <(int, String, String)>[]; // rank,url,mime
+      void addRows(Object? rows, bool muxed) {
+        if (rows is! List) return;
+        for (final f in rows) {
+          if (f is! Map) continue;
+          final url = '${f['url'] ?? ''}';
+          final mime = '${f['mimeType'] ?? ''}'.toLowerCase();
+          if (!url.startsWith('https://')) continue;
+          if (mime.contains('webm') || mime.contains('opus')) continue;
+          final track = f['audioTrack'];
+          final disp = track is Map ? '${track['displayName'] ?? ''}' : '';
+          final dubbed = disp.isNotEmpty &&
+              !disp.toLowerCase().contains('original');
+          final br = (f['bitrate'] as num?)?.toInt() ?? 0;
+          final rank = (dubbed ? 0 : 1000) +
+              (muxed ? 300 - (br ~/ 100000) : 200 + (br ~/ 100000));
+          if (muxed ? mime.startsWith('video/mp4')
+              : mime.startsWith('audio/mp4')) {
+            cands.add((rank, url, mime));
+          }
         }
-        final track = f['audioTrack'];
-        final disp = track is Map ? '${track['displayName'] ?? ''}' : '';
-        final dubbed = disp.isNotEmpty &&
-            !disp.toLowerCase().contains('original');
-        final rank = (dubbed ? 0 : 100) +
-            (mime.contains('mp4a') ? 10 : 0) +
-            (((f['bitrate'] as num?)?.toInt() ?? 0) ~/ 100000);
-        if (rank > bestRank) { bestRank = rank; best = f; }
       }
-      if (best == null) return null;
-      return MusicStream(
-        url: '${best['url']}',
-        source: 'youtube-direct',
-        preview: false,
-        mimeType: '${best['mimeType'] ?? ''}',
-        headers: {'User-Agent': ua},
-      );
+      addRows(sd['formats'], true);
+      addRows(sd['adaptiveFormats'], false);
+      final hls = '${sd['hlsManifestUrl'] ?? ''}';
+      if (hls.startsWith('https://')) {
+        cands.add((500, hls, 'application/x-mpegURL'));
+      }
+      cands.sort((a, b) => b.$1.compareTo(a.$1));
+      for (final c in cands.take(4)) {
+        if (await _probePlayable(c.$2, ua)) {
+          return MusicStream(url: c.$2, source: 'youtube-direct',
+              preview: false, mimeType: c.$3,
+              headers: {'User-Agent': ua});
+        }
+      }
+      return null;
     } catch (_) {
       return null;
+    } finally {
+      http.close(force: true);
+    }
+  }
+
+  /// Range-probe a stream URL: first bytes must answer
+  /// 200/206 with a media content type, never an error page.
+  static Future<bool> _probePlayable(String url, String ua) async {
+    final http = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final req = await http.getUrl(Uri.parse(url))
+          .timeout(const Duration(seconds: 5));
+      req.headers.set('user-agent', ua);
+      req.headers.set('range', 'bytes=0-32767');
+      final res = await req.close()
+          .timeout(const Duration(seconds: 6));
+      final ct = res.headers.contentType?.mimeType ?? '';
+      final ok = (res.statusCode == 200 || res.statusCode == 206) &&
+          (ct.startsWith('audio/mp4') || ct.startsWith('video/mp4') ||
+              ct.contains('mpegurl') || ct == 'audio/mpeg');
+      await res.drain<void>().timeout(const Duration(seconds: 3),
+          onTimeout: () {});
+      return ok;
+    } catch (_) {
+      return false;
     } finally {
       http.close(force: true);
     }
@@ -365,15 +407,26 @@ class MusicFetch {
     if (j is! Map || '${j['url'] ?? ''}'.isEmpty) {
       throw const HttpException('no stream');
     }
+    final mime = '${j['mimeType'] ?? ''}'.toLowerCase();
+    if (mime.contains('webm') || mime.contains('opus') ||
+        mime.contains('ogg')) {
+      throw const HttpException('unplayable mime');
+    }
+    final headers = {
+        for (final e in ((j['headers'] as Map?) ?? const {}).entries)
+          '${e.key}': '${e.value}',
+      };
+    if (j['preview'] != true &&
+        !await _probePlayable('${j['url']}',
+            headers['User-Agent'] ?? 'Mozilla/5.0')) {
+      throw const HttpException('stream probe failed');
+    }
     return MusicStream(
       url: '${j['url']}',
       source: '${j['source'] ?? 'youtube-music'}',
       preview: j['preview'] == true,
       mimeType: '${j['mimeType'] ?? ''}',
-      headers: {
-        for (final e in ((j['headers'] as Map?) ?? const {}).entries)
-          '${e.key}': '${e.value}',
-      },
+      headers: headers,
     );
   }
 
@@ -390,7 +443,7 @@ class MusicFetch {
   /// Part 8 lyrics (LRCLIB via Worker): synced lines + plain
   /// fallback, cached per song on device.
   static Future<MusicLyrics> lyrics(MusicSong s) async {
-    final key = 'musicLyrics:${s.id}';
+    final key = 'musicLyricsV2:${s.id}';
     try {
       final raw = await getPref(key);
       if (raw != null && raw.isNotEmpty) {

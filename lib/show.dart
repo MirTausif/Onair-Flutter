@@ -5155,7 +5155,7 @@ class _ShowDetailState extends State<ShowDetail> {
       if (!o.isReadyStream || o.status == 0) continue;
       if (!seenFamily.add(streamFamilyKey(src.site, o))) continue;
       ready.add(o);
-      if (ready.length >= 8) break;
+      if (ready.length >= (_isAnimeTitle ? 2 : 8)) break;
     }
     if (ready.isEmpty || miniPlaybackActive) {
       _settleSourceKey(key, options);
@@ -5943,8 +5943,14 @@ class _ShowDetailState extends State<ShowDetail> {
               }
             }
 
-            await Future.wait(
-                [worker(), worker(), worker()]);
+            // Anime crash guard (Ruposh 2027-01-01): anime
+            // pages are 100-360KB and regexed on the UI
+            // isolate; 3 pool workers + primary + probes
+            // hung/crashed the phone on Play. Anime runs
+            // one background resolve at a time; Show keeps 3.
+            await Future.wait(_isAnimeTitle
+                ? [worker()]
+                : [worker(), worker(), worker()]);
           }();
   }
 
@@ -6213,7 +6219,7 @@ class _ShowDetailState extends State<ShowDetail> {
       _settleSourceKey(key, opts);
     }
 
-    for (final o in opts.take(16)) {
+    for (final o in opts.take(_isAnimeTitle ? 4 : 16)) {
       if (isAdStreamUrl(o.url)) {
         o.status = 0; // ad/preview: red, never green
         continue;
@@ -6418,10 +6424,16 @@ class _ShowDetailState extends State<ShowDetail> {
                   // pure resolve only — never moves this
                   // detail's episode state, feed, or continue
                   // progress for an unwatched episode.
-                  prefetchEpisode: widget.item.isMovieFamily
-                      ? null
-                      : (sn, ep) => _resolveEpisodePure(sn, ep,
-                          saveProgress: false),
+                  // Anime crash guard: neighbour prefetch
+                  // launched a second full 8-site resolve
+                  // during playback+tail and crashed the
+                  // phone. Anime resolves next ep on demand;
+                  // Show series prefetch unchanged.
+                  prefetchEpisode:
+                      widget.item.isMovieFamily || _isAnimeTitle
+                          ? null
+                          : (sn, ep) => _resolveEpisodePure(sn, ep,
+                              saveProgress: false),
                   // Cached seat syncs detail episode + continue
                   // exactly as the loader path would have.
                   onEpisodeSeated: (sn, ep, headSite) {
@@ -7347,10 +7359,13 @@ class _ShowDetailState extends State<ShowDetail> {
       if (animeQ) {
         final perSite = <String, int>{};
         var round = 0;
-        while (landingPick.length < 24 && round < 6) {
+        // Crash guard: 24 hidden-render landing resolves
+        // behind anime playback hung the phone; 8 total,
+        // 2 per website, late rows still seat via tail.
+        while (landingPick.length < 8 && round < 2) {
           var added = false;
           for (var i = 0; i < variants.length; i++) {
-            if (landingPick.length >= 24) break;
+            if (landingPick.length >= 8) break;
             final v = variants[i];
             if (!v.$2.isLanding || landingPick.contains(i)) continue;
             if ((perSite[v.$1.site] ?? 0) > round) continue;
@@ -7472,7 +7487,7 @@ class _ShowDetailState extends State<ShowDetail> {
       // unprobed rows stay checking — never forced yellow.
       final probeDone = Completer<void>();
       var probesLeft = 0;
-      for (final v in ready.take(12)) {
+      for (final v in ready.take(animeQ ? 4 : 12)) {
         if ((!v.$2.isDownload || v.$2.isDirect) &&
             (v.$2.status == -1 ||
                 (v.$2.status == 1 && v.$2.probeAttempts < 2))) {
@@ -7594,7 +7609,7 @@ class _ShowDetailState extends State<ShowDetail> {
 
           void retryEmptySites() {
             retried = true;
-            final jobs = <Future<void>>[];
+            final jobs = <Future<void> Function()>[];
             final perSite = <String, int>{};
             for (final src in sources) {
               if (!_candidateOk(src)) continue;
@@ -7616,7 +7631,7 @@ class _ShowDetailState extends State<ShowDetail> {
               perSite[src.site] =
                   (perSite[src.site] ?? 0) + 1;
               final key = '${src.site}|${src.pageUrl}|$ep';
-              jobs.add(resolveSourceDetailed(src,
+              jobs.add(() => resolveSourceDetailed(src,
                       episode: ep,
                       season: widget.item.entrySeason,
                       allowSearchFallback: false)
@@ -7643,7 +7658,14 @@ class _ShowDetailState extends State<ShowDetail> {
               retryDone = true;
               return;
             }
-            Future.wait(jobs).then((_) => retryDone = true);
+            // Sequential retry: Future.wait fired every
+            // empty anime website at once behind playback.
+            () async {
+              for (final j in jobs) {
+                await j();
+              }
+              retryDone = true;
+            }();
           }
 
           kickComplete();
