@@ -12,8 +12,34 @@ import 'music_player.dart' show MusicPlayer, showMusicSongMenu,
     loadMusicHistory, loadMusicPlayCount, clearMusicHistory,
     MusicHistoryEntry, MusicDownload, musicDownloadsWithState,
     deleteMusicDownload;
-import 'theme.dart' show LiquidGlass;
 import 'voice_input.dart';
+// Plain frosted card: LiquidGlass shader drew a diagonal streak
+// across Music cards and its backdrop blur lagged scroll on
+// Ruposh's phone. Same premium look, no shader, no blur cost.
+class _MusicGlass extends StatelessWidget {
+  const _MusicGlass({required this.radius, this.blur = 0,
+      required this.child});
+  final double radius;
+  final double blur;
+  final Widget child;
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return RepaintBoundary(child: Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radius),
+        color: dark ? const Color(0xE61C1C22) : const Color(0xE6F2F2F5),
+        border: Border.all(color: dark
+            ? const Color(0x33FFFFFF) : const Color(0x22000000)),
+      ),
+      child: ClipRRect(
+          borderRadius: BorderRadius.circular(radius), child: child),
+    ));
+  }
+}
+
+
+
 
 /// Music Parts 2–11 (Ruposh 2026-12-31): home rails/boxes,
 /// Search, Playlist/Album, Artist, song … menus, device
@@ -165,7 +191,7 @@ class _MusicState extends State<MusicScreen> {
             onTap: () => Navigator.of(context).push(
                 MaterialPageRoute(
                     builder: (_) => const MusicSearchScreen())),
-            child: LiquidGlass(radius: 999, blur: 8, child: Padding(
+            child: _MusicGlass(radius: 999, blur: 8, child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
             child: Row(children: [
               const Icon(Icons.search, size: 20),
@@ -204,7 +230,7 @@ class _MusicState extends State<MusicScreen> {
           for (final b in boxes)
             GestureDetector(
               onTap: b.$4,
-              child: LiquidGlass(radius: 18, blur: 8, child: Padding(
+              child: _MusicGlass(radius: 18, blur: 8, child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 14),
               child: Row(children: [
                 Icon(b.$1, size: 22),
@@ -330,7 +356,7 @@ class _MusicState extends State<MusicScreen> {
         padding: const EdgeInsets.only(right: 12),
         child: SizedBox(width: 148, child: Column(
             crossAxisAlignment: CrossAxisAlignment.start, children: [
-          LiquidGlass(radius: 16, blur: 8, child: const SizedBox(
+          _MusicGlass(radius: 16, blur: 8, child: const SizedBox(
             width: 148, height: 148,
             child: Icon(Icons.shuffle, size: 44))),
           const SizedBox(height: 8),
@@ -525,7 +551,7 @@ class _MusicSearchState extends State<MusicSearchScreen> {
               icon: const Icon(Icons.arrow_back),
               onPressed: () => Navigator.of(context).pop(),
             ),
-            Expanded(child: LiquidGlass(radius: 999, blur: 8,
+            Expanded(child: _MusicGlass(radius: 999, blur: 8,
               child: TextField(
                 controller: _text,
                 autofocus: true,
@@ -710,7 +736,7 @@ class _MusicSearchState extends State<MusicSearchScreen> {
           onTap: () => _openMusicItem(context, MusicCollection(
               id: t.id, title: t.title, subtitle: t.subtitle,
               cover: t.cover, kind: t.kind)),
-          child: LiquidGlass(radius: 20, blur: 8, child: Padding(
+          child: _MusicGlass(radius: 20, blur: 8, child: Padding(
           padding: const EdgeInsets.all(14),
           child: Row(children: [
             _cover(context, t.cover, 92,
@@ -1038,7 +1064,7 @@ class _MusicCollectionState extends State<MusicCollectionScreen> {
 
   Widget _filterBar(BuildContext context) => Padding(
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 6),
-        child: LiquidGlass(radius: 999, blur: 8, child: TextField(
+        child: _MusicGlass(radius: 999, blur: 8, child: TextField(
           controller: _filterCtl,
           onChanged: (v) => setState(() => _filter = v.trim()),
           decoration: InputDecoration(
@@ -1605,6 +1631,11 @@ void _openMusicItem(BuildContext context, MusicCollection c) {
   } else if (c.kind == 'album' || c.kind == 'playlist' ||
       c.kind == 'single' || c.kind == 'ep') {
     _openCollection(context, c);
+  } else if (c.kind == 'song' || c.kind == 'video') {
+    MusicPlayer.instance.playQueue([
+      MusicSong(id: c.id, title: c.title,
+          artist: c.subtitle, cover: c.cover),
+    ], 0);
   }
 }
 
@@ -1925,7 +1956,7 @@ class _MusicLibraryState extends State<MusicLibraryScreen> {
           ),
           const SizedBox(height: 10),
           Row(children: [
-            Expanded(child: LiquidGlass(radius: 999, blur: 8,
+            Expanded(child: _MusicGlass(radius: 999, blur: 8,
                 child: TextField(
               controller: _filterCtl,
               onChanged: (v) =>
@@ -1973,7 +2004,7 @@ class _MusicLibraryState extends State<MusicLibraryScreen> {
                 builder: (_) => const MusicLikedScreen()));
             _load();
           },
-          child: LiquidGlass(radius: 18, blur: 8, child: Padding(
+          child: _MusicGlass(radius: 18, blur: 8, child: Padding(
             padding: const EdgeInsets.symmetric(
                 horizontal: 14, vertical: 12),
             child: Row(children: [
@@ -2212,7 +2243,7 @@ class _MusicLocalPlaylistState extends State<MusicLocalPlaylistScreen> {
                     )),
                   ]),
                 const SizedBox(height: 12),
-                LiquidGlass(radius: 999, blur: 8, child: TextField(
+                _MusicGlass(radius: 999, blur: 8, child: TextField(
                   controller: _filterCtl,
                   onChanged: (v) =>
                       setState(() => _filter = v.trim().toLowerCase()),
@@ -2421,7 +2452,7 @@ class _MusicLikedState extends State<MusicLikedScreen> {
                     onPressed: () => Navigator.of(context).pop(),
                   ),
                 ]),
-                Center(child: LiquidGlass(radius: 20, blur: 8,
+                Center(child: _MusicGlass(radius: 20, blur: 8,
                     child: const SizedBox(width: 200, height: 200,
                         child: Icon(Icons.favorite, size: 84)))),
                 const SizedBox(height: 16),
@@ -2607,7 +2638,7 @@ class _MusicBrowseState extends State<MusicBrowseScreen> {
           onTap: () => Navigator.of(context).push(
               MaterialPageRoute(builder: (_) =>
                   MusicBrowsePageScreen(category: c))),
-          child: LiquidGlass(radius: 16, blur: 8,
+          child: _MusicGlass(radius: 16, blur: 8,
               child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14),
             child: Row(children: [

@@ -2325,10 +2325,16 @@ bool _isMitakuImg(String url) {
   // cookie jar, the path that already loads the listing and
   // detail pages on the phone) is the only route that can
   // read them, so porndish hosts join this native-bytes path.
+  // JavDatabase card covers (phone 2027-01-01: every card on
+  // the D placeholder while gallery pics inside loaded): the
+  // javdatabase.com cover host walls the Dart image client /
+  // Worker proxy the same way, so covers join native bytes.
   return host == 'mitaku.net' ||
       host.endsWith('.mitaku.net') ||
       host == 'porndish.com' ||
-      host.endsWith('.porndish.com');
+      host.endsWith('.porndish.com') ||
+      host == 'javdatabase.com' ||
+      host.endsWith('.javdatabase.com');
 }
 
 Future<Uint8List?> _mitakuLoad(String url) {
@@ -2352,14 +2358,19 @@ Future<Uint8List?> _mitakuLoad(String url) {
           Uri.tryParse(url)?.host.toLowerCase() ?? '';
       final bool pd = host == 'porndish.com' ||
           host.endsWith('.porndish.com');
+      final bool jd = host == 'javdatabase.com' ||
+          host.endsWith('.javdatabase.com');
       Uint8List? bytes = await nativeHttpBytes(url,
-          referer:
-              pd ? 'https://www.porndish.com/' : 'https://mitaku.net/',
+          referer: pd
+              ? 'https://www.porndish.com/'
+              : jd
+                  ? 'https://www.javdatabase.com/movies/'
+                  : 'https://mitaku.net/',
           timeoutSec: 10);
       // Hidden-WebView session fetch is Mitaku-wired natively;
       // PornDish failure releases the normal direct->proxy
       // chain instead of holding the placeholder.
-      if (!pd) bytes ??= await nativeMitakuImage(url, timeoutSec: 25);
+      if (!pd && !jd) bytes ??= await nativeMitakuImage(url, timeoutSec: 25);
       if (bytes != null && bytes.isNotEmpty) {
         if (_mitakuBytes.length >= 80) _mitakuBytes.clear();
         _mitakuBytes[url] = bytes;
@@ -2709,6 +2720,36 @@ List<(String, Map<String, String>)> _photoCandidates(String url,
             'assets.xmoviescdn.online')
       'Referer': 'https://xmoviesforyou.com/',
   };
+  final String host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+  if ((host == 'javdatabase.com' ||
+          host.endsWith('.javdatabase.com')) &&
+      url.contains('/covers/')) {
+    // JavDatabase cover chain: printed URL first (native
+    // bytes via _isMitakuImg), then thumb<->full twins (old
+    // cached cards carry the derived full URL), then proxies.
+    final Map<String, String> h = <String, String>{
+      ...headers,
+      if (referer.isEmpty)
+        'Referer': 'https://www.javdatabase.com/movies/',
+    };
+    final String full = url
+        .replaceFirst('/covers/thumb/', '/covers/full/')
+        .replaceFirst(RegExp(r'ps\.(webp|jpe?g|png)$'), r'pl.$1');
+    final String thumb = url
+        .replaceFirst('/covers/full/', '/covers/thumb/')
+        .replaceFirst(RegExp(r'pl\.(webp|jpe?g|png)$'), r'ps.$1');
+    final List<(String, Map<String, String>)> out =
+        <(String, Map<String, String>)>[];
+    final Set<String> seen = <String>{};
+    for (final String u in <String>[url, thumb, full]) {
+      if (seen.add(u)) out.add((u, h));
+    }
+    for (final String u in <String>[url, thumb, full]) {
+      final String px = workerImgProxy(u);
+      if (seen.add(px)) out.add((px, const <String, String>{}));
+    }
+    return out;
+  }
   return <(String, Map<String, String>)>[
     (url, headers),
     (workerImgProxy(url), const <String, String>{}),
@@ -6897,11 +6938,18 @@ class _VerifyState {
     _bump();
   }
 
-  /// Open the Verify browser on the site home and arm the
-  /// auto-recheck for the return. browse() may complete on
-  /// launch, not on close, so nothing rechecks on its return —
-  /// rechecking then raced the user still solving the challenge
-  /// (and a timeout verdict could false-clear the chip).
+  /// Open the Verify browser and arm the auto-recheck for
+  /// the return. Normally the site home (fewest redirects,
+  /// clearance host-wide). JavFilms exception (Ruposh phone
+  /// 2027-01-01): its home asks no verify at all — the
+  /// Cloudflare box only appears when SEARCHING there, so
+  /// home-Verify could never be solved. JavFilms Verify
+  /// opens the exact-code search URL instead, which
+  /// triggers the real challenge; the user ticks it there.
+  /// browse() may complete on launch, not on close, so
+  /// nothing rechecks on its return — rechecking then raced
+  /// the user still solving the challenge (and a timeout
+  /// verdict could false-clear the chip).
   static Future<void> openVerify(AdultSite s, String query) async {
     _ensureObserver();
     if (query.isNotEmpty) blockedQuery[s.id] = query;
@@ -6909,7 +6957,15 @@ class _VerifyState {
     stillBlocked.remove(s.id);
     _awaitingReturn.add(s.id);
     _bump();
-    await browse('${s.base}/',
+    final bool films = s.id == 'javfilms' ||
+        s.base.toLowerCase().contains('javfilms.com');
+    final String q = query.isNotEmpty
+        ? query
+        : (blockedQuery[s.id] ?? '');
+    final String url = films
+        ? 'https://javfilms.com/search/${Uri.encodeQueryComponent(q.isEmpty ? 'a' : q)}'
+        : '${s.base}/';
+    await browse(url,
         returnToCaller: true, verifyAutoClose: false /* Ruposh 2026-12-31: no auto-back, user backs manually after ticking */);
   }
 
@@ -6993,15 +7049,26 @@ class _VerifyState {
         // proves Verify success; home alone never clears.
         final AdultFetchResult home =
             await adultGet('${s.base}/', timeoutSec: 8);
+        // JavFilms excepted too: its home answers fine even
+        // while search is Cloudflare-walled (Ruposh phone
+        // 2027-01-01), so home alone must never clear it —
+        // only a reachable search proves the tick worked.
         if (home.ok &&
             !home.blocked &&
             s.id != 'supjav' &&
             s.id != 'missav' &&
-            s.id != 'javgg') {
+            s.id != 'javgg' &&
+            s.id != 'javfilms' &&
+            !s.base.toLowerCase().contains('javfilms.com')) {
           markOk(s.id);
           return true;
         }
-        if (home.blocked) {
+        if (home.blocked ||
+            s.id == 'javfilms' ||
+            s.base.toLowerCase().contains('javfilms.com')) {
+          // JavFilms: search walled + home fine is still
+          // proven blocked (the wall is on search only) —
+          // label it honestly, never a soft Recheck.
           opened.add(s.id);
           stillBlocked.add(s.id);
           return false;
@@ -10570,10 +10637,14 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
             t = _absUrl(t.replaceAll('&amp;', '&'), base);
             if (t.contains('/covers/thumb/') ||
                 t.contains('/covers/full/')) {
-              thumb = t
-                  .replaceFirst('/covers/thumb/', '/covers/full/')
-                  .replaceFirst(
-                      RegExp(r'ps\.(webp|jpe?g|png)$'), r'pl.$1');
+              // Seat the listing's own thumb URL as printed:
+              // the derived /covers/full/...pl.webp twin sat
+              // every card on the D placeholder on the phone
+              // (2027-01-01) while gallery pics loaded. The
+              // full twin stays a fallback candidate in
+              // _photoCandidates; gallery cover still comes
+              // from the detail page itself.
+              thumb = t;
               break;
             }
           }
@@ -13119,6 +13190,11 @@ class _JavDetailState extends State<JavDetailScreen>
     () async {
       await Future<void>.delayed(
           const Duration(milliseconds: 900));
+      // Trailer legs AND the source live-merge both re-ask
+      // with the fresh clearance cookie, so a solved
+      // JavFilms search wall seats its trailer/source
+      // without another tap.
+      unawaited(_liveMerge());
       if (await _refetchTrailersAfterVerify()) return;
       await Future<void>.delayed(
           const Duration(milliseconds: 3500));
@@ -13157,9 +13233,17 @@ class _JavDetailState extends State<JavDetailScreen>
     if (!AdultGate.open || _filmsVerifyChecking) return;
     _filmsVerifyAwaiting = true;
     setState(() => _filmsVerifyStill = false);
-    // Site home, fewest redirects; clearance is host-wide
-    // and persists in the shared cookie jar.
-    await browse('https://javfilms.com/',
+    // NOT the homepage (Ruposh phone 2027-01-01): JavFilms
+    // home asks no verify; searching there triggers the
+    // Cloudflare box. Open the exact-code search URL — the
+    // same shape the trailer leg fetches — so the real
+    // challenge shows, the user ticks it, and clearance
+    // persists in the shared cookie jar. Return refetches
+    // trailers + sources (didChangeAppLifecycleState).
+    final String code = _detailQuery.trim();
+    final String url =
+        'https://javfilms.com/search/${Uri.encodeQueryComponent(code.isEmpty ? 'a' : code)}';
+    await browse(url,
         returnToCaller: true, verifyAutoClose: false /* Ruposh 2026-12-31: no auto-back, user backs manually after ticking */);
   }
   final Set<String> _selTags = <String>{};
